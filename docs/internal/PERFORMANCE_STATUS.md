@@ -431,6 +431,25 @@ release-profile change. All six controlled legs completed with valid hashes,
 but the RustNZB runs were 7.639 s, 7.908 s, and 7.690 s (7.690 s median),
 slower than the 6.565 s depth-2 baseline. The profile change was reverted.
 
+### Instrumented PGO — experiment tooling landed, numbers pending (WI-4957, GH #328)
+
+Opt-in only; the default Dockerfile path, the release workflow and CI are
+unchanged and no job depends on a profile. Tooling: `scripts/pgo/` (see its
+README), Dockerfile build args `PGO_GENERATE` / `PGO_PROFILE`, and the compose
+overlay `benchnzb/docker-compose.pgo.yml`.
+
+- Workload: `scripts/pgo/workload.sh` (instrumented musl release build driven by
+  benchnzb against its mock NNTP server, merged with the `llvm-profdata` that
+  ships with the pinned cross image's rustc).
+- Comparison: `scripts/pgo/compare.sh` (default vs PGO: build time, binary size,
+  throughput, CPU, interleaved runs).
+- Not yet run: the authoring session had no Docker. Record here, from
+  `pgo-out/PROVENANCE.txt` and the compare output: commit, workload command,
+  rustc version, profdata sha256, and the comparison table.
+- The profile goes stale with any hot-path change (#327 decode buffer pool) or
+  rustc bump; regenerate before measuring or adopting.
+- Decision (adopt / defer / reject) belongs to the operator, from the numbers.
+
 ### SIMD yEnc decoder rewrite — rejected
 
 An isolated release-mode microbenchmark was useful for screening this

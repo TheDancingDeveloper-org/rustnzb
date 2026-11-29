@@ -6,6 +6,10 @@ ARG UNRAR_SHA256=3995af0aa32b1505a566da053725551a1f0698dc42b2fdf7ba7d65db0d004e3
 ARG CARGO_AUDITABLE_VERSION=v0.7.7
 ARG CARGO_AUDITABLE_SHA256=4c8d3b08c3c34e9f2333367224dbbfb4aab68067698b43de59fe19aded3416dd
 
+# Opt-in PGO (WI-4957): an empty stage that `--build-context pgo-profile=<dir>`
+# replaces with a directory holding the merged .profdata. Unused by default.
+FROM scratch AS pgo-profile
+
 FROM alpine:3.23 AS unrar-builder
 
 ARG UNRAR_VERSION
@@ -24,6 +28,12 @@ FROM --platform=$BUILDPLATFORM ${CROSS_IMAGE} AS builder
 ARG TARGETPLATFORM
 ARG RUSTNZB_BUILD_REF=local
 ARG RELEASE_OPTIMIZED=false
+# Opt-in PGO, both empty by default (default build unchanged). PGO_GENERATE=1
+# builds an instrumented binary that writes .profraw to /pgo-raw at run time;
+# PGO_PROFILE=<file> applies <file> from the `pgo-profile` build context with
+# -Cprofile-use. See scripts/pgo/README.md.
+ARG PGO_GENERATE=
+ARG PGO_PROFILE=
 ARG CARGO_AUDITABLE_VERSION
 ARG CARGO_AUDITABLE_SHA256
 
@@ -62,6 +72,7 @@ RUN set -eu; \
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
+    --mount=type=bind,from=pgo-profile,target=/pgo \
     set -eu; \
     case "$TARGETPLATFORM" in \
         linux/amd64) rust_target=x86_64-unknown-linux-musl ;; \
@@ -72,6 +83,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
         export CARGO_PROFILE_RELEASE_LTO=thin \
             CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
             CARGO_PROFILE_RELEASE_STRIP=symbols; \
+    fi; \
+    if [ -n "$PGO_GENERATE" ] && [ -n "$PGO_PROFILE" ]; then \
+        printf 'PGO_GENERATE and PGO_PROFILE are mutually exclusive\n' >&2; exit 1; \
+    fi; \
+    if [ -n "$PGO_GENERATE" ]; then \
+        export RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-generate=/pgo-raw"; \
+    elif [ -n "$PGO_PROFILE" ]; then \
+        test -s "/pgo/$PGO_PROFILE" \
+            || { printf 'PGO_PROFILE not found in pgo-profile context: %s\n' "$PGO_PROFILE" >&2; exit 1; }; \
+        export RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-use=/pgo/$PGO_PROFILE -Cllvm-args=-pgo-warn-missing-function"; \
     fi; \
     CARGO_TARGET_DIR=/build/target \
     RUSTC_WORKSPACE_WRAPPER=/usr/local/lib/cargo-auditable/cargo-auditable \

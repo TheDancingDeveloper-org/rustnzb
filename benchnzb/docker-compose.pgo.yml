@@ -1,0 +1,14 @@
+# PGO experiment overlay (WI-4957). Use with the base file:
+#   docker compose -f docker-compose.yml -f docker-compose.pgo.yml ...
+# Runs a prebuilt rustnzb image (RUSTNZB_IMAGE) instead of building from
+# ../Dockerfile, gives it time to flush .profraw on SIGTERM, and mounts
+# PGO_RAW_DIR at /pgo-raw (where a PGO_GENERATE=1 image writes profiles).
+# Not used by run.sh or CI. Needs Docker Compose >= 2.24 (`!reset`).
+services:
+  rustnzb:
+    build: !reset null
+    image: ${RUSTNZB_IMAGE:?set RUSTNZB_IMAGE}
+    pull_policy: never
+    stop_grace_period: 120s
+    volumes:
+      - ${PGO_RAW_DIR:-./state/pgo-raw}:/pgo-raw
