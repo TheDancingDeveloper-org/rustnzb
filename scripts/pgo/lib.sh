@@ -16,10 +16,12 @@ die() { log "error: $*"; exit 1; }
 
 need() { command -v "$1" >/dev/null 2>&1 || die "missing tool: $1"; }
 
-# build_image TAG [extra docker build args...]  (prints elapsed seconds to fd 3)
+# build_image TAG [extra docker build args...]
+# Stage defaults to `runtime`; set PGO_TARGET=runtime-pgo-gen for the
+# instrumented (gnu) image.
 build_image() {
     local tag=$1; shift
-    docker build --target runtime -t "$tag" \
+    docker build --target "${PGO_TARGET:-runtime}" -t "$tag" \
         --build-arg "RUSTNZB_BUILD_REF=$(git -C "$PGO_REPO" rev-parse --short HEAD)" \
         "$@" "$PGO_REPO"
 }

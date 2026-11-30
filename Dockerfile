@@ -87,7 +87,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     if [ -n "$PGO_GENERATE" ] && [ -n "$PGO_PROFILE" ]; then \
         printf 'PGO_GENERATE and PGO_PROFILE are mutually exclusive\n' >&2; exit 1; \
     fi; \
+    build=zigbuild; \
     if [ -n "$PGO_GENERATE" ]; then \
+        # cargo-zigbuild's linker cannot link the profiler runtime
+        # (`ld.lld: cannot open __llvm_profile_runtime`), so the instrumented
+        # binary is built for the gnu host target with plain cargo. The
+        # profile-use build below stays musl via zigbuild.
+        test "$TARGETPLATFORM" = linux/amd64 \
+            || { printf 'PGO_GENERATE supports linux/amd64 only\n' >&2; exit 1; }; \
+        rust_target=x86_64-unknown-linux-gnu; \
+        build=build; \
         export RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-generate=/pgo-raw"; \
     elif [ -n "$PGO_PROFILE" ]; then \
         test -s "/pgo/$PGO_PROFILE" \
@@ -98,11 +107,40 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     RUSTC_WORKSPACE_WRAPPER=/usr/local/lib/cargo-auditable/cargo-auditable \
     CARGO_AUDITABLE_ORIG_ARGS='{"offline":false,"locked":true,"frozen":false,"config":[]}' \
     RUSTNZB_BUILD_REF="$RUSTNZB_BUILD_REF" \
-        cargo zigbuild --release --locked -p rustnzb \
+        cargo "$build" --release --locked -p rustnzb \
             --features webdav,vendored-openssl --target "$rust_target"; \
     objdump -h "/build/target/$rust_target/release/rustnzb" | grep -q '\.dep-v0'; \
     mkdir -p /out; \
-    cp "/build/target/$rust_target/release/rustnzb" /out/rustnzb
+    cp "/build/target/$rust_target/release/rustnzb" /out/rustnzb; \
+    if [ -n "$PGO_GENERATE" ]; then \
+        # Ship the glibc the gnu binary links against, for the alpine-based
+        # runtime-pgo-gen stage (loader + libs + NSS modules for DNS).
+        mkdir -p /out/glibc; \
+        ldd /out/rustnzb | awk '$3 ~ /^\// {print $3} $1 ~ /^\/.*ld-linux/ {print $1}' \
+            | while read -r lib; do cp -L "$lib" /out/glibc/; done; \
+        libdir=$(dirname "$(ldd /out/rustnzb | awk '/libc\.so/ {print $3}')"); \
+        for n in libnss_dns.so.2 libnss_files.so.2 libresolv.so.2; do \
+            cp -L "$libdir/$n" /out/glibc/ 2>/dev/null || true; \
+        done; \
+    fi
+
+# Opt-in (WI-4957): runtime for the PGO_GENERATE (gnu/glibc) instrumented
+# binary. Never part of the default build: it sits before `runtime` so that
+# `runtime` stays the last (default) stage. Build with
+# `--target runtime-pgo-gen --build-arg PGO_GENERATE=1`. Mirrors `runtime`.
+FROM lscr.io/linuxserver/baseimage-alpine:3.23@sha256:46d690858431e262d574274bb2863e1fbaf8de61c6f7677150dd79c2cc65cdcf AS runtime-pgo-gen
+RUN apk add --no-cache 7zip ca-certificates curl libgcc libstdc++
+COPY --from=builder /out/rustnzb /usr/local/lib/rustnzb-gnu/rustnzb
+COPY --from=builder /out/glibc/ /usr/local/lib/rustnzb-gnu/glibc/
+COPY --from=unrar-builder /out/unrar /usr/local/bin/unrar
+COPY apps/rustnzb/root/ /
+RUN printf '%s\n' '#!/bin/sh' \
+        'd=/usr/local/lib/rustnzb-gnu' \
+        'exec "$d"/glibc/ld-linux-x86-64.so.2 --library-path "$d"/glibc "$d"/rustnzb "$@"' \
+        > /usr/local/bin/rustnzb \
+    && chmod 0755 /usr/local/bin/rustnzb
+EXPOSE 9090
+VOLUME ["/config", "/data", "/downloads"]
 
 FROM lscr.io/linuxserver/baseimage-alpine:3.23@sha256:46d690858431e262d574274bb2863e1fbaf8de61c6f7677150dd79c2cc65cdcf AS runtime
 

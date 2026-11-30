@@ -20,7 +20,7 @@ export PGO_RAW_DIR="$PGO_OUT/unused-raw"; mkdir -p "$PGO_RAW_DIR"
 
 timed_build() { # tag args...
     local t0; t0=$(date +%s)
-    build_image "$@" >&2
+    build_image "$@" --progress=plain >&2 2> >(tee "$PGO_OUT/build-${1//[:\/]/_}.log" >&2)
     echo $(( $(date +%s) - t0 ))
 }
 bin_size() { docker run --rm --entrypoint stat "$1" -c %s /usr/local/bin/rustnzb; }
@@ -30,6 +30,10 @@ T_DEF=$(timed_build rustnzb:pgo-default --no-cache)
 log "building PGO image"
 T_PGO=$(timed_build rustnzb:pgo-use --no-cache \
     --build-context "pgo-profile=$PGO_OUT" --build-arg PGO_PROFILE=rustnzb.profdata)
+# The profile comes from a gnu build and is applied to musl: count LLVM's
+# "no profile data" / "hash mismatch" warnings to see how much did not match.
+PGO_WARN=$(grep -ciE 'no profile data available|control flow change detected|profile data.*(mismatch|malformed)' \
+    "$PGO_OUT/build-rustnzb_pgo-use.log" || true)
 S_DEF=$(bin_size rustnzb:pgo-default); S_PGO=$(bin_size rustnzb:pgo-use)
 
 for i in $(seq "$RUNS"); do
@@ -46,6 +50,7 @@ echo "| metric | default | PGO |"
 echo "|---|---|---|"
 echo "| build time (s, no cache) | $T_DEF | $T_PGO |"
 echo "| binary size (bytes) | $S_DEF | $S_PGO |"
+echo "| profile-use warnings (unmatched functions) | n/a | $PGO_WARN |"
 stat_of() { # variant field -> "mean (min-max)" over all runs and scenarios
     # shellcheck disable=SC2016
     find "$PGO_OUT/compare/$1" -name 'benchmark_*.json' -print0 \

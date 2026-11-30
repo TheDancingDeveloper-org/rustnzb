@@ -438,9 +438,19 @@ unchanged and no job depends on a profile. Tooling: `scripts/pgo/` (see its
 README), Dockerfile build args `PGO_GENERATE` / `PGO_PROFILE`, and the compose
 overlay `benchnzb/docker-compose.pgo.yml`.
 
-- Workload: `scripts/pgo/workload.sh` (instrumented musl release build driven by
+- Workload: `scripts/pgo/workload.sh` (instrumented release build driven by
   benchnzb against its mock NNTP server, merged with the `llvm-profdata` that
-  ships with the pinned cross image's rustc).
+  ships with the pinned cross image's rustc). The first Node B run failed at
+  the instrumented musl build (`ld.lld: error: cannot open
+  __llvm_profile_runtime`; cargo-zigbuild's linker mishandles the profiler
+  runtime). The instrumented binary is now built for
+  `x86_64-unknown-linux-gnu` with plain cargo and run on the alpine image via a
+  bundled glibc (`runtime-pgo-gen` stage). The `PGO_PROFILE` build stays musl.
+- Unverified: that the gnu-collected `.profdata` applies cleanly to the musl
+  `-Cprofile-use` build. `compare.sh` reports a "profile-use warnings" row
+  (unmatched-function count); if it is high, the profile does not apply and
+  the numbers say nothing about PGO. Neither the gnu build nor this has been
+  run yet.
 - Comparison: `scripts/pgo/compare.sh` (default vs PGO: build time, binary size,
   throughput, CPU, interleaved runs).
 - Not yet run: the authoring session had no Docker. Record here, from

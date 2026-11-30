@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Generate a PGO profile for the musl release build (WI-4957, GH #328).
 #
-# 1. builds an instrumented image (PGO_GENERATE=1, -Cprofile-generate),
+# 1. builds an instrumented image (PGO_GENERATE=1, -Cprofile-generate). It is
+#    built for x86_64-unknown-linux-gnu with plain cargo, because
+#    cargo-zigbuild's linker cannot link the musl profiler runtime
+#    (`ld.lld: cannot open __llvm_profile_runtime`); the runtime-pgo-gen image
+#    stage runs that binary on the alpine base via a bundled glibc. The final
+#    PGO_PROFILE build stays musl and applies the same .profdata,
 # 2. drives it with benchnzb against its mock NNTP server (no live Usenet),
 # 3. merges the .profraw files with the llvm-profdata that matches the
 #    release rustc's LLVM (llvm-tools installed in the pinned cross image),
@@ -25,7 +30,7 @@ rm -rf "$RAW"; mkdir -p "$RAW"; chmod 0777 "$RAW"   # container user must write 
 export PGO_RAW_DIR="$RAW"
 
 log "building instrumented image $RUSTNZB_IMAGE"
-build_image "$RUSTNZB_IMAGE" --build-arg PGO_GENERATE=1
+PGO_TARGET=runtime-pgo-gen build_image "$RUSTNZB_IMAGE" --build-arg PGO_GENERATE=1
 
 log "running workload: $SCENARIOS"
 run_bench "$PGO_OUT/workload-results" "$SCENARIOS"
@@ -47,6 +52,7 @@ docker run --rm -v "$RAW:/raw:ro" -v "$PGO_OUT:/out" "$CROSS_IMAGE" bash -euc '
     echo "commit:      $(git -C "$PGO_REPO" rev-parse HEAD)"
     echo "dirty:       $([ -z "$(git -C "$PGO_REPO" status --porcelain)" ] && echo no || echo YES)"
     echo "workload:    SCENARIOS=$SCENARIOS scripts/pgo/workload.sh"
+    echo "profiled:    x86_64-unknown-linux-gnu (plain cargo); applied to the musl build"
     echo "cross image: $CROSS_IMAGE"
     echo "profraw:     $n files"
     echo "profdata:    rustnzb.profdata sha256 $(sha256sum "$PGO_OUT/rustnzb.profdata" | cut -d' ' -f1)"
