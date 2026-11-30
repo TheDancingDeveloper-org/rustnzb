@@ -7,9 +7,24 @@ pub struct StatusSummary {
     pub active_downloads: usize,
 }
 
+/// rustnzb access tokens expire after 15 minutes and refresh tokens are
+/// single-use, so a long benchmark (the SABnzbd comparison alone can run 10+
+/// minutes) must keep swapping in a fresh pair or later calls get 401.
+const TOKEN_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+struct TokenPair {
+    access: String,
+    refresh: String,
+}
+
+type SharedTokens = std::sync::Arc<std::sync::Mutex<Option<TokenPair>>>;
+
 pub struct RustnzbClient {
     url: String,
-    access_token: Option<String>,
+    /// Shared with every `clone_client` copy and the renewal task, so a renewed
+    /// pair is visible everywhere and only one party ever redeems a refresh token.
+    tokens: SharedTokens,
+    renew_interval: std::time::Duration,
     http: reqwest::Client,
 }
 
@@ -17,9 +32,16 @@ impl RustnzbClient {
     pub fn new(url: &str) -> Self {
         Self {
             url: url.trim_end_matches('/').to_string(),
-            access_token: None,
+            tokens: SharedTokens::default(),
+            renew_interval: TOKEN_RENEW_INTERVAL,
             http: reqwest::Client::new(),
         }
+    }
+
+    #[cfg(test)]
+    fn with_renew_interval(mut self, interval: std::time::Duration) -> Self {
+        self.renew_interval = interval;
+        self
     }
 
     pub fn get(&self, url: String) -> reqwest::RequestBuilder {
@@ -35,8 +57,8 @@ impl RustnzbClient {
     }
 
     fn authorize(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.access_token {
-            Some(token) => request.bearer_auth(token),
+        match self.tokens.lock().unwrap().as_ref() {
+            Some(pair) => request.bearer_auth(&pair.access),
             None => request,
         }
     }
@@ -59,11 +81,50 @@ impl RustnzbClient {
             .error_for_status()?
             .json()
             .await?;
-        self.access_token = response["access_token"].as_str().map(str::to_string);
-        if self.access_token.is_none() {
-            anyhow::bail!("rustnzb auth setup did not return an access token");
-        }
+        let pair = token_pair(&response)
+            .ok_or_else(|| anyhow::anyhow!("rustnzb auth setup did not return a token pair"))?;
+        *self.tokens.lock().unwrap() = Some(pair);
+        self.spawn_token_renewal();
         Ok(())
+    }
+
+    /// Redeem the refresh token on a timer. The task holds only a weak
+    /// reference to the shared pair, so it ends once the client and all its
+    /// clones are dropped. A failed renewal keeps the old pair and is retried.
+    fn spawn_token_renewal(&self) {
+        let tokens = std::sync::Arc::downgrade(&self.tokens);
+        let http = self.http.clone();
+        let url = format!("{}/api/auth/refresh", self.url);
+        let interval = self.renew_interval;
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let Some(tokens) = tokens.upgrade() else {
+                    return;
+                };
+                let refresh = match tokens.lock().unwrap().as_ref() {
+                    Some(pair) => pair.refresh.clone(),
+                    None => continue,
+                };
+                let renewed = async {
+                    let value: serde_json::Value = http
+                        .post(&url)
+                        .json(&serde_json::json!({ "refresh_token": refresh }))
+                        .timeout(std::time::Duration::from_secs(15))
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json()
+                        .await?;
+                    token_pair(&value).ok_or_else(|| anyhow::anyhow!("no token pair in response"))
+                }
+                .await;
+                match renewed {
+                    Ok(pair) => *tokens.lock().unwrap() = Some(pair),
+                    Err(error) => tracing::warn!("rustnzb token renewal failed: {error}"),
+                }
+            }
+        });
     }
 
     pub async fn add_nzb(&self, data: &[u8], filename: &str) -> Result<()> {
@@ -338,7 +399,8 @@ impl RustnzbClient {
     pub fn clone_client(&self) -> Self {
         Self {
             url: self.url.clone(),
-            access_token: self.access_token.clone(),
+            tokens: self.tokens.clone(),
+            renew_interval: self.renew_interval,
             http: self.http.clone(),
         }
     }
@@ -445,6 +507,13 @@ impl RustnzbClient {
     }
 }
 
+fn token_pair(value: &serde_json::Value) -> Option<TokenPair> {
+    Some(TokenPair {
+        access: value["access_token"].as_str()?.to_string(),
+        refresh: value["refresh_token"].as_str()?.to_string(),
+    })
+}
+
 /// Parse the `[verify: <source>, <n> bytes not re-read, ...]` suffix rustnzb
 /// appends to a Verify stage message (WI-147).
 pub fn parse_verify_tag(message: &str) -> Option<(&str, u64)> {
@@ -467,6 +536,126 @@ pub fn parse_repair_tag(message: &str) -> Option<(&str, u64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Minimal rustnzb auth stub. `setup` issues a1/r1; each refresh must
+    /// present the latest refresh token (single use) and gets the next pair.
+    /// Returns the base URL and the log of refresh tokens presented.
+    async fn auth_stub() -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let text = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        buf.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let want = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= want {
+                                break text;
+                            }
+                        }
+                        if n == 0 {
+                            break text;
+                        }
+                    };
+                    let reply = if text.starts_with("POST /api/auth/setup") {
+                        r#"{"access_token":"a1","refresh_token":"r1"}"#.to_string()
+                    } else {
+                        let body = text.split_once("\r\n\r\n").map_or("", |p| p.1);
+                        let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                        let presented = v["refresh_token"].as_str().unwrap_or("").to_string();
+                        let mut log = log.lock().unwrap();
+                        log.push(presented.clone());
+                        let n = log.len() + 1;
+                        // Only the latest refresh token is valid.
+                        if presented == format!("r{}", n - 1) {
+                            format!(r#"{{"access_token":"a{n}","refresh_token":"r{n}"}}"#)
+                        } else {
+                            "{}".to_string()
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    fn bearer(client: &RustnzbClient) -> String {
+        let req = client.get("http://localhost/x".into()).build().unwrap();
+        req.headers()["authorization"].to_str().unwrap().to_string()
+    }
+
+    async fn wait_for_bearer(client: &RustnzbClient, want: &str) -> bool {
+        for _ in 0..100 {
+            if bearer(client) == want {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn access_token_is_renewed_and_shared_with_clones() {
+        let (url, seen) = auth_stub().await;
+        let mut client =
+            RustnzbClient::new(&url).with_renew_interval(std::time::Duration::from_millis(100));
+        client.initialize_auth().await.unwrap();
+        let clone = client.clone_client();
+        assert_eq!(bearer(&client), "Bearer a1");
+        // Pair 1 is redeemed, then pair 2 (a2/r2) must be redeemed with r2, not r1 again.
+        assert!(
+            wait_for_bearer(&client, "Bearer a3").await,
+            "token not renewed twice"
+        );
+        assert_ne!(
+            bearer(&clone),
+            "Bearer a1",
+            "clone must see the renewed token"
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            &seen[..2],
+            ["r1", "r2"],
+            "each refresh token used once, in order"
+        );
+    }
+
+    #[tokio::test]
+    async fn renewal_task_stops_when_client_is_dropped() {
+        let (url, seen) = auth_stub().await;
+        let mut client =
+            RustnzbClient::new(&url).with_renew_interval(std::time::Duration::from_millis(100));
+        client.initialize_auth().await.unwrap();
+        drop(client);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(seen.lock().unwrap().is_empty(), "renewal ran after drop");
+    }
 
     #[test]
     fn parses_the_repair_tag() {
