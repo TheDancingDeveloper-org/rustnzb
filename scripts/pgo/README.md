@@ -12,6 +12,16 @@ docker build --target runtime -t rustnzb:pgo \
   --build-context pgo-profile=pgo-out --build-arg PGO_PROFILE=rustnzb.profdata .
 ```
 
+- `workload.sh` runs `SCENARIOS=verify,sz5gb_raw` by default (the SABnzbd
+  comparison makes all four scenarios take over an hour; override with
+  `SCENARIOS=...`). It exits non-zero and writes no profile when rustnzb
+  errors (a 401 or other HTTP error on add), a scenario's rustnzb outcome is
+  not `Succeeded`, the `.profraw` total is under `MIN_PROFRAW_BYTES` (1 MiB),
+  or the merged profile is under `MIN_PROFDATA_BYTES` (64 KiB) or has maximum
+  function count 0. It stops the orchestrator as soon as a rustnzb step fails.
+  Needs `jq` on the host.
+- The orchestrator's rustnzb token lasts 15 minutes; the client renews it every
+  5 minutes, so long runs do not hit 401.
 - The instrumented binary is built for `x86_64-unknown-linux-gnu` with plain
   `cargo`, not musl via `cargo zigbuild`: zig's linker fails on the profiler
   runtime (`ld.lld: error: cannot open __llvm_profile_runtime`). The

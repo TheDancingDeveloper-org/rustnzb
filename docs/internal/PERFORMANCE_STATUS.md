@@ -446,6 +446,21 @@ overlay `benchnzb/docker-compose.pgo.yml`.
   runtime). The instrumented binary is now built for
   `x86_64-unknown-linux-gnu` with plain cargo and run on the alpine image via a
   bundled glibc (`runtime-pgo-gen` stage). The `PGO_PROFILE` build stays musl.
+- Third Node B run: the gnu build linked, but every rustnzb step got `401
+  Unauthorized` on `/api/queue/add`, so the instrumented binary did no work.
+  Cause: the benchnzb orchestrator creates its rustnzb account once at start
+  (`/api/auth/setup`) and held that 15-minute access token for the whole run;
+  the SABnzbd comparison in each scenario takes about 10 minutes, so later
+  rustnzb steps outlived the token. The compose overlay was not at fault (the
+  base file passes no API key either). Fixed in `benchnzb/src/clients/rustnzb.rs`
+  (background refresh of the single-use refresh token every 5 minutes).
+- `workload.sh` now fails fast: it stops the orchestrator when a rustnzb step
+  errors, and exits non-zero (no profile) on any rustnzb error or HTTP error,
+  a scenario whose rustnzb outcome is not `Succeeded`, too little `.profraw`
+  (`MIN_PROFRAW_BYTES`, default 1 MiB), a failed or near-empty merge
+  (`MIN_PROFDATA_BYTES`, default 64 KiB) or a maximum function count of 0.
+  Default scenarios are now `verify,sz5gb_raw` (override with `SCENARIOS`);
+  all four take over an hour because of the SABnzbd comparison.
 - Unverified: that the gnu-collected `.profdata` applies cleanly to the musl
   `-Cprofile-use` build. `compare.sh` reports a "profile-use warnings" row
   (unmatched-function count); if it is high, the profile does not apply and

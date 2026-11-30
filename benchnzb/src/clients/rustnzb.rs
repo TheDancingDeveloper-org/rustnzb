@@ -7,9 +7,19 @@ pub struct StatusSummary {
     pub active_downloads: usize,
 }
 
+/// rustnzb access tokens expire after 15 minutes and refresh tokens are
+/// single-use, so a long benchmark (the SABnzbd comparison alone can run 10+
+/// minutes) must keep swapping in a fresh pair or later calls get 401.
+const TOKEN_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+struct TokenPair {
+    access: String,
+    refresh: String,
+}
+
 pub struct RustnzbClient {
     url: String,
-    access_token: Option<String>,
+    tokens: std::sync::Arc<std::sync::Mutex<Option<TokenPair>>>,
     http: reqwest::Client,
 }
 
@@ -17,7 +27,7 @@ impl RustnzbClient {
     pub fn new(url: &str) -> Self {
         Self {
             url: url.trim_end_matches('/').to_string(),
-            access_token: None,
+            tokens: std::sync::Arc::new(std::sync::Mutex::new(None)),
             http: reqwest::Client::new(),
         }
     }
@@ -35,8 +45,8 @@ impl RustnzbClient {
     }
 
     fn authorize(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.access_token {
-            Some(token) => request.bearer_auth(token),
+        match self.tokens.lock().unwrap().as_ref() {
+            Some(pair) => request.bearer_auth(&pair.access),
             None => request,
         }
     }
@@ -59,11 +69,44 @@ impl RustnzbClient {
             .error_for_status()?
             .json()
             .await?;
-        self.access_token = response["access_token"].as_str().map(str::to_string);
-        if self.access_token.is_none() {
-            anyhow::bail!("rustnzb auth setup did not return an access token");
-        }
+        let pair = token_pair(&response)
+            .ok_or_else(|| anyhow::anyhow!("rustnzb auth setup did not return a token pair"))?;
+        *self.tokens.lock().unwrap() = Some(pair);
+        self.spawn_token_renewal();
         Ok(())
+    }
+
+    /// Redeem the refresh token on a timer for as long as the process lives.
+    fn spawn_token_renewal(&self) {
+        let tokens = self.tokens.clone();
+        let http = self.http.clone();
+        let url = format!("{}/api/auth/refresh", self.url);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(TOKEN_RENEW_INTERVAL).await;
+                let refresh = match tokens.lock().unwrap().as_ref() {
+                    Some(pair) => pair.refresh.clone(),
+                    None => continue,
+                };
+                let renewed = async {
+                    let value: serde_json::Value = http
+                        .post(&url)
+                        .json(&serde_json::json!({ "refresh_token": refresh }))
+                        .timeout(std::time::Duration::from_secs(15))
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json()
+                        .await?;
+                    token_pair(&value).ok_or_else(|| anyhow::anyhow!("no token pair in response"))
+                }
+                .await;
+                match renewed {
+                    Ok(pair) => *tokens.lock().unwrap() = Some(pair),
+                    Err(error) => tracing::warn!("rustnzb token renewal failed: {error}"),
+                }
+            }
+        });
     }
 
     pub async fn add_nzb(&self, data: &[u8], filename: &str) -> Result<()> {
@@ -338,7 +381,7 @@ impl RustnzbClient {
     pub fn clone_client(&self) -> Self {
         Self {
             url: self.url.clone(),
-            access_token: self.access_token.clone(),
+            tokens: self.tokens.clone(),
             http: self.http.clone(),
         }
     }
@@ -507,4 +550,11 @@ mod tests {
         assert_eq!(timing.verify_source.as_deref(), Some("disk"));
         assert_eq!(timing.verify_bytes_skipped, 15);
     }
+}
+
+fn token_pair(value: &serde_json::Value) -> Option<TokenPair> {
+    Some(TokenPair {
+        access: value["access_token"].as_str()?.to_string(),
+        refresh: value["refresh_token"].as_str()?.to_string(),
+    })
 }
