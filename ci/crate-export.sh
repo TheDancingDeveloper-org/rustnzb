@@ -24,7 +24,7 @@
 #   [lints] workspace = true         ->  dropped (the root [workspace.lints]
 #       does not exist in the standalone repo); also lints.workspace = true
 #       and lints = { workspace = true }
-# Any other workspace inheritance, a sibling path without a version, or a
+# Any other workspace inheritance, a sibling path (inline or in [workspace.dependencies]) without a version, or a
 # sibling requirement below that sibling's current version is a hard error rather than a silently unbuildable manifest.
 crate_export_manifest() {
     awk -v crate="$2" -v file="$1" '
@@ -66,12 +66,33 @@ crate_export_manifest() {
             for (i = 1; i <= nb; i++) if (!(ib[i] in seen)) { seen[ib[i]] = 1; out = out (out == "" ? "" : ", ") ib[i] }
             return "[" out "]"
         }
-        # ws_value <name> — the [workspace.dependencies] value for <name>,
-        # checked to be a single-line registry dependency.
-        function ws_value(name,    val) {
+        # sib_check <sibling dir name> <requirement> - fail when the exported
+        # requirement is not the current version of the sibling. The path wins in
+        # the monorepo, so a stale requirement still builds there; in the
+        # standalone repo it resolves from crates.io and may pick a sibling
+        # that lacks what this crate uses.
+        function sib_check(sib, have,    mf, want, l) {
+            mf = "git show HEAD:crates/" sib "/Cargo.toml"
+            want = ""
+            while ((mf | getline l) > 0)
+                if (want == "" && l ~ /^version[ \t]*=/) { want = l; sub(/^[^"]*"/, "", want); sub(/".*/, "", want) }
+            close(mf)
+            if (want != "" && have != want) fail(sib " requirement " have " is not its current version " want)
+        }
+        # ws_value <name> - the [workspace.dependencies] value for <name>,
+        # checked to be a single-line dependency. A path entry must carry a
+        # version: it exports as that crates.io requirement, path dropped.
+        function ws_value(name,    val, sib, have) {
             if (!(name in ws)) fail(name " inherits from the workspace but [workspace.dependencies] has no " name)
             val = ws[name]
-            if (val ~ /path[ \t]*=/) fail(name ": the workspace entry is a path dependency")
+            if (val ~ /path[ \t]*=/) {
+                if (val !~ /version[ \t]*=/) fail(name ": the workspace entry is a path dependency without a version")
+                sib = val; sub(/.*path[ \t]*=[ \t]*"/, "", sib); sub(/".*/, "", sib); sub(/.*\//, "", sib)
+                have = val; sub(/.*version[ \t]*=[ \t]*"/, "", have); sub(/".*/, "", have)
+                sib_check(sib, have)
+                gsub(/,[ \t]*path[ \t]*=[ \t]*"[^"]*"/, "", val)
+                gsub(/path[ \t]*=[ \t]*"[^"]*"[ \t]*,[ \t]*/, "", val)
+            }
             if (val ~ /^\{/ && val !~ /\}/) fail(name ": multi-line workspace entries are not supported")
             return val
         }
@@ -133,7 +154,6 @@ crate_export_manifest() {
             if ($0 ~ /^\[lints\][ \t]*(#.*)?$/) { heldlints = $0; next }
             if ($0 ~ /^lints\.workspace[ \t]*=[ \t]*true[ \t]*(#.*)?$/) next
             if ($0 ~ /^lints[ \t]*=[ \t]*\{[ \t]*workspace[ \t]*=[ \t]*true[ \t]*\}[ \t]*(#.*)?$/) next
-            if ($0 ~ /^\[/) indev = ($0 ~ /^\[dev-dependencies\]/)
             line = $0
             self = "^" crate "[ \t]*=[ \t]*\\{[ \t]*workspace[ \t]*=[ \t]*true[ \t]*\\}"
             if (line ~ self) {
@@ -155,31 +175,18 @@ crate_export_manifest() {
             }
             if (line ~ /^[A-Za-z0-9_-]+[ \t]*=[ \t]*\{(.*,)?[ \t]*workspace[ \t]*=[ \t]*true[ \t]*(,.*)?\}[ \t]*$/) {
                 name = line; sub(/[ \t]*=.*/, "", name)
-                if (indev && (name in ws) && ws[name] ~ /path[ \t]*=/) next
                 inner = line; sub(/^[^{]*\{[ \t]*/, "", inner); sub(/[ \t]*\}[ \t]*$/, "", inner)
                 print inline_inherit(name, inner)
                 next
             }
             if (line ~ /workspace[ \t]*=[ \t]*true/) fail("unsupported workspace inheritance: " line)
             if (line ~ /path[ \t]*=[ \t]*"\.\.\//) {
-                # A dev-only sibling with no version (the mock server) is not
-                # part of the published crate. Drop it rather than invent a
-                # crates.io requirement.
-                if (indev && line !~ /version[ \t]*=/) next
                 if (line !~ /version[ \t]*=/) fail("sibling path dependency without a version: " line)
-                # Here the path wins, so a stale requirement still builds; in
-                # the standalone repo it resolves from crates.io and may pick
-                # a sibling that lacks what this crate uses.
                 match(line, /path[ \t]*=[ \t]*"\.\.\/[^"]*"/)
                 sib = substr(line, RSTART, RLENGTH)
                 sub(/^[^"]*"\.\.\//, "", sib); sub(/"$/, "", sib)
-                mf = "git show HEAD:crates/" sib "/Cargo.toml"
-                want = ""
-                while ((mf | getline l) > 0)
-                    if (want == "" && l ~ /^version[ \t]*=/) { want = l; sub(/^[^"]*"/, "", want); sub(/".*/, "", want) }
-                close(mf)
                 have = line; sub(/.*version[ \t]*=[ \t]*"/, "", have); sub(/".*/, "", have)
-                if (want != "" && have != want) fail(sib " requirement " have " is not its current version " want)
+                sib_check(sib, have)
                 gsub(/,[ \t]*path[ \t]*=[ \t]*"\.\.\/[^"]*"/, "", line)
                 gsub(/path[ \t]*=[ \t]*"\.\.\/[^"]*"[ \t]*,[ \t]*/, "", line)
             }

@@ -24,7 +24,8 @@ utoipa = { version = "5", features = ["axum_extras", "chrono"] }
 rust-par2 = { version = "0.1.3" }
 md-5 = "0.11"
 serde = { version = "1", default-features = false }
-mock-nntp-server = { path = "crates/mock-nntp-server" }
+mock-nntp-server = { version = "0.1.0", path = "crates/mock-nntp-server" }
+unversioned = { path = "crates/unversioned" }
 TOML
 
 # expect <name> <input> <expected output>
@@ -85,7 +86,20 @@ expect lints-subtable '[lints.clippy]
 all = "warn"' '[lints.clippy]
 all = "warn"'
 expect plain 'anyhow = "1"' 'anyhow = "1"'
-refuse inline-path 'mock-nntp-server = { workspace = true }' 'the workspace entry is a path dependency'
+expect dev-sibling-workspace '[dev-dependencies]
+mock-nntp-server = { workspace = true }' '[dev-dependencies]
+mock-nntp-server = { version = "0.1.0" }'
+expect dev-sibling-workspace-dotted '[dev-dependencies]
+mock-nntp-server.workspace = true' '[dev-dependencies]
+mock-nntp-server = { version = "0.1.0" }'
+expect dev-sibling-inline '[dev-dependencies]
+mock-nntp-server = { version = "0.1.0", path = "../mock-nntp-server" }' '[dev-dependencies]
+mock-nntp-server = { version = "0.1.0" }'
+refuse dev-sibling-unversioned-inline '[dev-dependencies]
+mock-nntp-server = { path = "../mock-nntp-server" }' 'sibling path dependency without a version'
+refuse inline-path 'unversioned = { workspace = true }' 'path dependency without a version'
+refuse dev-sibling-unversioned-workspace '[dev-dependencies]
+unversioned = { workspace = true }' 'path dependency without a version'
 refuse inline-missing 'nope = { workspace = true, optional = true }' '[workspace.dependencies] has no nope'
 refuse other-inheritance 'version.workspace = true' 'has no version'
 refuse inheritance-multiline 'utoipa = { workspace = true,' 'unsupported workspace inheritance'
