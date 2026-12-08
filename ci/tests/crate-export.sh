@@ -90,4 +90,23 @@ refuse inline-missing 'nope = { workspace = true, optional = true }' '[workspace
 refuse other-inheritance 'version.workspace = true' 'has no version'
 refuse inheritance-multiline 'utoipa = { workspace = true,' 'unsupported workspace inheritance'
 
+# crate_export_check_paths: out-of-crate reads are refused, in-crate ones pass.
+mkdir -p pc/src pc/tests
+# check <name> <ok|bad> <rust source> [file under pc/]
+check() {
+    printf '%s\n' "$3" >"pc/$4"
+    if crate_export_check_paths pc 2>err.txt; then got=ok; else got=bad; fi
+    if [ "$got" = "$2" ]; then printf 'ok   %s\n' "$1"
+    else printf 'FAIL %s: got %s, want %s\n' "$1" "$got" "$2"; fails=$((fails + 1)); fi
+    rm -f "pc/$4"
+}
+check path-in-crate ok 'const A: &str = include_str!("../tests/fixtures/a.json");' src/lib.rs
+check path-same-dir ok 'const A: &str = include_str!("data.txt");' src/lib.rs
+check path-escape bad 'const A: &str = include_str!("../../../apps/x/config.toml");' src/lib.rs
+check path-escape-bytes bad 'const A: &[u8] = include_bytes!("../../x.bin");' src/lib.rs
+check path-escape-tests bad 'const A: &str = include_str!("../../x");' tests/t.rs
+check manifest-dir-in ok 'let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/f");' src/lib.rs
+check manifest-dir-out bad 'let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../x");' src/lib.rs
+check dotdot-in-string ok 'assert!(safe("../etc"));' src/lib.rs
+
 [ "$fails" -eq 0 ] || { printf '%s failure(s)\n' "$fails"; exit 1; }

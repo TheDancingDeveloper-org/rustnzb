@@ -190,6 +190,48 @@ crate_export_manifest() {
     mv "$1.export" "$1"
 }
 
+# crate_export_check_paths <dest> — fail when an exported source file names a
+# path outside the crate: include_str!/include_bytes!/include! with a literal
+# that climbs above <dest>, or a CARGO_MANIFEST_DIR path that does. The
+# standalone repo carries only the crate directory, so such a read builds in
+# the monorepo and breaks there (WI-5306).
+crate_export_check_paths() {
+    _bad=0
+    for _f in $(find "$1" -name '*.rs' -not -path '*/target/*' | LC_ALL=C sort); do
+        _rel=${_f#"$1"/}
+        _out=$(awk -v rel="$_rel" '
+            function escapes(base, lit,    n, parts, i, depth) {
+                depth = 0
+                n = split(base, parts, "/")
+                for (i = 1; i < n; i++) depth++
+                n = split(lit, parts, "/")
+                for (i = 1; i <= n; i++) {
+                    if (parts[i] == "" || parts[i] == ".") continue
+                    if (parts[i] == "..") { depth--; if (depth < 0) return 1 }
+                    else depth++
+                }
+                return 0
+            }
+            {
+                line = $0
+                while (match(line, /include(_str|_bytes)?!\([ \t]*"[^"]*"/)) {
+                    lit = substr(line, RSTART, RLENGTH); sub(/^[^"]*"/, "", lit); sub(/"$/, "", lit)
+                    if (escapes(rel, lit)) printf "%s:%d: include path leaves the crate: %s\n", rel, FNR, lit
+                    line = substr(line, RSTART + RLENGTH)
+                }
+                # The manifest dir is the crate root, so any ".." joined onto
+                # it escapes the crate.
+                if ($0 ~ /CARGO_MANIFEST_DIR/ && $0 ~ /"[^"]*\.\.\/[^"]*"/)
+                    printf "%s:%d: CARGO_MANIFEST_DIR path leaves the crate\n", rel, FNR
+            }' "$_f")
+        if [ -n "$_out" ]; then
+            printf '%s\n' "$_out" | sed "s#^#crate-export: #" >&2
+            _bad=1
+        fi
+    done
+    return "$_bad"
+}
+
 crate_export() {
     _crate=$1
     _dest=$2
@@ -198,6 +240,7 @@ crate_export() {
     for _manifest in $(find "$_dest" -name Cargo.toml | LC_ALL=C sort); do
         crate_export_manifest "$_manifest" "$_crate" || return 1
     done
+    crate_export_check_paths "$_dest" || return 1
     # Nested crates (crates/<crate>/<dir>/Cargo.toml) are workspace members in
     # the standalone repo. A [workspace] table cannot live in the crate's own
     # manifest here — this repo's root workspace owns it — so it is added on

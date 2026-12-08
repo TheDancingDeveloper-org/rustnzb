@@ -1319,12 +1319,8 @@ ssl = false
     }
 
     #[test]
-    fn default_config_and_example_config_validate_and_parse_strictly() {
+    fn default_config_validates() {
         assert!(AppConfig::default().validate().is_empty());
-
-        let example = include_str!("../../../apps/rustnzb/config.example.toml");
-        let config: AppConfig = toml::from_str(example).unwrap();
-        assert!(config.validate().is_empty(), "{:?}", config.validate());
     }
 
     #[test]
