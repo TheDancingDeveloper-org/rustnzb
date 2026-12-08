@@ -138,7 +138,7 @@ Every key is described in [CONFIGURATION.md](CONFIGURATION.md).
 ## SABnzbd API coverage
 
 The compatibility layer supports these modes: `version`, `auth`, `queue`,
-`history`, `fullstatus`, `server_stats`, `warnings`, `get_config`, `config`,
+`history`, `status`, `fullstatus`, `server_stats`, `warnings`, `get_config`, `config`,
 `get_cats`, `get_scripts`, `addfile`, `addurl`, `addlocalfile`, `pause`,
 `resume`, `delete`, `retry`, `retry_all`, `switch`, `priority`, `change_cat`,
 `rename`, `change_complete_action`, `speedlimit` and `set_pause`.

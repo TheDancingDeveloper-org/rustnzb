@@ -1213,7 +1213,10 @@ fn dispatch_mode(state: &AppState, mode: &str, req: &SabApiRequest) -> Json<serd
 
         "priority" => handle_priority(state, req),
 
-        "fullstatus" => handle_fullstatus(state),
+        // `status` is SABnzbd's "Status functions" call (NZBDonkey's connection
+        // test uses it). It returns the same `{"status": {...}}` object as
+        // `fullstatus`; `skip_dashboard` only trims work we do not do anyway.
+        "fullstatus" | "status" => handle_fullstatus(state),
 
         "server_stats" => handle_server_stats(state),
 
@@ -6918,6 +6921,21 @@ mod tests {
         let queue = get_without_key(test_state().state, "queue").await;
         assert_eq!(queue["status"], serde_json::json!(false));
         assert_eq!(queue["error"], "API Key Incorrect");
+    }
+
+    /// NZBDonkey's connection test calls `mode=status` and reads the
+    /// `status` object; it must match `fullstatus` and still need the key.
+    #[tokio::test]
+    async fn status_mode_matches_fullstatus_and_requires_api_key() {
+        let test_state = test_state();
+        let status = dispatch_mode(&test_state.state, "status", &SabApiRequest::default()).0;
+        let full = dispatch_mode(&test_state.state, "fullstatus", &SabApiRequest::default()).0;
+        assert!(status["status"].is_object(), "got {status}");
+        assert_eq!(status, full);
+
+        let denied = get_without_key(test_state.state, "status").await;
+        assert_eq!(denied["status"], serde_json::json!(false));
+        assert_eq!(denied["error"], "API Key Incorrect");
     }
 
     #[tokio::test]
