@@ -232,6 +232,42 @@ monorepo is the head:
   `ci/sync-accept.txt` as `<crate> <sha> <reason>`. `sync-crate` then goes
   ahead, prints each accepted commit with its reason, and names them in the PR
   body. Entries go stale once that sync merges and can be removed.
+- **Check a crate builds standalone before releasing.**
+  `ci/tasks/crate-standalone-check <name>` exports `crates/<name>` as
+  `sync-crate` would, then runs `cargo test --workspace` in a temp dir.
+  Siblings already on crates.io resolve from there; an unpublished sibling is
+  exported too and substituted through `[patch.crates-io]`. It catches
+  crates that only build inside this workspace (a feature the workspace's
+  `tokio = "full"` hides, a path that leaves the crate, a dropped
+  dev-dependency). Extra arguments go to `cargo test`.
+
+### Releasing the chain
+
+`ci/tasks/release-crates` runs the whole ordered release. It walks
+`ci/nzb-crates.txt` and, for each crate whose monorepo version is not on
+crates.io, in order:
+
+1. runs `sync-crate` (an open sync PR for the same monorepo commit is reused);
+2. refreshes the sync PR's `Cargo.lock` for siblings already published
+   (`cargo update -p <sibling>`), proves it with
+   `cargo check --workspace --locked`, and pushes the commit to the sync
+   branch — the standalone PRs go stale on `Cargo.lock` after every sibling
+   publish, which is why the chain cannot simply run in parallel;
+3. waits for the required checks and squash-merges with the `sync: …` title;
+4. tags `v<version>` on the standalone `main`, after checking its
+   `Cargo.toml` carries that version;
+5. waits for the repo's `publish.yml` run on the tag, then for the version to
+   appear on crates.io;
+6. continues with the next crate.
+
+`--dry-run` prints the plan and changes nothing. `--only <crate>` releases one
+crate. The run stops at the first failure and names the crate and step. It is
+safe to re-run: published crates are skipped, a sync with nothing to change
+goes straight to the tag, and an existing tag goes straight to the publish
+wait. `GH_TOKEN` needs push and PR rights on the standalone repos;
+`RELEASE_POLL_SECS` (30) and `RELEASE_TIMEOUT_SECS` (3600, per wait) tune the
+waits. Run `ci/tasks/crate-standalone-check` for each crate first. Tests:
+`ci/tests/release-crates.sh`.
 
 ## Rollback
 

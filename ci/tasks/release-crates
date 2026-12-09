@@ -1,0 +1,251 @@
+#!/bin/sh
+set -eu
+
+# release-crates [--dry-run] [--only <crate>] — release the standalone nzb-*
+# crates whose monorepo version is not on crates.io yet, in publish order.
+#
+# Walks ci/nzb-crates.txt. For each crate whose monorepo version is missing
+# from crates.io:
+#   1. sync       ci/tasks/sync-crate opens the sync PR (an open PR for this
+#                 monorepo commit is reused, not recreated);
+#   2. lock       refresh the PR's Cargo.lock for siblings already published
+#                 (`cargo update -p <sibling>`), prove it with
+#                 `cargo check --workspace --locked`, push the commit to the
+#                 sync branch;
+#   3. merge      wait for the required checks, squash-merge with the
+#                 "sync: ..." PR title (sync-crate relies on that subject);
+#   4. tag        tag v<version> on the standalone main after checking its
+#                 Cargo.toml carries that version;
+#   5. publish    wait for the repo's publish.yml run on the tag, then for the
+#                 version to appear on crates.io;
+#   6. continue with the next crate.
+# A crate that is already on crates.io is skipped, so a failed run is resumed
+# by running it again: a sync with nothing to change goes straight to the tag,
+# an existing tag goes straight to the publish wait.
+#
+# --dry-run prints the plan and changes nothing (it only reads crates.io).
+# --only <crate> releases just that crate (its predecessors must already be
+# published, or the lock refresh and publish will say so).
+# The first failure stops the run with a message naming the step and crate.
+#
+# Requires GH_TOKEN (push and PR rights on the standalone repos), gh, cargo
+# and curl, except with --dry-run. RELEASE_POLL_SECS (default 30) and
+# RELEASE_TIMEOUT_SECS (default 3600, per wait) tune the waits.
+
+dry_run=0
+only=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dry-run) dry_run=1 ;;
+        --only) shift; only=${1:?--only needs a crate name} ;;
+        -h|--help) sed -n '3,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "usage: release-crates [--dry-run] [--only <crate>]" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+TASK_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$TASK_DIR/../.." && pwd)
+cd "$REPO_ROOT"
+. ci/crate-release.sh
+
+poll=${RELEASE_POLL_SECS:-30}
+timeout=${RELEASE_TIMEOUT_SECS:-3600}
+
+die() { echo "release-crates: $*" >&2; exit 1; }
+say() { echo "release-crates: $*"; }
+
+[ -f "$crate_list" ] || die "missing $crate_list"
+if [ -n "$only" ]; then
+    crate_names | grep -qx "$only" || die "$only is not in $crate_list"
+fi
+
+command -v curl >/dev/null 2>&1 || { echo "the curl CLI is required" >&2; exit 127; }
+
+if [ "$dry_run" -eq 0 ]; then
+    : "${GH_TOKEN:?GH_TOKEN is required}"
+    for tool in gh cargo git; do
+        command -v "$tool" >/dev/null 2>&1 || { echo "the $tool CLI is required" >&2; exit 127; }
+    done
+    export GH_TOKEN
+fi
+
+workdir=$(mktemp -d)
+askpass=$(mktemp)
+trap 'rm -rf "$workdir"; rm -f "$askpass"' EXIT
+cat >"$askpass" <<'ASK'
+#!/bin/sh
+case "$1" in
+    *Username*) printf '%s\n' x-access-token ;;
+    *Password*) printf '%s\n' "$GH_TOKEN" ;;
+    *) exit 1 ;;
+esac
+ASK
+chmod 700 "$askpass"
+export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
+
+# wait_for <what> <command...> — run the command every $poll seconds until it
+# succeeds; fail after $timeout seconds.
+wait_for() {
+    _what=$1
+    shift
+    _waited=0
+    until "$@"; do
+        [ "$_waited" -lt "$timeout" ] || die "timed out after ${timeout}s waiting for $_what"
+        sleep "$poll"
+        _waited=$((_waited + poll))
+    done
+}
+
+# checks_green <slug> <pr> — 0 when the required checks passed (or the repo has
+# none), 1 while pending; dies on a failure.
+checks_green() {
+    _out=$(gh pr checks "$2" --repo "$1" --required 2>&1) && return 0
+    _rc=$?
+    case "$_out" in
+        *"no checks reported"*|*"no required checks"*) return 0 ;;
+    esac
+    # gh exits 8 while checks are pending, 1 on a failure.
+    [ "$_rc" -eq 8 ] && return 1
+    printf '%s\n' "$_out" >&2
+    die "required checks failed on $1#$2"
+}
+
+publish_run_done() {
+    _rj=$(gh run list --repo "$1" --workflow publish.yml --branch "$2" -L 1 \
+        --json status,conclusion --jq '.[0] | "\(.status) \(.conclusion)"' 2>/dev/null) || return 1
+    case "$_rj" in
+        "completed success") return 0 ;;
+        "completed "*) die "publish.yml failed on $1 $2 ($_rj)" ;;
+        *) return 1 ;;
+    esac
+}
+
+release_crate() {
+    crate=$1
+    version=$(crate_version "$crate")
+    slug=$(crate_slug "$crate")
+    [ -n "$version" ] || die "$crate: no version in crates/$crate/Cargo.toml"
+    [ -n "$slug" ] || die "$crate: no repository field in crates/$crate/Cargo.toml"
+    tag="v$version"
+    sha=$(git rev-parse --short HEAD)
+    branch="sync/monorepo-$sha"
+
+    if crate_published "$crate" "$version"; then
+        say "$crate $version is already on crates.io; skipping"
+        return 0
+    fi
+
+    sibs=$(crate_siblings "crates/$crate" "$crate" | tr '\n' ' ')
+    if [ "$dry_run" -eq 1 ]; then
+        say "plan for $crate $version ($slug):"
+        echo "    1. sync     ci/tasks/sync-crate $crate (PR from $branch, or reuse an open one)"
+        echo "    2. lock     cargo update -p <sibling> for published siblings [${sibs:-none}]; cargo check --workspace --locked"
+        echo "    3. merge    wait for required checks, squash-merge with the sync PR title"
+        echo "    4. tag      $tag on $slug main, after checking its Cargo.toml version is $version"
+        echo "    5. publish  wait for publish.yml on $tag, then for $crate $version on crates.io"
+        return 0
+    fi
+
+    say "== $crate $version =="
+
+    # 1. sync
+    pr=$(gh pr list --repo "$slug" --head "$branch" --state open --json number --jq '.[0].number // empty')
+    if [ -n "$pr" ]; then
+        say "$crate: reusing open sync PR $slug#$pr"
+    else
+        out=$(ci/tasks/sync-crate "$crate" 2>&1) || { printf '%s\n' "$out" >&2; die "$crate: sync-crate failed"; }
+        printf '%s\n' "$out"
+        pr=$(gh pr list --repo "$slug" --head "$branch" --state open --json number --jq '.[0].number // empty')
+        if [ -z "$pr" ]; then
+            case "$out" in
+                *"nothing to do"*) say "$crate: standalone already matches the monorepo; no sync PR" ;;
+                *) die "$crate: sync-crate opened no PR for $branch" ;;
+            esac
+        fi
+    fi
+
+    if [ -n "$pr" ]; then
+        # 2. lock refresh against the siblings that are now on crates.io
+        refresh_lock "$crate" "$slug" "$branch"
+        # 3. merge
+        title=$(gh pr view "$pr" --repo "$slug" --json title --jq .title)
+        say "$crate: waiting for required checks on $slug#$pr"
+        wait_for "required checks on $slug#$pr" checks_green "$slug" "$pr"
+        gh pr merge "$pr" --repo "$slug" --squash --subject "$title" \
+            || die "$crate: merge of $slug#$pr was refused"
+        say "$crate: merged $slug#$pr"
+    fi
+
+    # 4. tag
+    tag_crate "$crate" "$slug" "$version" "$tag"
+
+    # 5. publish
+    say "$crate: waiting for publish.yml on $tag"
+    wait_for "publish.yml on $slug $tag" publish_run_done "$slug" "$tag"
+    say "$crate: waiting for $version on crates.io"
+    wait_for "$crate $version on crates.io" crate_published "$crate" "$version"
+    say "$crate $version is published"
+}
+
+# refresh_lock <crate> <slug> <branch> — bring the sync branch's Cargo.lock up
+# to the published siblings and push the result.
+refresh_lock() {
+    _c=$1
+    _dir="$workdir/lock-$_c"
+    rm -rf "$_dir"
+    git clone --quiet --branch "$3" "https://github.com/$2.git" "$_dir" \
+        || die "$_c: cannot clone $2 branch $3"
+    [ -f "$_dir/Cargo.lock" ] || { say "$_c: no Cargo.lock; nothing to refresh"; return 0; }
+    _n=0
+    for _s in $(crate_siblings "$_dir" "$_c"); do
+        crate_published "$_s" "$(crate_version "$_s")" || continue
+        (cd "$_dir" && cargo update -p "$_s") \
+            || die "$_c: cargo update -p $_s failed"
+        _n=$((_n + 1))
+    done
+    (cd "$_dir" && cargo check --workspace --locked) \
+        || die "$_c: cargo check --workspace --locked fails on $3 even after the lock refresh"
+    if git -C "$_dir" diff --quiet -- Cargo.lock; then
+        say "$_c: Cargo.lock already current ($_n published sibling(s) checked)"
+        return 0
+    fi
+    git -C "$_dir" add Cargo.lock
+    git -C "$_dir" commit -q -m "chore: refresh Cargo.lock for published siblings"
+    git -C "$_dir" push -q origin "HEAD:$3" || die "$_c: cannot push the lock refresh to $2 $3"
+    say "$_c: pushed a Cargo.lock refresh to $3"
+}
+
+# tag_crate <crate> <slug> <version> <tag> — tag the standalone main.
+tag_crate() {
+    _c=$1
+    _dir="$workdir/tag-$_c"
+    rm -rf "$_dir"
+    git clone --quiet --branch main "https://github.com/$2.git" "$_dir" \
+        || die "$_c: cannot clone $2 main"
+    _have=$(crate_field "$_dir/Cargo.toml" version)
+    [ "$_have" = "$3" ] \
+        || die "$_c: $2 main carries version '$_have', not $3; refusing to tag $4"
+    if git -C "$_dir" ls-remote --exit-code --tags origin "refs/tags/$4" >/dev/null 2>&1; then
+        say "$_c: tag $4 already exists on $2"
+        return 0
+    fi
+    git -C "$_dir" tag "$4"
+    git -C "$_dir" push -q origin "refs/tags/$4" || die "$_c: cannot push tag $4 to $2"
+    say "$_c: pushed tag $4 to $2"
+}
+
+found=0
+for name in $(crate_names); do
+    if [ -n "$only" ] && [ "$name" != "$only" ]; then
+        continue
+    fi
+    found=1
+    release_crate "$name"
+done
+[ "$found" -eq 1 ] || die "no crates selected"
+if [ "$dry_run" -eq 1 ]; then
+    say "dry run: nothing changed"
+else
+    say "done"
+fi
