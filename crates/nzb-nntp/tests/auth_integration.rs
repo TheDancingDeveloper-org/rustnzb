@@ -14,6 +14,7 @@ use nzb_nntp::{NntpConnection, ServerConfig};
 
 static INIT: Once = Once::new();
 
+#[allow(deprecated)] // rustls 0.23.48+: ring has no post-quantum support; crate stays on ring
 fn init_crypto() {
     INIT.call_once(|| {
         rustls::crypto::ring::default_provider()
