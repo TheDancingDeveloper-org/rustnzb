@@ -2738,6 +2738,18 @@ fn parse_socks5_url(url: &str) -> Result<Socks5Proxy, String> {
     })
 }
 
+/// The rustls `ring` crypto provider, with the same cipher suites, key
+/// exchange groups and signature algorithms as before.
+///
+/// rustls 0.23.48 deprecated `ring::default_provider()` ("no support for
+/// post-quantum algorithms"); the only alternative is the `aws-lc-rs`
+/// provider, which would change the TLS handshake and the build. The crate
+/// stays on `ring`, so the deprecation is allowed in this one place.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Build a `rustls::ClientConfig` for NNTP TLS connections.
 ///
 /// Three verification modes, in priority order:
@@ -2753,7 +2765,7 @@ fn build_tls_config(
     verify_certs: bool,
     trusted_fingerprint: Option<&str>,
 ) -> NntpResult<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
 
     if let Some(fp_hex) = trusted_fingerprint {
         let expected = parse_fingerprint(fp_hex).ok_or_else(|| {
@@ -2855,7 +2867,7 @@ impl rustls::client::danger::ServerCertVerifier for FingerprintVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -2907,7 +2919,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
