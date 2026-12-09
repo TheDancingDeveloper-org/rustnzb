@@ -1,0 +1,69 @@
+#!/bin/sh
+set -eu
+
+# crate-standalone-check <name> [cargo test args...] — prove one nzb-* crate
+# builds and tests on its own, the way its standalone repo will.
+#
+# Exports crates/<name> at HEAD into a temp dir with ci/crate-export.sh (the
+# tree sync-crate would ship), then runs `cargo test --workspace` there.
+# Sibling crates the exported manifests depend on resolve from crates.io when
+# their monorepo version is already published; an unpublished sibling is
+# exported too and substituted with a [patch.crates-io] path override, so the
+# check works before the release chain reaches it. Nothing outside the temp
+# dir is written. It catches the WI-5288 (a feature the workspace hid),
+# WI-5306 (an include path leaving the crate) and WI-5319 (a dropped
+# dev-dependency) class of bug before a release.
+#
+# Needs network for crates.io.
+
+crate=${1:?usage: crate-standalone-check <nzb-crate-name> [cargo test args...]}
+shift
+
+TASK_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$TASK_DIR/../.." && pwd)
+cd "$REPO_ROOT"
+. ci/crate-export.sh
+. ci/crate-release.sh
+
+crate_names | grep -qx "$crate" \
+    || { echo "$crate is not a synced nzb-* crate (see $crate_list)" >&2; exit 2; }
+command -v cargo >/dev/null 2>&1 || { echo "the cargo CLI is required" >&2; exit 127; }
+
+workdir=$(mktemp -d)
+trap 'rm -rf "$workdir"' EXIT
+
+root="$workdir/$crate"
+crate_export "$crate" "$root"
+
+# Walk the sibling dependencies transitively; export each unpublished one.
+patches=""
+queue=$crate
+seen=" $crate "
+while [ -n "$queue" ]; do
+    cur=${queue%% *}
+    rest=${queue#"$cur"}
+    queue=${rest# }
+    for sib in $(crate_siblings "$workdir/$cur" "$cur"); do
+        case "$seen" in *" $sib "*) continue ;; esac
+        seen="$seen$sib "
+        sv=$(crate_version "$sib")
+        if crate_published "$sib" "$sv"; then
+            echo "crate-standalone-check: $sib $sv is on crates.io; using it"
+            continue
+        fi
+        echo "crate-standalone-check: $sib $sv is not on crates.io; patching in its export"
+        crate_export "$sib" "$workdir/$sib"
+        patches="$patches$sib = { path = \"$workdir/$sib\" }
+"
+        queue="$queue $sib"
+    done
+done
+
+if [ -n "$patches" ]; then
+    printf '\n[patch.crates-io]\n%s' "$patches" >>"$root/Cargo.toml"
+fi
+
+echo "crate-standalone-check: cargo test --workspace in the standalone export of $crate"
+cd "$root"
+cargo test --workspace "$@"
+echo "crate-standalone-check: $crate builds and tests standalone"
