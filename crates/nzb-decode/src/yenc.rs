@@ -1,6 +1,8 @@
 //! yEnc decoder — delegates to the `yenc-simd` crate (SIMD-accelerated).
 
-pub use yenc_simd::{YencDecodeResult, YencError, decode_yenc, encode_article};
+pub use yenc_simd::{
+    YencDecodeResult, YencError, YencMetadata, decode_yenc, decode_yenc_into, encode_article,
+};
 
 #[cfg(test)]
 mod tests {
