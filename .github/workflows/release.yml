@@ -101,7 +101,7 @@ jobs:
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GHCR_TOKEN }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and publish multi-architecture release image once
         id: build
         uses: docker/build-push-action@v7
@@ -151,7 +151,7 @@ jobs:
       - name: Copy the same release manifest to the Forgejo rollback registry
         if: vars.RUSTNZB_MIRROR_IMAGE != ''
         env:
-          GH_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FORGEJO_TOKEN: ${{ secrets.FORGEJO_CARGO_TOKEN }}
           MIRROR_IMAGE: ${{ vars.RUSTNZB_MIRROR_IMAGE }}
           MOVING_TAG: ${{ steps.channel.outputs.moving }}
@@ -177,7 +177,7 @@ jobs:
             '
       - name: Copy the same release manifest to the old public GHCR namespace
         env:
-          GH_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OLD_GHCR_TOKEN: ${{ secrets.OLD_GHCR_TOKEN }}
           MOVING_TAG: ${{ steps.channel.outputs.moving }}
           SKOPEO_IMAGE: quay.io/skopeo/stable:v1.19@sha256:77e6c8901f6976bdfa87b8b14c40b96de754794c492d8ed295f77fba1454a4ab
@@ -353,7 +353,7 @@ jobs:
           retention-days: 30
       - name: Create or update the GitHub release and upload assets
         env:
-          GH_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
           auth=(-H 'Accept: application/vnd.github+json' -H "Authorization: Bearer $GH_TOKEN" -H 'X-GitHub-Api-Version: 2022-11-28')
