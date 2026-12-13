@@ -1,6 +1,87 @@
 # Performance status
 
-Last updated: 2026-10-20 UTC
+Last updated: 2026-12-13 UTC
+
+## Decoded-output buffer pool (#327): before/after (2026-12-13)
+
+Node B (i7-13700, 24 threads, shared host), `6214c55` (before) against
+`245bdf0` (after, PR #362). Both images come from the repository `Dockerfile`
+(static musl). Each run used a fresh container against the `benchnzb` loopback
+mock NNTP server and the `benchnzb` fixtures, with the two images interleaved.
+Every output matched the source SHA-256. A small driver timed the runs at 50 ms
+resolution instead of the `benchnzb` orchestrator (1 s polling), because the
+SABnzbd leg stalled on a `/downloads` permission error. There is therefore no
+SABnzbd comparison here.
+
+| Scenario (connections / pipeline) | n per image | Metric | Before | After |
+| --- | ---: | --- | ---: | ---: |
+| 5 GiB raw (8 / 2) | 10 | median MiB/s (min–max) | 890 (808–949) | 874 (787–970) |
+| | | mean system CPU s | 4.79 | 2.99 |
+| | | mean user CPU s | 25.31 | 25.64 |
+| | | median minor faults | 1,365,383 | 42,945 |
+| | | median peak RSS MB | 51.3 | 53.2 |
+| 5 GiB raw (20 / 1) | 5 | median MiB/s (min–max) | 822 (812–905) | 967 (823–992) |
+| | | mean system CPU s | 6.24 | 4.09 |
+| | | median minor faults | 1,370,327 | 45,799 |
+| 4 GiB par2, 3 articles missing (20 / 1) | 3 | median s | 10.22 | 9.96 |
+| | | mean system CPU s | 9.58 | 7.50 |
+
+Minor faults fell 97% and system CPU about 35% on the raw download. Throughput
+at 8 / 2 did not change: the ranges overlap and the medians differ by less than
+the spread. At 20 / 1 the median rose 18%, but n = 5 and the ranges overlap, so
+treat that as a likely gain, not a proven one. Peak RSS rose 2–9 MB.
+
+### Allocator and page-fault share of CPU
+
+`perf record -F 999 -g` on the rustnzb process during the 5 GiB raw download,
+three captures per image at 8 / 2, using the same build with symbols kept.
+Samples are classified by call stack; values are means.
+
+| Share of sampled CPU | Before | After |
+| --- | ---: | ---: |
+| Anonymous page faults (including zeroing) | 5.20% | 0.22% |
+| `mmap`/`munmap`/`madvise` syscalls | 1.42% | 0.07% |
+| Userspace `malloc`/`free` | 0.35% | 0.37% |
+| **Total allocator and page-fault cost** | **6.97%** | **0.66%** |
+
+Two further captures of the after image at 20 / 1 gave 0.64% and 0.56%. Before
+the change, about 4.8–5.1 points of the total were faults raised inside
+`decode_body_avx2`; after it, about 0.01. The `kernel_init_pages` that remains
+(about 1.9%) is page cache for the output file, under `pwrite`, not allocator
+work. The 14–17% quoted further down used a looser definition that also counted
+copy and file-write symbols, so compare against the 6.97% here instead.
+
+**Decision:** the result is far below the 5% bar for a per-article arena
+allocator, so #355 is not needed. The largest remaining costs are yEnc decode
+(about 34%), `read_multiline_body` (about 14%) and
+`tokio::runtime::Handle::current` (about 12%, from the per-line timeout).
+
+## PGO retest on the same target (#328, 2026-12-13)
+
+This repeats the inconclusive 2026-11-30 experiment after #327, with its known
+flaws fixed. Both the instrumented and the optimized binary are native
+`x86_64-unknown-linux-musl` builds of `245bdf0` from a clean export, rustc
+1.100.0, thin LTO, one codegen unit. The profile came from `sz5gb_raw` plus
+`damaged_1gb_par2`. Runs were interleaved, n = 10 per image and scenario, and
+every output matched the source SHA-256.
+
+| Metric | Default | PGO |
+| --- | ---: | ---: |
+| 5 GiB raw, median MiB/s (min–max) | 709 (600–781) | 707 (617–746) |
+| 5 GiB raw, mean user CPU s | 21.56 | 20.18 (−6.4%) |
+| 4 GiB par2 repair, median s (min–max) | 9.81 (9.71–10.24) | 9.80 (9.64–10.21) |
+| 4 GiB par2 repair, mean user CPU s | 24.76 | 23.62 (−4.6%) |
+| Peak RSS MB, raw / repair (median) | 53.5 / 88.1 | 57.2 / 92.0 |
+| Binary size, unstripped bytes | 43,912,232 | 45,171,032 (+2.9%) |
+| Build time s (one build each) | 270 | 262, plus the instrumented build (280) and workload |
+
+PGO saves about 5–6% of user CPU and changes neither throughput nor repair
+time. The profile was trained on one of the two measured scenarios and a
+smaller version of the other, so this is close to a best case.
+
+**Decision:** not adopted. A CPU saving of this size does not justify a second
+release build, a stored profile and its upkeep. These throughput figures should
+not be compared with the #327 table: the build path and the host load differed.
 
 ## In-flight repair fold — damaged-set cost (2026-10-20)
 
