@@ -16,6 +16,7 @@
 
 pub mod article_failure;
 pub mod bandwidth;
+mod decoded_pool;
 pub mod dispatch_engine;
 pub mod download_engine;
 mod held_volumes;

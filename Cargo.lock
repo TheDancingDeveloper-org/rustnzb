@@ -4333,8 +4333,7 @@ dependencies = [
 [[package]]
 name = "yenc-simd"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a33092857e41bb8d4868df26b7706277a3b1ea9ef44e100b95a85401371a94d7"
+source = "git+https://github.com/TheDancingDeveloper-org/rust-yenc-simd?rev=462563ac3c7c7ecadf579aff601eabbee15e2dc3#462563ac3c7c7ecadf579aff601eabbee15e2dc3"
 dependencies = [
  "crc32fast",
  "thiserror 2.0.20",

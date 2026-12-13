@@ -36,7 +36,7 @@ tokio = { version = "1", features = ["full", "test-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 serial_test = "3"
-yenc-simd = "0.1"
+yenc-simd = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
 nzb-postproc = { version = "0.2.12", path = "../nzb-postproc" }
 

@@ -83,7 +83,9 @@ nzb-decode = { version = "0.1.9", path = "crates/nzb-decode" }
 mock-nntp-server = { version = "0.1.0", path = "crates/mock-nntp-server" }
 rust-par2 = { version = "0.2.0" }
 md-5 = "0.11"
-yenc-simd = { version = "0.1.1" }
+# decode_yenc_into (rust-yenc-simd#10) is on main but not yet on crates.io; pin
+# the merge commit until 0.1.2 is published, then drop `git`/`rev`.
+yenc-simd = { version = "0.1.1", git = "https://github.com/TheDancingDeveloper-org/rust-yenc-simd", rev = "462563ac3c7c7ecadf579aff601eabbee15e2dc3" }
 
 [patch.crates-io]
 nzb-web = { path = "crates/nzb-web" }

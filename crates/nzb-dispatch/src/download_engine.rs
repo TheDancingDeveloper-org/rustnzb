@@ -44,7 +44,7 @@ use tracing::{debug, error, info, trace, warn};
 use nzb_core::config::ServerConfig;
 use nzb_core::models::NzbJob;
 use nzb_decode::FileAssembler;
-use nzb_decode::yenc::decode_yenc;
+use nzb_decode::yenc::{YencMetadata, decode_yenc_into};
 use nzb_nntp::Pipeline;
 use nzb_nntp::budget::{BudgetPermit, BudgetRegistry, BudgetTier, ServerBudget};
 use nzb_nntp::connection::{ConnectionState, NntpConnection};
@@ -4194,7 +4194,7 @@ type YencSizeRange = (u64, u64, u64, bool);
 /// the file and is rejected too.
 fn validated_write_offset(
     segment_number: u32,
-    decoded: &nzb_decode::YencDecodeResult,
+    decoded: &YencMetadata,
     data_len: u64,
     declared_bytes: Option<u64>,
     pinned_size: Option<u64>,
@@ -4265,7 +4265,9 @@ type PinnedSizes = Arc<Mutex<HashMap<String, YencSizeRange>>>;
 /// force the runtime to migrate the worker's other tasks on every article.
 ///
 /// The body buffer is handed back alongside the result so the caller can
-/// return it to the connection's pool.
+/// return it to the connection's pool. The decoded output goes into a buffer
+/// from [`DECODED_BUFFERS`](crate::decoded_pool::DECODED_BUFFERS), which is
+/// returned there once the article is written (#327).
 async fn decode_and_assemble_offloaded(
     item: &WorkItem,
     raw_data: Vec<u8>,
@@ -4276,7 +4278,16 @@ async fn decode_and_assemble_offloaded(
     let assembler = Arc::clone(assembler);
     let pinned = pinned_file_sizes.cloned();
     let joined = tokio::task::spawn_blocking(move || {
-        let result = decode_and_assemble(&task_item, &raw_data, &assembler, pinned.as_deref());
+        let pool = &crate::decoded_pool::DECODED_BUFFERS;
+        let mut decoded = pool.take();
+        let result = decode_and_assemble_into(
+            &task_item,
+            &raw_data,
+            &assembler,
+            pinned.as_deref(),
+            &mut decoded,
+        );
+        pool.give(decoded);
         (result, raw_data)
     })
     .await;
@@ -4298,16 +4309,35 @@ thread_local! {
     static DECODES_ON_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
 fn decode_and_assemble(
     item: &WorkItem,
     raw_data: &[u8],
     assembler: &FileAssembler,
     pinned_file_sizes: Option<&Mutex<HashMap<String, YencSizeRange>>>,
 ) -> Result<ProcessResult, ArticleError> {
+    decode_and_assemble_into(
+        item,
+        raw_data,
+        assembler,
+        pinned_file_sizes,
+        &mut Vec::new(),
+    )
+}
+
+/// Decode `raw_data` into `decoded_buf` (cleared first, capacity reused) and
+/// write it to the assembler.
+fn decode_and_assemble_into(
+    item: &WorkItem,
+    raw_data: &[u8],
+    assembler: &FileAssembler,
+    pinned_file_sizes: Option<&Mutex<HashMap<String, YencSizeRange>>>,
+    decoded_buf: &mut Vec<u8>,
+) -> Result<ProcessResult, ArticleError> {
     #[cfg(test)]
     DECODES_ON_THREAD.with(|n| n.set(n.get() + 1));
     let decode_start = Instant::now();
-    let decoded = decode_yenc(raw_data).map_err(|e| {
+    let decoded = decode_yenc_into(raw_data, decoded_buf).map_err(|e| {
         ArticleError::DecodeError(format!(
             "yEnc decode failed for {} seg {}: {e}",
             item.filename, item.segment_number
@@ -4370,7 +4400,7 @@ fn decode_and_assemble(
         pinned_size
     };
 
-    let decoded_len = decoded.data.len() as u64;
+    let decoded_len = decoded_buf.len() as u64;
     let data_begin = validated_write_offset(
         item.segment_number,
         &decoded,
@@ -4407,7 +4437,7 @@ fn decode_and_assemble(
             &item.file_id,
             item.segment_number,
             data_begin,
-            &decoded.data,
+            decoded_buf,
         )
         .map_err(|e| {
             ArticleError::AssemblyError(format!(
@@ -5278,6 +5308,58 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("NZB lists 3 of 4 segments"), "got {text}");
         assert!(!text.contains("Corrupt yEnc"), "got {text}");
+    }
+
+    #[test]
+    fn decode_into_reused_dirty_buffer_writes_only_this_article() {
+        // #327: a pooled buffer arrives with a previous article's bytes and a
+        // larger capacity. Only the new article's bytes may reach the file.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("out.bin");
+        let assembler = FileAssembler::new();
+        assembler
+            .register_file_with_segment_numbers("j1", "f1", path.clone(), &[1, 2], &[], Some(8))
+            .unwrap();
+        let (seg1, _) = yenc_simd::encode_article(b"AAAA", "out.bin", 1, 2, 0, 8);
+        let (seg2, _) = yenc_simd::encode_article(b"BBBB", "out.bin", 2, 2, 4, 8);
+
+        let mut buf = vec![0xEE; 64 * 1024];
+        let cap = buf.capacity();
+        let first = decode_and_assemble_into(
+            &decode_test_item("j1", 1),
+            &seg1,
+            &assembler,
+            None,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(first.decoded_bytes, 4);
+        assert_eq!(buf.capacity(), cap, "capacity is reused, not reallocated");
+        decode_and_assemble_into(
+            &decode_test_item("j1", 2),
+            &seg2,
+            &assembler,
+            None,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(buf, b"BBBB");
+        assert_eq!(std::fs::read(&path).unwrap(), b"AAAABBBB");
+    }
+
+    #[test]
+    fn decode_into_failure_leaves_buffer_empty() {
+        let assembler = FileAssembler::new();
+        let mut buf = b"stale".to_vec();
+        let result = decode_and_assemble_into(
+            &decode_test_item("j1", 1),
+            b"not yenc",
+            &assembler,
+            None,
+            &mut buf,
+        );
+        assert!(matches!(result, Err(ArticleError::DecodeError(_))));
+        assert!(buf.is_empty(), "no stale bytes survive a failed decode");
     }
 
     #[test]
