@@ -5031,15 +5031,22 @@ mod tests {
             }
         });
 
+        // Register every file before starting any write. A stalled write holds
+        // the assembler's file map read-locked, so registering a file after one
+        // has parked would deadlock until the watchdog opens the gate.
         let mut expected = Vec::new();
+        for i in 0..STALLED_WRITES {
+            let path = temp.path().join(format!("out{i}.bin"));
+            assembler
+                .register_file("j1", &format!("f{i}"), path.clone(), 1)
+                .unwrap();
+            expected.push(path);
+        }
+
         let mut handles = Vec::new();
         for i in 0..STALLED_WRITES {
-            let (file_id, path) = (format!("f{i}"), temp.path().join(format!("out{i}.bin")));
-            assembler
-                .register_file("j1", &file_id, path.clone(), 1)
-                .unwrap();
+            let file_id = format!("f{i}");
             let (raw, _) = yenc_simd::encode_article(b"payload", "out.bin", 1, 1, 0, 7);
-            expected.push(path);
             let mut item = decode_test_item("j1", 1);
             item.file_id = file_id;
             let assembler = Arc::clone(&assembler);
