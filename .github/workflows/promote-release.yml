@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   resolve:
-    runs-on: [self-hosted]
+    runs-on: ci-small
     outputs:
       beta_tag: ${{ steps.v.outputs.beta_tag }}
       stable_tag: ${{ steps.v.outputs.stable_tag }}

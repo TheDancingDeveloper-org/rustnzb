@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   coverage:
-    runs-on: [self-hosted]
+    runs-on: [rust-unpriv]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -27,7 +27,7 @@ jobs:
           path: .ci-artifacts/rust-coverage.json
 
   fuzz:
-    runs-on: [self-hosted]
+    runs-on: [rust-unpriv]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
@@ -51,7 +51,7 @@ jobs:
           if-no-files-found: ignore
 
   mutation:
-    runs-on: [self-hosted]
+    runs-on: [rust-unpriv]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -70,7 +70,7 @@ jobs:
           path: .ci-artifacts/mutants
 
   crate-drift:
-    runs-on: [self-hosted]
+    runs-on: ci-small
     steps:
       - uses: actions/checkout@v7
       - name: Diff the standalone nzb-* repos against the monorepo head

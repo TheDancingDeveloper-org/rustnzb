@@ -19,7 +19,7 @@ jobs:
     # Dependabot PRs do not need another policy scan on the self-hosted
     # runner; the workflow check is recorded as successful when skipped.
     if: github.event_name != 'pull_request' || github.event.pull_request.user.type != 'Bot'
-    runs-on: [self-hosted]
+    runs-on: ci-small
     steps:
       - uses: actions/checkout@v7
         with:

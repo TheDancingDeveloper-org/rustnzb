@@ -20,8 +20,8 @@ concurrency:
 
 jobs:
   dependency-review:
-    # Self-hosted to satisfy the runner-policy gate, matching the rest of CI.
-    runs-on: [self-hosted]
+    # ci-small (ARC, no Docker) satisfies the runner-policy gate.
+    runs-on: ci-small
     permissions:
       contents: read
       # Needed to post the review summary comment on the PR.
