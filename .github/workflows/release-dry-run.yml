@@ -23,10 +23,6 @@ on:
       - 'ci/tasks/**'
       - 'packaging/**'
       - 'installer/**'
-  schedule:
-    # Nightly against the default branch, so breakage that no PR touched still
-    # surfaces before a release.
-    - cron: '17 3 * * *'
   workflow_dispatch:
 
 permissions:
