@@ -2357,6 +2357,9 @@ fn apply_live_patch(state: &AppState, applied: &[String]) {
             .queue_manager
             .set_speed_limit(config.general.speed_limit_bps);
     }
+    if applied.iter().any(|key| key.starts_with("postproc.")) {
+        state.queue_manager.set_content_check(&config.postproc);
+    }
 }
 
 /// GET /api/config -- The persisted configuration, with secrets masked.

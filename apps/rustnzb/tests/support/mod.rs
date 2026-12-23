@@ -101,6 +101,7 @@ async fn start_test_server_inner(
         config_version: base.config_version,
         notifications: base.notifications,
         par2: base.par2,
+        postproc: base.postproc,
         schedule: base.schedule,
     };
 
