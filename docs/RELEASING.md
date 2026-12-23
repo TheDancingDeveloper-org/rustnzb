@@ -49,7 +49,10 @@ takes the rebuild path below.
    The installer takes its version from the release tag at build time.
 2. In [CHANGELOG.md](../CHANGELOG.md), move the `[Unreleased]` entries under
    a new `## [X.Y.Z] - YYYY-MM-DD` heading, and add its compare link at the
-   bottom. Entries follow the conventional-commit subjects since the last
+   bottom. Pull requests add their entries as fragments in
+   [`changes/`](../changes/README.md): group them by their bold category
+   under that heading, then `git rm` the consumed fragments (keep
+   `changes/README.md`). Entries follow the conventional-commit subjects since the last
    tag: `feat` under Added, `fix` under Fixed, `perf` under Performance,
    `docs` under Documentation.
 3. Run the checks in [DEVELOPMENT.md](DEVELOPMENT.md).
