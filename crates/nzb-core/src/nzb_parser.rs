@@ -401,11 +401,7 @@ fn disambiguate_duplicate_filenames(files: &mut Vec<NzbFile>, job_name: &str) {
         std::collections::HashSet::with_capacity(files.len());
     let before = files.len();
     files.retain(|file| {
-        let mut ids: Vec<String> = file
-            .articles
-            .iter()
-            .map(|a| a.message_id.clone())
-            .collect();
+        let mut ids: Vec<String> = file.articles.iter().map(|a| a.message_id.clone()).collect();
         ids.sort();
         entries.insert((file.filename.to_lowercase(), ids))
     });
