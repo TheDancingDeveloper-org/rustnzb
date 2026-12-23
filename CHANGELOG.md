@@ -13,6 +13,10 @@ also carries generated release notes with the merged pull requests.
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-23
+
+Stable release of 1.8.0-beta.1, with no further changes.
+
 ## [1.8.0-beta.1] - 2026-12-23
 
 ### Added
@@ -393,7 +397,8 @@ Tagged on the same commit as 1.5.0-beta.1, with no further changes.
 Releases before 1.5.0 (1.0.0 to 1.4.7) are described on the
 [GitHub Releases page](https://github.com/TheDancingDeveloper-org/rustnzb/releases).
 
-[Unreleased]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.8.0-beta.1...HEAD
+[Unreleased]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.8.0-beta.1...v1.8.0
 [1.8.0-beta.1]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.7.1...v1.8.0-beta.1
 [1.7.0-beta.4]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.7.0-beta.1...v1.7.0-beta.4
 [1.7.0-beta.1]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.6.0-beta.3...v1.7.0-beta.1
