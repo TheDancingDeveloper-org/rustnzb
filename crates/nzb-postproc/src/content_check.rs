@@ -376,6 +376,26 @@ mod tests {
     }
 
     #[test]
+    fn ts_sync_needs_three_packets_at_a_known_stride() {
+        let mut parity = vec![0x11u8; 700];
+        for k in 0..3 {
+            parity[30 + k * 204] = 0x47;
+        }
+        assert!(has_ts_sync(&parity), "204-byte packets");
+
+        let mut two = vec![0x11u8; 700];
+        two[0] = 0x47;
+        two[188] = 0x47;
+        assert!(!has_ts_sync(&two), "two syncs are not enough");
+
+        let mut odd = vec![0x11u8; 700];
+        for k in 0..3 {
+            odd[k * 190] = 0x47;
+        }
+        assert!(!has_ts_sync(&odd), "190 is not a packet size");
+    }
+
+    #[test]
     fn disabled_check_reads_nothing() {
         let dir = tempfile::tempdir().unwrap();
         write_file(
