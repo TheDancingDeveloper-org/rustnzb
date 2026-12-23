@@ -263,6 +263,8 @@ fn parse_nzb_with_passwords(name: &str, data: &[u8]) -> Result<(NzbJob, Vec<Stri
         return Err(NzbError::InvalidNzb("No files found in NZB".into()));
     }
 
+    disambiguate_duplicate_filenames(&mut files, name);
+
     let total_bytes: u64 = files.iter().map(|f| f.bytes).sum();
     let article_count: usize = files.iter().map(|f| f.articles.len()).sum();
     let file_count = files.len();
@@ -375,6 +377,69 @@ fn sanitize_filename(name: &str) -> String {
         return "unnamed".to_string();
     }
     trimmed.to_string()
+}
+
+/// Give every file in a job its own on-disk name.
+///
+/// Each file is assembled at `work_dir/<filename>`. Some indexers rewrite
+/// every subject of an obfuscated post to the release name, so all of its
+/// files (the video, the PAR2 index and the PAR2 volumes) arrive with the
+/// same name. Without this they were all written into one file, which left a
+/// single corrupt file with no PAR2 set to repair it (rustnzb#368).
+///
+/// The first file keeps its name; later ones get ` (2)`, ` (3)`, ... before a
+/// short extension, or at the end of the name. Names are compared
+/// case-insensitively so case-insensitive filesystems cannot collide either.
+/// The real names are restored later from the yEnc headers or PAR2 metadata.
+fn disambiguate_duplicate_filenames(files: &mut [NzbFile], job_name: &str) {
+    let mut taken: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(files.len());
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(files.len());
+    // Reserve every original name first so a suffixed name never takes one.
+    for file in files.iter() {
+        taken.insert(file.filename.to_lowercase());
+    }
+    let mut renamed = 0usize;
+    for file in files.iter_mut() {
+        if seen.insert(file.filename.to_lowercase()) {
+            continue;
+        }
+        let (stem, ext) = split_short_extension(&file.filename);
+        let mut n = 2usize;
+        let candidate = loop {
+            let candidate = format!("{stem} ({n}){ext}");
+            if taken.insert(candidate.to_lowercase()) {
+                break candidate;
+            }
+            n += 1;
+        };
+        seen.insert(candidate.to_lowercase());
+        file.filename = candidate;
+        renamed += 1;
+    }
+    if renamed > 0 {
+        warn!(
+            job = %job_name,
+            renamed,
+            "NZB lists several files under the same name; gave the duplicates unique names"
+        );
+    }
+}
+
+/// Split `name` into `(stem, ".ext")` when it ends in a short alphanumeric
+/// extension (1-5 characters), otherwise `(name, "")`. Release names such as
+/// `Show.S01E01.1080p.WEB.H264-GROUP` have no extension.
+fn split_short_extension(name: &str) -> (&str, &str) {
+    if let Some(dot) = name.rfind('.')
+        && dot > 0
+    {
+        let ext = &name[dot + 1..];
+        if (1..=5).contains(&ext.len()) && ext.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            return (&name[..dot], &name[dot..]);
+        }
+    }
+    (name, "")
 }
 
 /// Extract a filename from an NZB subject line.

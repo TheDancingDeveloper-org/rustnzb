@@ -206,6 +206,102 @@ pub fn find_par2_files(dir: &Path) -> Vec<PathBuf> {
     index_files
 }
 
+/// PAR2 packet magic; every packet starts with it.
+const PAR2_MAGIC: &[u8; 8] = b"PAR2\x00PKT";
+/// Packet type of a recovery slice (only volume files carry these).
+const PAR2_RECOVERY_SLICE: &[u8; 16] = b"PAR 2.0\x00RecvSlic";
+/// Packet header: magic (8), length (8), packet MD5 (16), set id (16), type (16).
+const PAR2_HEADER_LEN: u64 = 64;
+
+/// Count recovery-slice packets in a PAR2 file by walking packet headers.
+///
+/// Returns `None` when the file does not start with a PAR2 packet. Only the
+/// 64-byte headers are read, so even a large volume costs a few seeks.
+fn par2_recovery_slice_count(path: &Path) -> Option<u32> {
+    use std::io::{Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut offset = 0u64;
+    let mut slices = 0u32;
+    let mut header = [0u8; PAR2_HEADER_LEN as usize];
+    while offset + PAR2_HEADER_LEN <= len {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        if file.read_exact(&mut header).is_err() || &header[..8] != PAR2_MAGIC {
+            break;
+        }
+        let packet_len = u64::from_le_bytes(header[8..16].try_into().ok()?);
+        if &header[48..64] == PAR2_RECOVERY_SLICE {
+            slices += 1;
+        }
+        // A packet is at least its header and always a multiple of 4 bytes.
+        if packet_len < PAR2_HEADER_LEN || packet_len % 4 != 0 {
+            break;
+        }
+        offset = offset.checked_add(packet_len)?;
+    }
+    // A file whose first header is not a PAR2 packet is not a PAR2 file.
+    (offset > 0).then_some(slices)
+}
+
+/// Give PAR2 files that arrived without a `.par2` extension one, so the
+/// recovery set is found, verified and used for repair.
+///
+/// Obfuscated posts can name every file after the release (or a random
+/// token) with no extension at all. The PAR2 files are then identified by
+/// their packet magic. The file with no recovery slices becomes
+/// `<name>.par2` (the index); files carrying slices become
+/// `<name>.volNN+MM.par2`, where `MM` is the number of slices, so they are
+/// treated as volumes rather than parsed as an index. Files already named
+/// `*.par2`, or whose target name exists, are left alone. Returns the number
+/// of files renamed. Only the top level of `dir` is scanned.
+pub fn label_unnamed_par2_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.to_lowercase().ends_with(".par2"))
+        })
+        .collect();
+    paths.sort();
+
+    let mut renamed = 0;
+    let mut volume_number = 0u32;
+    for path in paths {
+        let Some(slices) = par2_recovery_slice_count(&path) else {
+            continue;
+        };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let new_name = if slices == 0 {
+            format!("{name}.par2")
+        } else {
+            let first = volume_number;
+            volume_number += slices;
+            format!("{name}.vol{first:02}+{slices:02}.par2")
+        };
+        let target = dir.join(&new_name);
+        if target.exists() {
+            continue;
+        }
+        match std::fs::rename(&path, &target) {
+            Ok(()) => {
+                tracing::info!(from = %name, to = %new_name, "Identified PAR2 file by content");
+                renamed += 1;
+            }
+            Err(e) => tracing::warn!(from = %name, "Failed to label PAR2 file: {e}"),
+        }
+    }
+    renamed
+}
+
 /// Returns true if a filename looks like a par2 volume file (e.g.
 /// `foo.vol00+01.par2` or `foo.vol00-01.par2`) rather than the index file.
 pub(crate) fn is_par2_volume(name_lower: &str) -> bool {
