@@ -2146,6 +2146,8 @@ pub struct QueueManager {
     encrypted_action: Mutex<EncryptedAction>,
     /// `par2.trust_inflight_verify`: let post-processing accept the slice map.
     trust_inflight_verify: AtomicBool,
+    /// `[postproc]` content check settings (rustnzb#369).
+    content_check: Mutex<nzb_postproc::ContentCheckConfig>,
     /// Stage-specific resource gates shared by all post-processing jobs.
     postproc_resources: Arc<PostProcResourcePool>,
     /// Category configs for post-processing decisions.
@@ -2315,6 +2317,7 @@ impl QueueManager {
             complete_action: Mutex::new(None),
             queue_complete_persist: AtomicBool::new(false),
             trust_inflight_verify: AtomicBool::new(true),
+            content_check: Mutex::new(nzb_postproc::ContentCheckConfig::default()),
             postproc_resources: PostProcResourcePool::new(postproc_limits),
             categories: Mutex::new(categories),
             min_free_space: AtomicU64::new(min_free_space),
@@ -2800,6 +2803,15 @@ impl QueueManager {
     /// PAR2 set from disk. Applies to post-processing started afterwards.
     pub fn set_trust_inflight_verify(&self, on: bool) {
         self.trust_inflight_verify.store(on, Ordering::SeqCst);
+    }
+
+    /// `[postproc]` content check: whether finished videos are checked for a
+    /// container header and zero fill, and the zero-filled sample threshold.
+    /// Applies to post-processing started afterwards.
+    pub fn set_content_check(&self, config: &crate::nzb_core::config::PostprocConfig) {
+        let mut check = self.content_check.lock();
+        check.enabled = config.content_check;
+        check.max_zero_block_pct = config.content_check_max_zero_pct.clamp(1, 100);
     }
 
     /// `par2.defer_volumes`: hold PAR2 recovery volumes until the slice map
@@ -4417,6 +4429,7 @@ impl QueueManager {
                 slice_map,
                 trust_inflight_verify: self.trust_inflight_verify.load(Ordering::SeqCst),
                 repair_fold,
+                content_check: self.content_check.lock().clone(),
             };
 
             let pp_span = tracing::info_span!(parent: None, "postproc", job_id = %job_id, pp_level);

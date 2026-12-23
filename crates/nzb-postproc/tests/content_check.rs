@@ -81,3 +81,15 @@ async fn healthy_video_completes() {
     let result = run_pipeline(job.path(), &config(out.path())).await;
     assert!(result.success, "{:?} {:?}", result.error, result.stages);
 }
+
+#[tokio::test]
+async fn disabled_check_lets_a_zero_filled_video_complete() {
+    let job = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    write_video(&job.path().join("Show.S01E01.mkv"), &MKV_MAGIC, false);
+
+    let mut config = config(out.path());
+    config.content_check.enabled = false;
+    let result = run_pipeline(job.path(), &config).await;
+    assert!(result.success, "{:?} {:?}", result.error, result.stages);
+}

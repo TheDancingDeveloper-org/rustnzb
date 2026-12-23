@@ -49,7 +49,7 @@ here so the GUI and a later patch can use one table. Notable ones:
 `general.max_post_processing_jobs`, `general.max_repair_workers`,
 `general.max_extract_workers`, `general.article_timeout_secs`,
 `general.duplicate_policy`, `general.shutdown_timeout_secs`, `otel.*`,
-`notifications.*`, `par2.*`.
+`notifications.*`, `par2.*`, `postproc.*`.
 
 `config.backup.restore` and `config.backup.export_secrets` are actions, not
 fields, so they stay in `nzb-web::auth_class::ACTION_SENSITIVE_KEYS` and are not registry rows.
