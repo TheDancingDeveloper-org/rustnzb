@@ -387,11 +387,37 @@ fn sanitize_filename(name: &str) -> String {
 /// same name. Without this they were all written into one file, which left a
 /// single corrupt file with no PAR2 set to repair it (rustnzb#368).
 ///
-/// The first file keeps its name; later ones get ` (2)`, ` (3)`, ... before a
-/// short extension, or at the end of the name. Names are compared
-/// case-insensitively so case-insensitive filesystems cannot collide either.
-/// The real names are restored later from the yEnc headers or PAR2 metadata.
-fn disambiguate_duplicate_filenames(files: &mut [NzbFile], job_name: &str) {
+/// An entry that repeats an earlier one exactly (same name and same article
+/// message-ids, as some reposts and fills produce) is dropped: it is the same
+/// file, and keeping it would deliver a second copy.
+///
+/// Otherwise the first file keeps its name; later ones get ` (2)`, ` (3)`,
+/// ... before a short extension, or at the end of the name. Names are
+/// compared case-insensitively so case-insensitive filesystems cannot collide
+/// either. The real names are restored later from the yEnc headers or PAR2
+/// metadata.
+fn disambiguate_duplicate_filenames(files: &mut Vec<NzbFile>, job_name: &str) {
+    let mut entries: std::collections::HashSet<(String, Vec<String>)> =
+        std::collections::HashSet::with_capacity(files.len());
+    let before = files.len();
+    files.retain(|file| {
+        let mut ids: Vec<String> = file
+            .articles
+            .iter()
+            .map(|a| a.message_id.clone())
+            .collect();
+        ids.sort();
+        entries.insert((file.filename.to_lowercase(), ids))
+    });
+    let dropped = before - files.len();
+    if dropped > 0 {
+        warn!(
+            job = %job_name,
+            dropped,
+            "NZB lists the same file more than once; kept one copy"
+        );
+    }
+
     let mut taken: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(files.len());
     let mut seen: std::collections::HashSet<String> =
@@ -852,6 +878,25 @@ mod tests {
         let job = parse_nzb("dup", nzb).unwrap();
         let names: Vec<&str> = job.files.iter().map(|f| f.filename.as_str()).collect();
         assert_eq!(names, ["a.mkv", "A (3).MKV", "a (2).mkv", "b.par2"]);
+    }
+
+    /// A repost listing the very same file twice is one file, not two.
+    #[test]
+    fn exact_repeated_entries_are_dropped_not_renamed() {
+        let nzb = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p" date="1" subject="&quot;a.mkv&quot; (1/2)"><groups><group>g</group></groups>
+    <segments><segment number="1" bytes="1">m1@x</segment><segment number="2" bytes="1">m2@x</segment></segments></file>
+  <file poster="p" date="2" subject="&quot;a.mkv&quot; (1/2)"><groups><group>g</group></groups>
+    <segments><segment number="2" bytes="1">m2@x</segment><segment number="1" bytes="1">m1@x</segment></segments></file>
+  <file poster="p" date="3" subject="&quot;a.mkv&quot; (1/1)"><groups><group>g</group></groups>
+    <segments><segment number="1" bytes="1">m9@x</segment></segments></file>
+</nzb>"#;
+        let job = parse_nzb("repost", nzb).unwrap();
+        let names: Vec<&str> = job.files.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(names, ["a.mkv", "a (2).mkv"]);
+        assert_eq!(job.file_count, 2);
+        assert_eq!(job.article_count, 3);
     }
 
     #[test]

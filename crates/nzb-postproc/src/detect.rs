@@ -240,7 +240,10 @@ fn par2_recovery_slice_count(path: &Path) -> Option<u32> {
         }
         offset = offset.checked_add(packet_len)?;
     }
-    // A file whose first header is not a PAR2 packet is not a PAR2 file.
+    // A file whose first header is not a PAR2 packet is not a PAR2 file. A
+    // damaged volume whose walk stops before its first recovery slice counts
+    // as an index here; that is harmless, as parse_par2_sets collapses index
+    // files by recovery set id and rust-par2 reads slices from every *.par2.
     (offset > 0).then_some(slices)
 }
 
