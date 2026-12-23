@@ -14,12 +14,10 @@ const RELEASE: &str = "Show.S06E05.German.1080p.WEB.H264-GRP";
 /// `RELEASE (2)`, `RELEASE (3)`, ... with no extensions.
 fn write_unlabelled(release: &DamageRelease, dir: &Path) {
     std::fs::write(dir.join(RELEASE), &release.data_files[0].payload).unwrap();
-    let mut n = 2;
-    for payload in std::iter::once(&release.par2_index.payload)
-        .chain(release.volumes.iter().map(|v| &v.file.payload))
-    {
+    let par2_payloads = std::iter::once(&release.par2_index.payload)
+        .chain(release.volumes.iter().map(|v| &v.file.payload));
+    for (n, payload) in (2..).zip(par2_payloads) {
         std::fs::write(dir.join(format!("{RELEASE} ({n})")), payload).unwrap();
-        n += 1;
     }
 }
 
