@@ -52,9 +52,10 @@ takes the rebuild path below.
    bottom. Pull requests add their entries as fragments in
    [`changes/`](../changes/README.md): group them by their bold category
    under that heading, then `git rm` the consumed fragments (keep
-   `changes/README.md`). Entries follow the conventional-commit subjects since the last
-   tag: `feat` under Added, `fix` under Fixed, `perf` under Performance,
-   `docs` under Documentation.
+   `changes/README.md`). Changes that landed without a fragment are taken
+   from the conventional-commit subjects since the last tag: `feat` under
+   Added, `fix` under Fixed, `perf` under Performance, `docs` under
+   Documentation.
 3. Run the checks in [DEVELOPMENT.md](DEVELOPMENT.md).
 4. Merge the release change to `main` through a reviewed pull request.
 5. Create and push an annotated `vX.Y.Z` tag on that `main` commit.
