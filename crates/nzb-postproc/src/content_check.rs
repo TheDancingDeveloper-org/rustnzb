@@ -256,12 +256,12 @@ mod tests {
     }
 
     /// A file of `len` bytes starting with `head`, filled with non-zero data
-    /// except for the byte ranges in `zero`.
-    fn write_file(path: &Path, head: &[u8], len: usize, zero: &[std::ops::Range<usize>]) {
+    /// except for the `(start, end)` byte ranges in `zero`.
+    fn write_file(path: &Path, head: &[u8], len: usize, zero: &[(usize, usize)]) {
         let mut data: Vec<u8> = (0..len).map(|i| (i % 251) as u8 | 1).collect();
         data[..head.len()].copy_from_slice(head);
-        for range in zero {
-            data[range.clone()].fill(0);
+        for &(start, end) in zero {
+            data[start..end].fill(0);
         }
         File::create(path).unwrap().write_all(&data).unwrap();
     }
@@ -289,7 +289,7 @@ mod tests {
             &dir.path().join("Show.S01E01.mkv"),
             &MKV_MAGIC,
             len,
-            &[8192..len],
+            &[(8192, len)],
         );
         let report = check_dirs(&[dir.path()], &config());
         assert_eq!(report.failures.len(), 1);
@@ -305,7 +305,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let len = 256 * 1024;
         // One zeroed region covering a single sample of 16 (6%).
-        write_file(&dir.path().join("a.mkv"), &MKV_MAGIC, len, &[16384..24576]);
+        write_file(
+            &dir.path().join("a.mkv"),
+            &MKV_MAGIC,
+            len,
+            &[(16384, 24576)],
+        );
         let report = check_dirs(&[dir.path()], &config());
         assert!(report.failures.is_empty(), "{:?}", report.failures);
     }
@@ -356,7 +361,7 @@ mod tests {
             &dir.path().join("a.mkv"),
             b"\0\0\0\0",
             128 * 1024,
-            &[0..128 * 1024],
+            &[(0, 128 * 1024)],
         );
         let config = ContentCheckConfig {
             enabled: false,
@@ -393,7 +398,7 @@ mod tests {
     fn threshold_100_keeps_only_the_magic_test() {
         let dir = tempfile::tempdir().unwrap();
         let len = 256 * 1024;
-        write_file(&dir.path().join("a.mkv"), &MKV_MAGIC, len, &[8192..len]);
+        write_file(&dir.path().join("a.mkv"), &MKV_MAGIC, len, &[(8192, len)]);
         let config = ContentCheckConfig {
             max_zero_block_pct: 100,
             ..config()
