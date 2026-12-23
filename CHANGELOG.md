@@ -13,6 +13,16 @@ also carries generated release notes with the merged pull requests.
 
 ## [Unreleased]
 
+## [1.8.0-beta.1] - 2026-12-23
+
+### Added
+
+- **postproc:** a content check fails a job when its video is mostly zero bytes or has no valid container header, so Sonarr and Radarr blocklist the fake or broken release and search again. It is on by default and set under `[postproc]` (#369).
+
+### Fixed
+
+- **postproc:** obfuscated posts whose NZB gives every file the same name are now downloaded as separate files, and PAR2 files without a `.par2` extension are recognised, so these jobs are verified, repaired and renamed instead of completing as one corrupt file (#368).
+
 ## [1.7.0-beta.8] - 2026-10-23
 
 **Rollback warning:** beta.7 and earlier cannot read the hashed
@@ -383,7 +393,8 @@ Tagged on the same commit as 1.5.0-beta.1, with no further changes.
 Releases before 1.5.0 (1.0.0 to 1.4.7) are described on the
 [GitHub Releases page](https://github.com/TheDancingDeveloper-org/rustnzb/releases).
 
-[Unreleased]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.7.0-beta.4...HEAD
+[Unreleased]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.8.0-beta.1...HEAD
+[1.8.0-beta.1]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.7.1...v1.8.0-beta.1
 [1.7.0-beta.4]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.7.0-beta.1...v1.7.0-beta.4
 [1.7.0-beta.1]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.6.0-beta.3...v1.7.0-beta.1
 [1.6.0-beta.3]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.6.0-beta.2...v1.6.0-beta.3
