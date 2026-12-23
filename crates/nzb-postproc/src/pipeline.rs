@@ -16,6 +16,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::detect::{
     ArchiveType, find_archives, find_cleanup_files, find_par2_files, is_par2_volume,
+    label_unnamed_par2_files,
 };
 use crate::fold_repair::repair_from_fold;
 use crate::inflight::{VerifySource, map_fits, verify_set};
@@ -458,6 +459,12 @@ async fn run_stages(
     //
     // When articles_failed == 0 the files are known-good from CRC checks
     // during yEnc decode, so we skip the expensive MD5 verification pass.
+    // Obfuscated posts may carry PAR2 files with no `.par2` extension
+    // (rustnzb#368); name them by content so the set is found below.
+    let labelled = label_unnamed_par2_files(job_dir);
+    if labelled > 0 {
+        info!(labelled, "Labelled PAR2 files identified by content");
+    }
     let par2_files = find_par2_files(job_dir);
 
     info!(
@@ -844,18 +851,19 @@ async fn run_stages(
 /// stores for each file) and renames them to what PAR2 expects. This is the
 /// same approach used by SABnzbd's `decode_par2()`.
 fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path) {
-    // Build a map of expected hash_16k → par2 filename
+    // Map expected hash_16k → par2 filename, for the files not yet present
+    // under their PAR2 name. A set where some files kept their names and
+    // others were obfuscated (rustnzb#368) still gets the rest renamed.
     let mut expected: std::collections::HashMap<[u8; 16], &str> = std::collections::HashMap::new();
+    let mut present: HashSet<&str> = HashSet::new();
     for par2_file in file_set.files.values() {
-        expected.insert(par2_file.hash_16k, &par2_file.filename);
+        if dir.join(&par2_file.filename).exists() {
+            present.insert(&par2_file.filename);
+        } else {
+            expected.insert(par2_file.hash_16k, &par2_file.filename);
+        }
     }
-
-    // Check if any PAR2-expected files are already present — if so, no renaming needed
-    let any_match = file_set
-        .files
-        .values()
-        .any(|f| dir.join(&f.filename).exists());
-    if any_match {
+    if expected.is_empty() {
         return;
     }
 
@@ -876,8 +884,9 @@ fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path) {
             None => continue,
         };
 
-        // Skip PAR2 files themselves — they don't need renaming
-        if current_name.to_lowercase().ends_with(".par2") {
+        // Skip PAR2 files themselves, and files already under a PAR2 name.
+        if current_name.to_lowercase().ends_with(".par2") || present.contains(current_name.as_str())
+        {
             continue;
         }
 
