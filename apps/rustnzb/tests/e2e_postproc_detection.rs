@@ -171,6 +171,7 @@ async fn normal_subjects_pipeline_finds_files() {
         slice_map: None,
         trust_inflight_verify: true,
         repair_fold: None,
+        content_check: Default::default(),
     };
     let result = run_pipeline(dir.path(), &config_zero).await;
     let verify = result.stages.iter().find(|s| s.name == "Verify").unwrap();
@@ -203,6 +204,7 @@ async fn normal_subjects_pipeline_finds_files() {
         slice_map: None,
         trust_inflight_verify: true,
         repair_fold: None,
+        content_check: Default::default(),
     };
     let result = run_pipeline(dir.path(), &config_fail).await;
     let repair = result.stages.iter().find(|s| s.name == "Repair").unwrap();
@@ -343,6 +345,7 @@ async fn obfuscated_pipeline_skips_everything() {
         slice_map: None,
         trust_inflight_verify: true,
         repair_fold: None,
+        content_check: Default::default(),
     };
 
     let result = run_pipeline(dir.path(), &config).await;
@@ -541,6 +544,7 @@ async fn deobfuscation_enables_full_pipeline() {
         slice_map: None,
         trust_inflight_verify: true,
         repair_fold: None,
+        content_check: Default::default(),
     };
     let result = run_pipeline(dir.path(), &config).await;
     let verify = result.stages.iter().find(|s| s.name == "Verify").unwrap();
@@ -569,6 +573,7 @@ async fn deobfuscation_enables_full_pipeline() {
         slice_map: None,
         trust_inflight_verify: true,
         repair_fold: None,
+        content_check: Default::default(),
     };
     let result = run_pipeline(dir.path(), &config_fail).await;
     let repair = result.stages.iter().find(|s| s.name == "Repair").unwrap();
@@ -740,6 +745,7 @@ async fn pipeline_with_only_archives_no_par2() {
         slice_map: None,
         trust_inflight_verify: true,
         repair_fold: None,
+        content_check: Default::default(),
     };
 
     let result = run_pipeline(dir.path(), &config).await;
