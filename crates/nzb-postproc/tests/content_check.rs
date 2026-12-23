@@ -47,10 +47,18 @@ async fn zero_filled_video_fails_the_job() {
     let out = tempfile::tempdir().unwrap();
     // Valid header, everything else zero: the shape from the issue where the
     // first bytes survived and the *arr imported an unplayable file.
-    write_video(&job.path().join("Show.S01E01.1080p.WEB.mkv"), &MKV_MAGIC, false);
+    write_video(
+        &job.path().join("Show.S01E01.1080p.WEB.mkv"),
+        &MKV_MAGIC,
+        false,
+    );
 
     let result = run_pipeline(job.path(), &config(out.path())).await;
-    assert!(!result.success, "zero-filled video must fail: {:?}", result.stages);
+    assert!(
+        !result.success,
+        "zero-filled video must fail: {:?}",
+        result.stages
+    );
     let error = result.error.unwrap_or_default();
     assert!(error.contains("zero-filled"), "{error}");
     assert_eq!(
@@ -68,7 +76,10 @@ async fn headerless_video_fails_the_job() {
     let result = run_pipeline(job.path(), &config(out.path())).await;
     assert!(!result.success, "{:?}", result.stages);
     assert!(
-        result.error.unwrap_or_default().contains("no valid Matroska header")
+        result
+            .error
+            .unwrap_or_default()
+            .contains("no valid Matroska header")
     );
 }
 

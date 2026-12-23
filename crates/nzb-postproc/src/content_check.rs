@@ -126,7 +126,9 @@ fn is_sample(path: &Path) -> bool {
 }
 
 /// Box types that can open an MP4/QuickTime file.
-const MP4_BOXES: [&[u8; 4]; 7] = [b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot"];
+const MP4_BOXES: [&[u8; 4]; 7] = [
+    b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot",
+];
 
 /// Whether `head` (the first bytes of the file) matches `container`.
 fn magic_matches(container: &str, head: &[u8]) -> bool {
@@ -267,7 +269,12 @@ mod tests {
     #[test]
     fn healthy_mkv_passes() {
         let dir = tempfile::tempdir().unwrap();
-        write_file(&dir.path().join("Show.S01E01.mkv"), &MKV_MAGIC, 256 * 1024, &[]);
+        write_file(
+            &dir.path().join("Show.S01E01.mkv"),
+            &MKV_MAGIC,
+            256 * 1024,
+            &[],
+        );
         let report = check_dirs(&[dir.path()], &config());
         assert_eq!(report.checked, 1);
         assert!(report.failures.is_empty(), "{:?}", report.failures);
@@ -278,7 +285,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let len = 256 * 1024;
         // Header intact, everything after the first 8 KiB zeroed (~97%).
-        write_file(&dir.path().join("Show.S01E01.mkv"), &MKV_MAGIC, len, &[8192..len]);
+        write_file(
+            &dir.path().join("Show.S01E01.mkv"),
+            &MKV_MAGIC,
+            len,
+            &[8192..len],
+        );
         let report = check_dirs(&[dir.path()], &config());
         assert_eq!(report.failures.len(), 1);
         assert!(matches!(
@@ -340,7 +352,12 @@ mod tests {
     #[test]
     fn disabled_check_reads_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        write_file(&dir.path().join("a.mkv"), b"\0\0\0\0", 128 * 1024, &[0..128 * 1024]);
+        write_file(
+            &dir.path().join("a.mkv"),
+            b"\0\0\0\0",
+            128 * 1024,
+            &[0..128 * 1024],
+        );
         let config = ContentCheckConfig {
             enabled: false,
             ..config()
@@ -361,7 +378,12 @@ mod tests {
         write_file(&dir.path().join("tiny.mkv"), bad, 1024, &[]);
         write_file(&dir.path().join("movie.part01.rar"), bad, 128 * 1024, &[]);
         write_file(&dir.path().join("movie.nfo"), bad, 128 * 1024, &[]);
-        write_file(&dir.path().join("Example.Movie.mkv"), &MKV_MAGIC, 128 * 1024, &[]);
+        write_file(
+            &dir.path().join("Example.Movie.mkv"),
+            &MKV_MAGIC,
+            128 * 1024,
+            &[],
+        );
         let report = check_dirs(&[dir.path()], &config());
         assert_eq!(report.checked, 1, "only Example.Movie.mkv is eligible");
         assert!(report.failures.is_empty(), "{:?}", report.failures);
