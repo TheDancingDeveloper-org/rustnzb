@@ -950,10 +950,9 @@ mod tests {
         let defaults = PostprocConfig::default();
         assert!(defaults.content_check);
         assert_eq!(defaults.content_check_max_zero_pct, 25);
-        let tuned: AppConfig = toml::from_str(
-            "[postproc]\ncontent_check = false\ncontent_check_max_zero_pct = 50\n",
-        )
-        .unwrap();
+        let tuned: AppConfig =
+            toml::from_str("[postproc]\ncontent_check = false\ncontent_check_max_zero_pct = 50\n")
+                .unwrap();
         assert!(!tuned.postproc.content_check);
         assert_eq!(tuned.postproc.content_check_max_zero_pct, 50);
     }

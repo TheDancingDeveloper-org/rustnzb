@@ -22,11 +22,11 @@ pub mod unpack;
 // need nzb-postproc as a single dependency.
 pub use nzb_core;
 
+pub use content_check::{ContentCheckConfig, ContentCheckReport, ContentFailure, ContentProblem};
 pub use detect::{
     ArchiveType, RarVolumeInfo, has_rar_signature, has_usable_output, label_unnamed_par2_files,
     parse_rar_volume, parse_rar_volume_at,
 };
-pub use content_check::{ContentCheckConfig, ContentCheckReport, ContentFailure, ContentProblem};
 pub use encryption::rar_is_encrypted;
 pub use par2::recovery_can_cover;
 pub use par2_fold::{
