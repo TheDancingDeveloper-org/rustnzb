@@ -10,7 +10,8 @@
 //!
 //! 1. **Container magic.** The first bytes must match the extension:
 //!    Matroska/WebM `1A 45 DF A3`, an MP4/QuickTime box type at offset 4,
-//!    AVI `RIFF....AVI `, MPEG-TS `0x47` sync (M2TS: after a 4-byte prefix).
+//!    AVI `RIFF....AVI `, MPEG-TS/M2TS three `0x47` sync bytes one packet
+//!    (188, 192 or 204 bytes) apart, starting anywhere in the first packet.
 //! 2. **Zero-fill sampling.** `samples` evenly spaced blocks are read; the
 //!    file fails when more than `max_zero_block_pct` percent of them are all
 //!    zero bytes.
@@ -96,6 +97,9 @@ impl std::fmt::Display for ContentFailure {
 pub struct ContentCheckReport {
     /// Video files that were checked.
     pub checked: usize,
+    /// Video files that could not be read (counted in `checked`). They pass:
+    /// a read error is not evidence that the post is broken.
+    pub unreadable: usize,
     /// Files that failed.
     pub failures: Vec<ContentFailure>,
 }
@@ -125,10 +129,24 @@ fn is_sample(path: &Path) -> bool {
     })
 }
 
-/// Box types that can open an MP4/QuickTime file.
-const MP4_BOXES: [&[u8; 4]; 7] = [
-    b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot",
+/// Box types that can open an MP4/QuickTime file, fragmented MP4 included.
+/// A false positive blocklists a good release, so this list leans permissive.
+const MP4_BOXES: [&[u8; 4]; 12] = [
+    b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"styp", b"moof", b"sidx",
+    b"uuid", b"junk",
 ];
+
+/// Transport stream packet sizes: plain TS, M2TS (4-byte timecode prefix)
+/// and TS with Reed-Solomon parity.
+const TS_PACKET_SIZES: [usize; 3] = [188, 192, 204];
+
+/// Whether three sync bytes sit one packet apart, starting within the first
+/// packet. Captures can start mid-packet, so the start offset is searched.
+fn has_ts_sync(head: &[u8]) -> bool {
+    TS_PACKET_SIZES.iter().any(|&size| {
+        (0..size).any(|start| (0..3).all(|k| head.get(start + k * size) == Some(&0x47)))
+    })
+}
 
 /// Whether `head` (the first bytes of the file) matches `container`.
 fn magic_matches(container: &str, head: &[u8]) -> bool {
@@ -136,9 +154,7 @@ fn magic_matches(container: &str, head: &[u8]) -> bool {
         "Matroska" => head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
         "MP4" => head.len() >= 8 && MP4_BOXES.iter().any(|b| &head[4..8] == b.as_slice()),
         "AVI" => head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"AVI ",
-        // Two packets in a row must start with the sync byte.
-        "MPEG-TS" => head.len() > 188 && head[0] == 0x47 && head[188] == 0x47,
-        "M2TS" => head.len() > 196 && head[4] == 0x47 && head[196] == 0x47,
+        "MPEG-TS" | "M2TS" => has_ts_sync(head),
         _ => true,
     }
 }
@@ -163,7 +179,8 @@ pub fn check_file(
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
 
-    let mut head = [0u8; 256];
+    // Enough for three transport stream packets at any start offset.
+    let mut head = [0u8; 1024];
     let got = read_fully(&mut file, &mut head)?;
     if !magic_matches(container, &head[..got]) {
         return Ok(Some(ContentProblem::BadMagic { container }));
@@ -231,6 +248,7 @@ pub fn check_dirs(dirs: &[&Path], config: &ContentCheckConfig) -> ContentCheckRe
                     problem,
                 }),
                 Err(e) => {
+                    report.unreadable += 1;
                     tracing::warn!(file = %path.display(), "Content check could not read file: {e}");
                 }
             }
@@ -339,12 +357,15 @@ mod tests {
         mp4.extend_from_slice(b"ftypisom");
         let mut avi = b"RIFF\x10\0\0\0".to_vec();
         avi.extend_from_slice(b"AVI LIST");
-        let mut ts = vec![0x11u8; 189];
-        ts[0] = 0x47;
-        ts[188] = 0x47;
-        let mut m2ts = vec![0x11u8; 197];
-        m2ts[4] = 0x47;
-        m2ts[196] = 0x47;
+        // A capture that starts mid-packet: sync at 17, 205, 393.
+        let mut ts = vec![0x11u8; 600];
+        for k in 0..3 {
+            ts[17 + k * 188] = 0x47;
+        }
+        let mut m2ts = vec![0x11u8; 600];
+        for k in 0..3 {
+            m2ts[4 + k * 192] = 0x47;
+        }
         write_file(&dir.path().join("a.mp4"), &mp4, 128 * 1024, &[]);
         write_file(&dir.path().join("b.avi"), &avi, 128 * 1024, &[]);
         write_file(&dir.path().join("c.ts"), &ts, 128 * 1024, &[]);

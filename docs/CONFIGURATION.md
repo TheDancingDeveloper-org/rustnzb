@@ -440,6 +440,11 @@ PAR2 cannot catch a fake or broken post whose recovery set was built from the
 broken file: the hashes match, so verify passes. This check catches the
 common case of a video that is mostly zero bytes or has no container header.
 
+Every eligible video is checked, not only the largest, so one broken episode
+fails a season pack. Files that cannot be read pass and are counted in the
+stage message. Jobs with post-processing off (`pp=0`, download only) are not
+checked, as nothing else is verified for them either.
+
 ## `[dav]`
 
 The WebDAV media library, which streams files from Usenet on demand.

@@ -893,11 +893,26 @@ async fn run_content_check_stage(job_dir: &Path, config: &PostProcConfig) -> Sta
         };
     }
     if report.failures.is_empty() {
-        info!(files = report.checked, "Content check passed");
+        info!(
+            files = report.checked,
+            unreadable = report.unreadable,
+            "Content check passed"
+        );
+        let unreadable = if report.unreadable > 0 {
+            format!(
+                " ({} could not be read and were not checked)",
+                report.unreadable
+            )
+        } else {
+            String::new()
+        };
         return StageResult {
             name: "Check".to_string(),
             status: StageStatus::Success,
-            message: Some(format!("{} video file(s) look valid", report.checked)),
+            message: Some(format!(
+                "{} video file(s) look valid{unreadable}",
+                report.checked - report.unreadable
+            )),
             duration_secs,
         };
     }
