@@ -4,8 +4,10 @@
 //! - `detect` — File detection helpers (par2, RAR, 7z, TAR, ZIP, cleanup candidates)
 //! - `par2` — Native PAR2 verify/repair via `rust-par2`
 //! - `unpack` — RAR/7z extraction (system tools), TAR/ZIP (native crates)
-//! - `pipeline` — Orchestrate: verify -> repair -> extract -> cleanup
+//! - `content_check` — Video sanity check (container magic, zero-fill sampling)
+//! - `pipeline` — Orchestrate: verify -> repair -> extract -> content check -> cleanup
 
+pub mod content_check;
 pub mod detect;
 mod encryption;
 pub mod fold_repair;
@@ -24,6 +26,7 @@ pub use detect::{
     ArchiveType, RarVolumeInfo, has_rar_signature, has_usable_output, label_unnamed_par2_files,
     parse_rar_volume, parse_rar_volume_at,
 };
+pub use content_check::{ContentCheckConfig, ContentCheckReport, ContentFailure, ContentProblem};
 pub use encryption::rar_is_encrypted;
 pub use par2::recovery_can_cover;
 pub use par2_fold::{

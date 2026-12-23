@@ -14,6 +14,7 @@ use std::time::Instant;
 use nzb_core::models::{JobFailureCode, SliceMapSummary, StageResult, StageStatus};
 use tracing::{debug, error, info, warn};
 
+use crate::content_check::{self, ContentCheckConfig};
 use crate::detect::{
     ArchiveType, find_archives, find_cleanup_files, find_par2_files, is_par2_volume,
     label_unnamed_par2_files,
@@ -357,6 +358,8 @@ pub struct PostProcConfig {
     /// The download's in-flight repair fold (WI-148). Used for the set the
     /// slice map was matched to; any shortfall falls back to disk repair.
     pub repair_fold: Option<SharedFold>,
+    /// Video sanity check run after extraction (rustnzb#369). On by default.
+    pub content_check: ContentCheckConfig,
 }
 
 impl Default for PostProcConfig {
@@ -374,6 +377,7 @@ impl Default for PostProcConfig {
             slice_map: None,
             trust_inflight_verify: true,
             repair_fold: None,
+            content_check: ContentCheckConfig::default(),
         }
     }
 }
@@ -384,7 +388,8 @@ impl Default for PostProcConfig {
 /// 1. **Verify** — par2 verification
 /// 2. **Repair** — par2 repair (only if verify found issues)
 /// 3. **Extract** — unpack RAR, 7z, ZIP archives
-/// 4. **Cleanup** — remove archive/par2 files (if configured)
+/// 4. **Check** — video content sanity check (if enabled)
+/// 5. **Cleanup** — remove archive/par2 files (if configured)
 pub async fn run_pipeline(job_dir: &Path, config: &PostProcConfig) -> PostProcResult {
     run_pipeline_with_resources(job_dir, config, None).await
 }
@@ -787,7 +792,26 @@ async fn run_stages(
     }
 
     // ------------------------------------------------------------------
-    // Stage 4: Cleanup
+    // Stage 4: Content check (rustnzb#369)
+    // ------------------------------------------------------------------
+    // PAR2 only proves the files match what the poster hashed. A fake or
+    // broken post can carry a zero-filled video with no container header
+    // and still verify, so check the finished videos before reporting the
+    // job complete; a failure makes the *arr blocklist the release.
+    if pipeline_ok && config.content_check.enabled {
+        let stage = run_content_check_stage(job_dir, config).await;
+        if stage.status == StageStatus::Failed {
+            pipeline_ok = false;
+            failure_code = Some(JobFailureCode::ContentInvalid);
+        }
+        // A skip with nothing to say (no eligible video) is not reported.
+        if stage.status != StageStatus::Skipped || stage.message.is_some() {
+            stages.push(stage);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 5: Cleanup
     // ------------------------------------------------------------------
     if unpack && pipeline_ok && config.cleanup_after_extract {
         let cleanup_root = config.output_dir.as_deref().unwrap_or(job_dir);
@@ -834,6 +858,67 @@ async fn run_stages(
             failure_code.or(Some(JobFailureCode::DownloadFailed))
         },
         password: passwords.listed_password.map(str::to_string),
+    }
+}
+
+/// Check the job's finished videos in the job and output directories.
+/// Skipped (and not reported) when there is no eligible video.
+async fn run_content_check_stage(job_dir: &Path, config: &PostProcConfig) -> StageResult {
+    let started = Instant::now();
+    let mut dirs = vec![job_dir.to_path_buf()];
+    if let Some(output_dir) = config.output_dir.as_ref().filter(|d| *d != job_dir) {
+        dirs.push(output_dir.clone());
+    }
+    let check = config.content_check.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        content_check::check_dirs(&dirs, &check)
+    })
+    .await;
+    let duration_secs = started.elapsed().as_secs_f64();
+    record_stage("content_check", duration_secs);
+    let report = match report {
+        Ok(report) => report,
+        Err(e) => {
+            // A panic here is a bug in the check, not evidence about the
+            // download: report it but do not fail the job.
+            error!(error = %e, "Content check task panicked");
+            return StageResult {
+                name: "Check".to_string(),
+                status: StageStatus::Skipped,
+                message: Some(format!("Content check did not run: {e}")),
+                duration_secs,
+            };
+        }
+    };
+    if report.checked == 0 {
+        return StageResult {
+            name: "Check".to_string(),
+            status: StageStatus::Skipped,
+            message: None,
+            duration_secs,
+        };
+    }
+    if report.failures.is_empty() {
+        info!(files = report.checked, "Content check passed");
+        return StageResult {
+            name: "Check".to_string(),
+            status: StageStatus::Success,
+            message: Some(format!("{} video file(s) look valid", report.checked)),
+            duration_secs,
+        };
+    }
+    let details: Vec<String> = report.failures.iter().map(ToString::to_string).collect();
+    warn!(failures = ?details, "Content check failed");
+    increment_counter("content_check.failure");
+    StageResult {
+        name: "Check".to_string(),
+        status: StageStatus::Failed,
+        message: Some(format!(
+            "Video is zero-filled or has an invalid container (likely a fake or broken post): {}",
+            details.join("; ")
+        )),
+        duration_secs,
     }
 }
 

@@ -429,6 +429,17 @@ a low-disk hold or a schedule window is in force, and each lifts only its own:
 |-----|---------|-------------|
 | `defer_volumes` | `true` | Hold PAR2 recovery volumes until damage shows up, then fetch only as many as needed. `false` fetches all of them up front. |
 
+## `[postproc]`
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `content_check` | `true` | After verify, repair and extraction, check each finished video (`.mkv`, `.webm`, `.mp4`, `.m4v`, `.mov`, `.avi`, `.ts`, `.m2ts`, `.mts`) of 50 MiB or more. Its header must match the container its extension names, and 16 evenly spaced 1 MiB blocks are sampled for zero fill. A failing file fails the job with failure code `content_invalid`, so Sonarr or Radarr blocklists the release and searches again. Files with a `sample` word in their path are skipped. |
+| `content_check_max_zero_pct` | `25` | Fail a video when more than this percentage of its sampled blocks are all zero bytes (1-100). `100` keeps only the header check. |
+
+PAR2 cannot catch a fake or broken post whose recovery set was built from the
+broken file: the hashes match, so verify passes. This check catches the
+common case of a video that is mostly zero bytes or has no container header.
+
 ## `[dav]`
 
 The WebDAV media library, which streams files from Usenet on demand.

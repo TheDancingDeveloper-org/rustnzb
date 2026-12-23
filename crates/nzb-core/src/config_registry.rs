@@ -144,6 +144,7 @@ pub fn settings() -> Vec<Setting> {
     let dav = &defaults.dav;
     let note = &defaults.notifications;
     let par2 = &defaults.par2;
+    let postproc = &defaults.postproc;
     vec![
         // --- general: already covered by WI-2079 granular endpoints ---
         setting(Draft {
@@ -1077,6 +1078,30 @@ pub fn settings() -> Vec<Setting> {
             cli: None,
             group: "post",
             label: "Trust the in-flight PAR2 verify",
+            granular: false,
+        }),
+        setting(Draft {
+            key: "postproc.content_check",
+            kind: Kind::Bool,
+            default: serde_json::json!(postproc.content_check),
+            apply: Live,
+            class: Normal,
+            env: &[],
+            cli: None,
+            group: "post",
+            label: "Fail zero-filled or headerless videos",
+            granular: false,
+        }),
+        setting(Draft {
+            key: "postproc.content_check_max_zero_pct",
+            kind: Kind::U8 { min: 1, max: 100 },
+            default: serde_json::json!(postproc.content_check_max_zero_pct),
+            apply: Live,
+            class: Normal,
+            env: &[],
+            cli: None,
+            group: "post",
+            label: "Zero-filled sample threshold (percent)",
             granular: false,
         }),
         setting(Draft {

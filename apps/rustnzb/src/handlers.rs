@@ -2779,6 +2779,7 @@ fn apply_restored_runtime(state: &Arc<AppState>) {
     state
         .queue_manager
         .set_trust_inflight_verify(config.par2.trust_inflight_verify);
+    state.queue_manager.set_content_check(&config.postproc);
 }
 
 /// GET /api/config/sabnzbd-api-key -- Return the current SABnzbd API key.
