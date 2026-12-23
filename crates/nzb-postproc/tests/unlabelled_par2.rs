@@ -64,7 +64,10 @@ async fn damaged_post_without_extensions_is_repaired_and_renamed() {
     let video = &release.data_files[0];
     let repaired = std::fs::read(job.path().join(&video.filename))
         .unwrap_or_else(|e| panic!("{} missing after repair: {e}", video.filename));
-    assert!(repaired == video.payload, "video not byte-identical after repair");
+    assert!(
+        repaired == video.payload,
+        "video not byte-identical after repair"
+    );
 }
 
 #[tokio::test]
