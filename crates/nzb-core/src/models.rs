@@ -51,6 +51,9 @@ pub enum JobFailureCode {
     ArchiveInvalid,
     StorageUnavailable,
     DownloadFailed,
+    /// A finished video failed the content check: zero-filled or without a
+    /// valid container header, so the post is fake or broken.
+    ContentInvalid,
 }
 
 impl std::fmt::Display for JobFailureCode {
@@ -62,6 +65,7 @@ impl std::fmt::Display for JobFailureCode {
             Self::ArchiveInvalid => write!(f, "archive_invalid"),
             Self::StorageUnavailable => write!(f, "storage_unavailable"),
             Self::DownloadFailed => write!(f, "download_failed"),
+            Self::ContentInvalid => write!(f, "content_invalid"),
         }
     }
 }
@@ -77,6 +81,7 @@ impl std::str::FromStr for JobFailureCode {
             "archive_invalid" => Ok(Self::ArchiveInvalid),
             "storage_unavailable" => Ok(Self::StorageUnavailable),
             "download_failed" => Ok(Self::DownloadFailed),
+            "content_invalid" => Ok(Self::ContentInvalid),
             _ => Err(value.to_string()),
         }
     }

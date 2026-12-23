@@ -29,6 +29,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub par2: Par2Config,
     #[serde(default)]
+    pub postproc: PostprocConfig,
+    #[serde(default)]
     pub schedule: crate::schedule::ScheduleConfig,
 }
 
@@ -44,6 +46,7 @@ impl Default for AppConfig {
             dav: DavConfig::default(),
             notifications: NotificationConfig::default(),
             par2: Par2Config::default(),
+            postproc: PostprocConfig::default(),
             schedule: crate::schedule::ScheduleConfig::default(),
         }
     }
@@ -68,6 +71,29 @@ impl Default for Par2Config {
         Self {
             defer_volumes: true,
             trust_inflight_verify: true,
+        }
+    }
+}
+
+/// Post-processing checks on finished downloads.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PostprocConfig {
+    /// Check finished video files (`.mkv`, `.mp4`, `.avi`, `.ts`, ...) for a
+    /// valid container header and for zero-filled content, and fail the job
+    /// when they are junk so the *arr blocklists the release. PAR2 cannot
+    /// catch a post whose recovery set was built from the broken file.
+    pub content_check: bool,
+    /// Fail a video when more than this percentage of its sampled blocks are
+    /// all zero bytes (1-100; 100 keeps only the header check).
+    pub content_check_max_zero_pct: u8,
+}
+
+impl Default for PostprocConfig {
+    fn default() -> Self {
+        Self {
+            content_check: true,
+            content_check_max_zero_pct: 25,
         }
     }
 }
@@ -919,6 +945,19 @@ impl AppConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn postproc_content_check_defaults_on_and_can_be_tuned() {
+        let defaults = PostprocConfig::default();
+        assert!(defaults.content_check);
+        assert_eq!(defaults.content_check_max_zero_pct, 25);
+        let tuned: AppConfig = toml::from_str(
+            "[postproc]\ncontent_check = false\ncontent_check_max_zero_pct = 50\n",
+        )
+        .unwrap();
+        assert!(!tuned.postproc.content_check);
+        assert_eq!(tuned.postproc.content_check_max_zero_pct, 50);
+    }
+
     #[test]
     fn par2_trust_inflight_verify_defaults_on_and_can_be_disabled() {
         assert!(Par2Config::default().trust_inflight_verify);

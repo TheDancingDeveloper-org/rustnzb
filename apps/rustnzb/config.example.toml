@@ -228,6 +228,17 @@ service_name = "rustnzb"
 defer_volumes = true
 trust_inflight_verify = true
 
+# After verify, repair and extraction, finished video files (.mkv, .mp4,
+# .avi, .ts, .m2ts) must start with a valid container header and must not be
+# mostly zero bytes: 16 evenly spaced 1 MiB blocks are sampled and the job
+# fails when more than content_check_max_zero_pct percent are all zero. The
+# *arr then blocklists the release and searches again. PAR2 cannot catch
+# these posts when the recovery set was built from the broken file. Samples
+# and files under 50 MiB are skipped.
+[postproc]
+content_check = true
+content_check_max_zero_pct = 25
+
 [dav]
 enabled = false
 auto_send_all = false
