@@ -36,9 +36,15 @@ fn labelling_names_index_and_volumes_and_ignores_other_files() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert!(names.contains(&RELEASE.to_string()), "video untouched: {names:?}");
+    assert!(
+        names.contains(&RELEASE.to_string()),
+        "video untouched: {names:?}"
+    );
     assert!(names.contains(&"PAR2-lookalike".to_string()), "{names:?}");
-    assert!(names.contains(&format!("{RELEASE} (2).par2")), "index: {names:?}");
+    assert!(
+        names.contains(&format!("{RELEASE} (2).par2")),
+        "index: {names:?}"
+    );
     let volumes = names
         .iter()
         .filter(|n| n.contains(".vol") && n.ends_with(".par2"))

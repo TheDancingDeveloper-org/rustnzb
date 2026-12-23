@@ -816,10 +816,16 @@ mod tests {
 
         let job = parse_nzb("dup", nzb.as_bytes()).unwrap();
         assert_eq!(job.file_count, 12);
-        let names: std::collections::HashSet<String> =
-            job.files.iter().map(|f| f.filename.to_lowercase()).collect();
+        let names: std::collections::HashSet<String> = job
+            .files
+            .iter()
+            .map(|f| f.filename.to_lowercase())
+            .collect();
         assert_eq!(names.len(), 12, "every file needs its own name: {names:?}");
-        assert_eq!(job.files[0].filename, "Show.S06E05.German.1080p.WEB.H264-GRP");
+        assert_eq!(
+            job.files[0].filename,
+            "Show.S06E05.German.1080p.WEB.H264-GRP"
+        );
         assert_eq!(
             job.files[1].filename,
             "Show.S06E05.German.1080p.WEB.H264-GRP (2)"
