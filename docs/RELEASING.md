@@ -121,12 +121,10 @@ gets squashfs-tools installed there, so the runner needs only docker. The
 script pins the AppImage type2 runtime by SHA-256. The AppImages
 are not GPG-signed.
 
-The macOS dmg is a dry run and off by default. The `macos-dmg` job in
-`release.yml` runs only when the repository variable `RUSTNZB_MACOS_DMG` is
-`true` and a `[self-hosted, macos]` runner is online. It builds the binary on
-that runner (without cargo-auditable, whose pinned build is Linux-only), wraps
-it with `packaging/macos/build-dmg.sh`, and uploads the dmg as a workflow
-artefact. It is never attached to the release.
+The macOS dmgs (arm64 and x86_64) are built by `macos-dmg.yml` on GitHub's hosted
+`macos-15` runner, on each release tag or on demand from the Actions tab. They are
+built without cargo-auditable, whose pinned build is Linux-only, and are uploaded
+as workflow artefacts. They are never attached to the release.
 
 The dmg is **not code-signed or notarised**, by decision, so no Apple
 identity or secret is involved. Gatekeeper blocks the first launch with "can't
