@@ -731,6 +731,58 @@ mod tests {
         assert!(job.files[2].par2_setname.is_none());
     }
 
+    /// rustnzb#368: an obfuscated post whose subjects all carry the release
+    /// name must not assemble every file into the same path.
+    #[test]
+    fn duplicate_subject_names_get_unique_filenames() {
+        let mut nzb = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">"#,
+        );
+        for i in 1..=12 {
+            nzb.push_str(&format!(
+                r#"<file poster="p@x.com" date="100" subject="[{i}/12] - &quot;Show.S06E05.German.1080p.WEB.H264-GRP&quot; yEnc (1/1)">
+    <groups><group>alt.test</group></groups>
+    <segments><segment number="1" bytes="100">m{i}@x</segment></segments>
+  </file>"#
+            ));
+        }
+        nzb.push_str("</nzb>");
+
+        let job = parse_nzb("dup", nzb.as_bytes()).unwrap();
+        assert_eq!(job.file_count, 12);
+        let names: std::collections::HashSet<String> =
+            job.files.iter().map(|f| f.filename.to_lowercase()).collect();
+        assert_eq!(names.len(), 12, "every file needs its own name: {names:?}");
+        assert_eq!(job.files[0].filename, "Show.S06E05.German.1080p.WEB.H264-GRP");
+        assert_eq!(
+            job.files[1].filename,
+            "Show.S06E05.German.1080p.WEB.H264-GRP (2)"
+        );
+        assert_eq!(
+            job.files[11].filename,
+            "Show.S06E05.German.1080p.WEB.H264-GRP (12)"
+        );
+    }
+
+    #[test]
+    fn duplicate_names_keep_extension_and_skip_taken_names() {
+        let nzb = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p" date="1" subject="&quot;a.mkv&quot; (1/1)"><groups><group>g</group></groups>
+    <segments><segment number="1" bytes="1">m1@x</segment></segments></file>
+  <file poster="p" date="1" subject="&quot;A.MKV&quot; (1/1)"><groups><group>g</group></groups>
+    <segments><segment number="1" bytes="1">m2@x</segment></segments></file>
+  <file poster="p" date="1" subject="&quot;a (2).mkv&quot; (1/1)"><groups><group>g</group></groups>
+    <segments><segment number="1" bytes="1">m3@x</segment></segments></file>
+  <file poster="p" date="1" subject="&quot;b.par2&quot; (1/1)"><groups><group>g</group></groups>
+    <segments><segment number="1" bytes="1">m4@x</segment></segments></file>
+</nzb>"#;
+        let job = parse_nzb("dup", nzb).unwrap();
+        let names: Vec<&str> = job.files.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(names, ["a.mkv", "A (3).MKV", "a (2).mkv", "b.par2"]);
+    }
+
     #[test]
     fn test_parse_nzb_empty_returns_error() {
         let nzb_data = br#"<?xml version="1.0" encoding="UTF-8"?>
