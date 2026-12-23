@@ -11,6 +11,9 @@ if git grep -Iqi -- "$forbidden" HEAD --; then
 fi
 
 workflow_matches="$(git grep -nE 'runs-on:[[:space:]]*(ubuntu|windows|macos)-|runs-on:[[:space:]]*.*(ubuntu|windows|macos|arm).*latest|runs-on:[[:space:]]*\$\{\{' HEAD -- '.github/workflows/*.yml' '.github/workflows/*.yaml' || true)"
+# One exception: macOS binaries need a Mac and the pool has none, so macos-dmg.yml
+# may use exactly this hosted runner.
+workflow_matches="$(grep -vE '^HEAD:\.github/workflows/macos-dmg\.yml:[0-9]+:[[:space:]]+runs-on: macos-15$' <<<"$workflow_matches" || true)"
 if [[ -n "$workflow_matches" ]]; then
   printf '%s\n' "$workflow_matches" >&2
   fail 'workflow selects a hosted or unresolved dynamic runner'

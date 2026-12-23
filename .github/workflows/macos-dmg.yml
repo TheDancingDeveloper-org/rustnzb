@@ -1,0 +1,50 @@
+name: macOS dmg
+
+# Builds the macOS binary on each release tag, or on demand. macOS binaries need
+# a Mac to build and the pool has none, so this one workflow uses GitHub's hosted
+# macOS runner (free for public repositories). It is the only hosted runner
+# ci/migration-policy.sh allows. No secrets, read-only token, never on pull requests.
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  dmg:
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the binary and the unsigned dmg
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          case "$GITHUB_REF" in
+            refs/tags/v*) tag=$GITHUB_REF_NAME ;;
+            *) tag=v0.0.0-dev ;;
+          esac
+          ci/tasks/frontend-build
+          rustup target add "$TARGET"
+          cargo build --release -p rustnzb --features webdav --locked --target "$TARGET"
+          packaging/macos/build-dmg.sh "$tag" --binary "target/$TARGET/release/rustnzb" \
+            --arch "$ARCH" --out .ci-output/dmg
+          cd .ci-output/dmg
+          shasum -a 256 rustnzb-*.dmg >"SHA256SUMS-$tag-macos-$ARCH.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustnzb-macos-${{ matrix.arch }}-dmg
+          path: .ci-output/dmg/*
+          if-no-files-found: error
+          retention-days: 30

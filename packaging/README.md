@@ -15,7 +15,7 @@ release workflow already produces.
 | `scoop/bucket/rustnzb.json` | Scoop manifest | Template, pinned to the `v1.5.0` NSIS installer. Not published. |
 | `winget/manifests/t/…` | winget manifest set | Template, pinned to the `v1.5.0` NSIS installer. Not published. |
 | `appimage/build-appimage.sh` | Linux AppImages (x86_64, aarch64) | Built by the release workflows from the Linux tarballs and attached to the release. Not GPG-signed. |
-| `macos/build-dmg.sh` | macOS app bundle + dmg | Dry run: the `macos-dmg` job is off unless `RUSTNZB_MACOS_DMG=true` and a macOS runner exists. Unsigned, not notarised. |
+| `macos/build-dmg.sh` | macOS app bundle + dmg | Built by `macos-dmg.yml` on a GitHub-hosted Mac; workflow artefact only. Unsigned, not notarised. |
 | `distribution/render-windows-manifests.sh` | Regenerate Scoop + winget from one checksum file | Writes both channels in one pass; verifies the installer when given `--assets-dir`. |
 
 Everything is pinned to the last **stable** release (`v1.5.0`). Pre-release
