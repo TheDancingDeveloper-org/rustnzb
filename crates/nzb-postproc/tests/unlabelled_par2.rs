@@ -41,12 +41,10 @@ fn write_unlabelled(release: &DamageRelease, dir: &Path, damage: bool) {
     let nfo = &release.data_files[1];
     std::fs::write(dir.join(&nfo.filename), &nfo.payload).unwrap();
 
-    let mut n = 2;
-    for payload in std::iter::once(&release.par2_index.payload)
-        .chain(release.volumes.iter().map(|v| &v.file.payload))
-    {
+    let par2_payloads = std::iter::once(&release.par2_index.payload)
+        .chain(release.volumes.iter().map(|v| &v.file.payload));
+    for (n, payload) in (2..).zip(par2_payloads) {
         std::fs::write(dir.join(format!("{RELEASE} ({n})")), payload).unwrap();
-        n += 1;
     }
 }
 
