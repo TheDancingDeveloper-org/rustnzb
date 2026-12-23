@@ -337,7 +337,7 @@ mod tests {
     fn missing_header_fails_for_each_container() {
         let dir = tempfile::tempdir().unwrap();
         for name in ["a.mkv", "b.mp4", "c.avi", "d.ts", "e.m2ts"] {
-            write_file(&dir.path().join(name), b"\0\0\0\0junk", 128 * 1024, &[]);
+            write_file(&dir.path().join(name), b"\0\0\0\0zzzz", 128 * 1024, &[]);
         }
         let report = check_dirs(&[dir.path()], &config());
         assert_eq!(report.checked, 5);
