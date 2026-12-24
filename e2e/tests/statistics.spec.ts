@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from '../helpers/test';
 
 test.describe('Global statistics', () => {
   test('shows persistent download, speed, server hit and article totals', async ({ page }) => {

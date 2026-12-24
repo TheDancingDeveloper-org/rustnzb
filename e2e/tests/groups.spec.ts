@@ -15,7 +15,7 @@
  *     5 – "Binary File [3/3]"
  */
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../helpers/test';
 
 test.describe('7. Newsgroup Browser (extended)', () => {
   // ── 7.1 Unsubscribed group not in subscribed list ─────────────────────────

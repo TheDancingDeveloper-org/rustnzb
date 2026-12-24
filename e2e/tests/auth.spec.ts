@@ -11,7 +11,7 @@
  * persistence — it does not depend on browser storage carried across files.
  */
 
-import { test, expect, Page } from '@playwright/test';
+import { test, expect, Page } from '../helpers/test';
 import { FRESH_URL, TEST_USER, TEST_PASS } from '../helpers/api';
 
 /** Inject a valid access token into localStorage before the page loads. */

@@ -35,6 +35,8 @@ export default async function globalSetup() {
     port: 9191,
     config: 'e2e/fixtures/fresh-config.toml',
     dataDir: 'e2e/test-data-fresh',
+    // The first-boot journeys cover the Docker flow: account only, then /welcome.
+    env: { RUSTNZB_CONTAINER: '1' },
   });
 
   console.log('[setup] Starting mock-download backend (port 9192)...');

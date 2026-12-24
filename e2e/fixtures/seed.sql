@@ -32,6 +32,7 @@ VALUES
    'e2e/test-data/incomplete/queue-job-2',
    'e2e/test-data/complete/tv/Another.Show.S01E01');
 
+-- Dated relative to now: the History stat cards only count recent days.
 -- ── History entries ────────────────────────────────────────────────────────────
 INSERT INTO history (id, name, category, status, total_bytes, downloaded_bytes,
                      added_at, completed_at, output_dir, stages, error_message,
@@ -39,14 +40,14 @@ INSERT INTO history (id, name, category, status, total_bytes, downloaded_bytes,
 VALUES
   ('hist-completed-1', 'Completed.Movie.2025.mkv', 'movies', 'completed',
    2147483648, 2147483648,
-   '2026-03-01T08:00:00Z', '2026-03-01T09:30:00Z',
+   strftime('%Y-%m-%dT08:00:00Z', 'now', '-3 days'), strftime('%Y-%m-%dT09:30:00Z', 'now', '-3 days'),
    'e2e/test-data/complete/movies/Completed.Movie.2025.mkv',
    '[{"name":"Download","status":"completed","detail":"2.0 GB in 90m"},{"name":"Verify","status":"completed","detail":"All OK"},{"name":"Extract","status":"completed","detail":"Extracted 1 file"}]',
    NULL, '[{"server_id":"seed-server","server_name":"Seed News","articles_downloaded":1998,"articles_failed":2,"bytes_downloaded":2147483648}]', '[]'),
 
   ('hist-failed-1', 'Failed.Show.S02E05.mkv', 'tv', 'failed',
    1073741824, 524288000,
-   '2026-03-02T10:00:00Z', '2026-03-02T10:45:00Z',
+   strftime('%Y-%m-%dT10:00:00Z', 'now', '-2 days'), strftime('%Y-%m-%dT10:45:00Z', 'now', '-2 days'),
    'e2e/test-data/complete/tv/Failed.Show.S02E05.mkv',
    '[{"name":"Download","status":"completed","detail":"500 MB"},{"name":"Verify","status":"failed","detail":"Par2 repair failed"}]',
    'Article not found on server: test-msg@test.com',
@@ -54,7 +55,7 @@ VALUES
 
   ('hist-completed-2', 'Good.Podcast.EP100.mp3', 'Default', 'completed',
    52428800, 52428800,
-   '2026-03-03T07:00:00Z', '2026-03-03T07:05:00Z',
+   strftime('%Y-%m-%dT07:00:00Z', 'now', '-1 days'), strftime('%Y-%m-%dT07:05:00Z', 'now', '-1 days'),
    'e2e/test-data/complete/Default/Good.Podcast.EP100.mp3',
    '[{"name":"Download","status":"completed","detail":"50 MB"}]',
    NULL, '[{"server_id":"seed-server","server_name":"Seed News","articles_downloaded":100,"articles_failed":0,"bytes_downloaded":52428800}]', '[]');

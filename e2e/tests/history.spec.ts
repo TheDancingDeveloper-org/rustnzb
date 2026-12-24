@@ -7,7 +7,7 @@
  *   - "Good.Podcast.EP100.mp3"   — completed
  */
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../helpers/test';
 
 async function openAllHistory(page: import('@playwright/test').Page) {
   await page.goto('/downloads?tab=history');

@@ -7,7 +7,7 @@
  *   RSS rules: "New Release auto-grab" (enabled), "Disabled rule" (disabled)
  */
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../helpers/test';
 import { MAIN_URL } from '../helpers/api';
 
 // Helper — get bearer token from localStorage
