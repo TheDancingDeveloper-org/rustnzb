@@ -195,8 +195,9 @@ checks. The ruleset (`POST repos/TheDancingDeveloper-org/rustnzb/rulesets`):
    "check_response_timeout_minutes":60}}]}
 ```
 
-Keep the classic protection's required checks `policy` and `rust`; both post on
-`merge_group`. Do not require `Analyze (rust)` or
+Keep the classic protection's required checks `policy`, `rust`, `frontend` and
+`e2e`. All post on `merge_group`; a job skipped by its `if:` counts as passing,
+which is how `frontend` and `e2e` behave on a pull request they don't run for. Do not require `Analyze (rust)` or
 `Analyze (javascript-typescript)`: CodeQL no longer runs on `pull_request` or
 `merge_group`, so a required `Analyze` context never posts and the PR or queue
 entry waits forever.
