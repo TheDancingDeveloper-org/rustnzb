@@ -10,7 +10,7 @@ and run it all again.
 | Event | `ci.yml` | `codeql.yml` | `policy` / `runner-policy` | `dependency review` |
 |---|---|---|---|---|
 | `pull_request` | the Rust crates the diff touches, plus a changed frontend (below) | **not run** | full | reviews the PR's dependency changes |
-| `merge_group` (the queue) | **everything**, including the quarantined `e2e` and `desktop` | **not run** | full | posts the context; the review already ran on the PR |
+| `merge_group` (the queue) | **everything**, including `e2e` and the quarantined `desktop` | **not run** | full | posts the context; the review already ran on the PR |
 | `push` to `main` | — (no trigger) | **not run** | full | — |
 | `v*` tag push (`release.yml`) | — | **both languages**, via `workflow_call` | — | — |
 | `workflow_dispatch` | everything | both languages | — | — |
@@ -92,14 +92,17 @@ On a pull request it is built to be quick:
 The queue always runs the full workspace, so a PR-scoped run cannot let an
 untested crate merge.
 
-### Quarantined jobs
+### Queue-only jobs
 
-`e2e` and `desktop` run only on `merge_group` and `workflow_dispatch`, and both
-are `continue-on-error: true` while they are failing on `main`
-(`TODO(WI-2069)`). A known failure therefore records as a success and does not
-block an otherwise green queue entry. Neither is a required check. Remove the
-`continue-on-error` and move each back to a PR trigger once it is fixed; the
-flaky-quarantine skill has the process.
+`e2e` and `desktop` run only on `merge_group` and `workflow_dispatch`. `e2e`
+blocks the queue. Run it on a branch before queueing a web UI change with
+`gh workflow run ci.yml --ref <branch>`.
+
+`desktop` is `continue-on-error: true` while it is failing on `main`
+(`TODO(WI-2069)`), so a failure records as a success. Remove that once it is
+fixed; the flaky-quarantine skill has the process. Do not ignore a whole job
+for a failing test: while `e2e` was ignored, its tests for GitHub #377 failed
+unnoticed in the queue run that merged the v1.8.0 release.
 
 ### Release dry run
 
