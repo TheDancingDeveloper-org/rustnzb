@@ -182,11 +182,10 @@ test.describe('6. RSS Feeds & Rules', () => {
     // Save
     await page.getByRole('button', { name: 'Update' }).or(page.getByRole('button', { name: 'Save' })).click();
 
-    // Confirmation snackbar or the row reflects saved state
-    const savedFeedback =
-      (await page.locator('.snackbar, [class*="snack"], [class*="toast"], [role="alert"]').count()) > 0 ||
-      (await page.locator('tr, .row', { hasText: 'New Release auto-grab' }).count()) > 0;
-    expect(savedFeedback).toBeTruthy();
+    // The form closes when the save returns. Reopening it before then lets that
+    // late response close the new form in the middle of the next step.
+    await expect(page.getByRole('button', { name: 'Update' })).toBeHidden();
+    await expect(page.locator('tr, .row', { hasText: 'S\\d{2}E\\d{2}.*720p' })).toBeVisible();
 
     // Restore original regex via the edit flow so the DB is clean for other tests
     const ruleRowAfter = page.locator('tr, .row', { hasText: 'New Release auto-grab' }).first();
