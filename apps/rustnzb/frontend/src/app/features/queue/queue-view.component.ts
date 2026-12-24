@@ -1236,10 +1236,11 @@ export class QueueViewComponent implements OnInit, OnDestroy {
     liveState?: LiveStateService,
   ) {
     this.liveState = liveState ?? new LiveStateService(api);
+    this.paused = pauseState.paused;
+    // Subscribe last: the shared service replays its last snapshot at once.
     this.liveStateSub = this.liveState.onSnapshot((snapshot) => {
       this.applyLiveSnapshot(snapshot);
     });
-    this.paused = pauseState.paused;
   }
 
   ngOnInit(): void {
