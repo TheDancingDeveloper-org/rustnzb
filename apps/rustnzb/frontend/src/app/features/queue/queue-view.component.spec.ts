@@ -9,6 +9,7 @@ import { AddNzbService } from '../../core/services/add-nzb.service';
 import { PauseStateService } from '../../core/services/pause-state.service';
 import { AnnouncerService } from '../../core/services/announcer.service';
 import { ApiService } from '../../core/services/api.service';
+import { LiveStateService } from '../../core/services/live-state.service';
 import { NzbJob } from '../../core/models/queue.model';
 import { QueueViewComponent } from './queue-view.component';
 
@@ -62,6 +63,7 @@ function installLocalStorageMock(): Storage {
 function makeComponent(
   overrides: Partial<ApiStub> = {},
   snackBar?: SnackBarStub,
+  liveState?: LiveStateService,
 ): {
   component: QueueViewComponent;
   api: ApiStub;
@@ -113,6 +115,7 @@ function makeComponent(
     new PauseStateService(),
     announcer,
     dialog as never,
+    liveState,
   );
 
   return { component, api, http, snackBar: snackbarStub, route, router, announcer, dialog };
@@ -166,6 +169,23 @@ describe('QueueViewComponent', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     localStorage.clear();
+  });
+
+  // GitHub #377: the shared service already holds a snapshot when the user
+  // comes back to Downloads, and replays it from inside the constructor.
+  it('can be created again once the shared live state has a snapshot', () => {
+    const job = makeJob();
+    const liveState = new LiveStateService({
+      get: vi.fn((path: string) =>
+        of(path === '/queue' ? { jobs: [job], paused: true } : { paused: true }),
+      ),
+    } as unknown as ApiService);
+    liveState.refresh();
+
+    const { component } = makeComponent({}, undefined, liveState);
+
+    expect(component.jobs()).toEqual([job]);
+    expect(component.paused()).toBe(true);
   });
 
   it('clamps percent for invalid values', () => {
