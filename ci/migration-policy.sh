@@ -14,6 +14,11 @@ workflow_matches="$(git grep -nE 'runs-on:[[:space:]]*(ubuntu|windows|macos)-|ru
 # One exception: macOS binaries need a Mac and the pool has none, so macos-dmg.yml
 # may use exactly this hosted runner.
 workflow_matches="$(grep -vE '^HEAD:\.github/workflows/macos-dmg\.yml:[0-9]+:[[:space:]]+runs-on: macos-15$' <<<"$workflow_matches" || true)"
+macos_other="$(git grep -nE 'runs-on:' HEAD -- .github/workflows/macos-dmg.yml | grep -vE ':[[:space:]]+runs-on: macos-15$' || true)"
+if [[ -n "$macos_other" ]]; then
+  printf '%s\n' "$macos_other" >&2
+  fail 'macos-dmg.yml may only use macos-15'
+fi
 if [[ -n "$workflow_matches" ]]; then
   printf '%s\n' "$workflow_matches" >&2
   fail 'workflow selects a hosted or unresolved dynamic runner'
