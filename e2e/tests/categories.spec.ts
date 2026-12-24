@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../helpers/test';
 import { readToken } from '../helpers/auth';
 
 const BASE_URL = 'http://localhost:9190';

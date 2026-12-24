@@ -8,7 +8,7 @@
  * deeper into filtering and the control buttons.
  */
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../helpers/test';
 
 test.describe('9. Logs View', () => {
   // ── 9.1 Logs container renders and entries appear ─────────────────────────
@@ -45,7 +45,7 @@ test.describe('9. Logs View', () => {
     await page.goto('/logs');
 
     // The level select must be present
-    const levelSelect = page.locator('select').or(page.getByRole('combobox')).first();
+    const levelSelect = page.locator('app-logs-view select').first();
     await expect(levelSelect).toBeVisible();
 
     // Switch to "ERROR" level

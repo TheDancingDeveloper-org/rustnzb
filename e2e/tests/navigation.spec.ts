@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "../helpers/test";
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
@@ -71,5 +71,22 @@ test.describe("11. Navigation & Shell", () => {
     // Settings → Downloads
     await page.getByRole("link", { name: "Downloads" }).click();
     await expect(page).toHaveURL(/\/downloads/);
+  });
+
+  // ── 11.5 Every page can be left and re-opened (GitHub #377) ───────────────
+
+  test("11.5 returning from each page renders Downloads without errors", async ({ page }) => {
+    await page.goto("/downloads");
+    const nav = page.locator("nav.topbar");
+    const speedCard = page.locator("app-queue-view");
+    await expect(speedCard).toBeVisible();
+
+    for (const name of ["Search", "RSS", "Logs", "Statistics", "Settings"]) {
+      await nav.getByRole("link", { name }).click();
+      await expect(speedCard).toHaveCount(0);
+      await nav.getByRole("link", { name: "Downloads" }).click();
+      await expect(page).toHaveURL(/\/downloads$/);
+      await expect(speedCard).toBeVisible();
+    }
   });
 });

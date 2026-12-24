@@ -9,7 +9,7 @@
  *   resulting token via addInitScript rather than relying on browser session state.
  */
 
-import { test, expect, Page } from '@playwright/test';
+import { test, expect, Page } from '../helpers/test';
 import { FRESH_URL, TEST_USER, TEST_PASS } from '../helpers/api';
 
 // Shared token captured in test 1.3 and reused by 1.4+
@@ -28,7 +28,7 @@ test.describe.serial('First boot', () => {
   test('1.1 fresh visit redirected to /login with setup UI', async ({ page }) => {
     await page.goto('/');
     await expect(page).toHaveURL(/\/login/);
-    await expect(page.getByText('Create your account to get started')).toBeVisible();
+    await expect(page.getByText('Set up this install')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Create Account' })).toBeVisible();
     // Confirm Password field must be visible (setup mode only)
     await expect(page.getByLabel(/confirm password/i)).toBeVisible();
@@ -37,7 +37,7 @@ test.describe.serial('First boot', () => {
   // ── 1.2 Mismatched passwords show validation error ─────────────────────────
   test('1.2 mismatched passwords shows error', async ({ page }) => {
     await page.goto('/login');
-    await expect(page.getByText('Create your account to get started')).toBeVisible();
+    await expect(page.getByText('Set up this install')).toBeVisible();
 
     await page.getByLabel(/^username/i).fill(TEST_USER);
     await page.getByLabel(/^password$/i).fill(TEST_PASS);
@@ -64,7 +64,7 @@ test.describe.serial('First boot', () => {
     });
 
     await page.goto('/login');
-    await expect(page.getByText('Create your account to get started')).toBeVisible();
+    await expect(page.getByText('Set up this install')).toBeVisible();
 
     await page.getByLabel(/^username/i).fill(TEST_USER);
     await page.getByLabel(/^password$/i).fill(TEST_PASS);

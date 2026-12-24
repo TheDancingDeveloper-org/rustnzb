@@ -6,7 +6,7 @@
  *   - "Another.Show.S01E01"  — queued
  */
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../helpers/test';
 import * as path from 'path';
 import * as fs from 'fs';
 import { readToken } from '../helpers/auth';

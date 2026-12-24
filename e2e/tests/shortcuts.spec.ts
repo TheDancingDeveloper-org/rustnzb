@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from '../helpers/test';
 import { readToken } from '../helpers/auth';
 
 // The bindings are listed by the `?` sheet; these journeys press the real
@@ -7,6 +7,8 @@ import { readToken } from '../helpers/auth';
 test.describe('Keyboard shortcuts', () => {
   test('? opens the help sheet, Escape closes it', async ({ page }) => {
     await page.goto('/downloads');
+    // Keys are ignored until the signed-in shell has rendered.
+    await expect(page.locator('app-queue-view')).toBeVisible();
 
     await page.keyboard.press('?');
 
@@ -21,6 +23,8 @@ test.describe('Keyboard shortcuts', () => {
 
   test('g d reaches Downloads, g s reaches Settings and g h shows History', async ({ page }) => {
     await page.goto('/statistics');
+    // Keys are ignored until the signed-in shell has rendered.
+    await expect(page.locator('app-statistics-view')).toBeVisible();
 
     await page.keyboard.press('g');
     await page.keyboard.press('d');
@@ -44,6 +48,8 @@ test.describe('Keyboard shortcuts', () => {
 
   test('/ focuses the header search box', async ({ page }) => {
     await page.goto('/downloads');
+    // Keys are ignored until the signed-in shell has rendered.
+    await expect(page.locator('app-queue-view')).toBeVisible();
 
     await page.keyboard.press('/');
 

@@ -32,8 +32,9 @@ export async function startBackend(opts: {
   config: string;
   dataDir: string;
   seedFile?: string;
+  env?: Record<string, string>;
 }): Promise<void> {
-  const { name, port, config, dataDir, seedFile } = opts;
+  const { name, port, config, dataDir, seedFile, env } = opts;
   const absoluteDataDir = path.join(PROJECT_ROOT, dataDir);
   const dbPath = path.join(absoluteDataDir, 'rustnzb.db');
 
@@ -49,7 +50,7 @@ export async function startBackend(opts: {
     // Phase 1: start backend briefly so it runs migrations, then stop it.
     // The queue manager loads its in-memory state from DB at startup, so we
     // must seed the DB BEFORE the final start so seeded queue jobs are visible.
-    const proc1 = spawnBackend(name, port, runtimeConfig);
+    const proc1 = spawnBackend(name, port, runtimeConfig, env);
     await waitForHealthy(`http://localhost:${port}/api/health`, HEALTH_TIMEOUT_MS, proc1, name);
     // Wait for WAL checkpoint before killing
     await new Promise(r => setTimeout(r, 600));
@@ -79,11 +80,11 @@ export async function startBackend(opts: {
     if (lastErr) throw lastErr;
 
     // Phase 2: restart with seeded data — queue manager will load seeded jobs
-    const proc2 = spawnBackend(name, port, runtimeConfig);
+    const proc2 = spawnBackend(name, port, runtimeConfig, env);
     await waitForHealthy(`http://localhost:${port}/api/health`, HEALTH_TIMEOUT_MS, proc2, name);
     instances.set(name, { process: proc2, port, config: runtimeConfig, dataDir: absoluteDataDir, dbPath });
   } else {
-    const proc = spawnBackend(name, port, runtimeConfig);
+    const proc = spawnBackend(name, port, runtimeConfig, env);
     await waitForHealthy(`http://localhost:${port}/api/health`, HEALTH_TIMEOUT_MS, proc, name);
     instances.set(name, { process: proc, port, config: runtimeConfig, dataDir: absoluteDataDir, dbPath });
   }
@@ -94,10 +95,16 @@ function backendLogPath(name: string): string | null {
   return logDir ? path.join(logDir, `backend-${name}.log`) : null;
 }
 
-function spawnBackend(name: string, port: number, config: string): ChildProcess {
+function spawnBackend(
+  name: string,
+  port: number,
+  config: string,
+  env?: Record<string, string>,
+): ChildProcess {
   const binary = process.env.RUSTNZB_E2E_BINARY ?? path.join(PROJECT_ROOT, 'target/debug/rustnzb');
   const proc = spawn(binary, ['--config', config], {
     cwd: PROJECT_ROOT,
+    env: { ...process.env, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const logPath = backendLogPath(name);
