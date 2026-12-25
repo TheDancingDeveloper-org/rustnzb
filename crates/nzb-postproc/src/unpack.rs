@@ -313,16 +313,28 @@ fn output_files(root: &Path) -> std::io::Result<HashSet<PathBuf>> {
     Ok(files)
 }
 
-/// Reject links and non-directory path components left by an external
-/// extractor. Native formats are checked before each write; this is the
-/// equivalent postcondition for unrar/7z, whose archive member lists are not
-/// exposed through a stable API.
+/// Reject links, unsafe filenames, and non-directory path components left by
+/// an external extractor. Native formats are checked before each write; this
+/// is the equivalent postcondition for unrar/7z, whose archive member lists
+/// are not exposed through a stable API.
 fn validate_extraction_tree(root: &Path) -> anyhow::Result<()> {
     let mut directories = vec![root.to_path_buf()];
     while let Some(directory) = directories.pop() {
         for entry in std::fs::read_dir(&directory)? {
             let entry = entry?;
             let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.chars().any(char::is_control)
+                || name_str
+                    .chars()
+                    .any(nzb_core::path::is_bidi_or_invisible_control)
+            {
+                anyhow::bail!(
+                    "archive extraction produced unsafe filename `{}`",
+                    path.display()
+                );
+            }
             let file_type = entry.file_type()?;
             if file_type.is_symlink() {
                 anyhow::bail!(
@@ -473,7 +485,7 @@ pub async fn extract_rar(
     // post-processing failure after an otherwise successful download.
     let (bin, use_7z) = if let Some(unrar) = find_unrar() {
         (unrar, false)
-    } else if let Some(sevenz) = find_7z() {
+    } else if let Some(sevenz) = find_7z_for_rar() {
         (sevenz, true)
     } else {
         anyhow::bail!("No RAR extractor found (tried unrar, unrar-free, rar, 7z)");
@@ -1001,6 +1013,12 @@ pub fn find_7z() -> Option<String> {
     pick_7z(which_exists)
 }
 
+/// Find a 7-Zip binary for RAR extraction fallback. See [`pick_7z_for_rar`]
+/// for the preference order.
+pub fn find_7z_for_rar() -> Option<String> {
+    pick_7z_for_rar(which_exists)
+}
+
 /// Pick the first available 7-Zip binary, given a predicate for "is on PATH".
 ///
 /// `7zz` (modern 7-Zip) comes first: on Debian/Ubuntu with both `7zip` and
@@ -1009,6 +1027,17 @@ pub fn find_7z() -> Option<String> {
 /// it on stdin. Then `7z` (7-Zip or p7zip), then `7za` (older standalone).
 fn pick_7z(exists: impl Fn(&str) -> bool) -> Option<String> {
     ["7zz", "7z", "7za"]
+        .into_iter()
+        .find(|name| exists(name))
+        .map(str::to_string)
+}
+
+/// Pick the first available 7-Zip binary for RAR extraction.
+///
+/// `7z` comes before `7zz`: on Debian/Ubuntu, `7zip-rar` is a plugin usable
+/// by `7z`, whereas standalone `7zz` cannot load external codec plugins.
+fn pick_7z_for_rar(exists: impl Fn(&str) -> bool) -> Option<String> {
+    ["7z", "7zz", "7za"]
         .into_iter()
         .find(|name| exists(name))
         .map(str::to_string)
@@ -1050,6 +1079,35 @@ mod tests {
         let only_7za = |name: &str| name == "7za";
         assert_eq!(pick_7z(only_7za).as_deref(), Some("7za"));
         assert_eq!(pick_7z(|_: &str| false), None);
+    }
+
+    #[test]
+    fn pick_7z_for_rar_prefers_7z_over_7zz() {
+        let all = |_: &str| true;
+        assert_eq!(pick_7z_for_rar(all).as_deref(), Some("7z"));
+        let no_7z = |name: &str| name != "7z";
+        assert_eq!(pick_7z_for_rar(no_7z).as_deref(), Some("7zz"));
+        let only_7za = |name: &str| name == "7za";
+        assert_eq!(pick_7z_for_rar(only_7za).as_deref(), Some("7za"));
+        assert_eq!(pick_7z_for_rar(|_: &str| false), None);
+    }
+
+    #[test]
+    fn validate_extraction_tree_rejects_bidi_and_control_filenames() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("normal.mkv"), b"ok").unwrap();
+        fs::write(dir.path().join("\u{1F468}\u{200D}\u{1F469}.mkv"), b"ok").unwrap();
+        validate_extraction_tree(dir.path()).unwrap();
+
+        let bidi_dir = tempfile::tempdir().unwrap();
+        fs::write(bidi_dir.path().join("clip\u{202E}4pm.exe"), b"bad").unwrap();
+        let err = validate_extraction_tree(bidi_dir.path()).unwrap_err();
+        assert!(err.to_string().contains("unsafe filename"), "{err}");
+
+        let ctrl_dir = tempfile::tempdir().unwrap();
+        fs::write(ctrl_dir.path().join("bad\x07name.txt"), b"bad").unwrap();
+        let err = validate_extraction_tree(ctrl_dir.path()).unwrap_err();
+        assert!(err.to_string().contains("unsafe filename"), "{err}");
     }
 
     #[tokio::test]

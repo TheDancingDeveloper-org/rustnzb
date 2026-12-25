@@ -1,0 +1,6 @@
+- **Security** sanitized yEnc filenames during deobfuscation and rejected bidi and invisible control characters in archive output paths and externally extracted filenames.
+- **Fixed** `header_list_threads` now selects orphan thread fallback metadata explicitly from the highest `article_num` row rather than relying on SQLite bare columns alongside `MAX(date)`.
+- **Fixed** `header_prune_group` now prunes by insertion order (`id DESC`) so switching browse servers does not discard newly fetched headers across incompatible article-number spaces.
+- **Fixed** repair-only (`pp=1`) post-processing now removes PAR2 files while retaining archives, and unpack-only (`pp=2`) post-processing skips PAR2 verification and repair.
+- **Fixed** RAR extraction fallback now prefers plugin-capable `7z` over standalone `7zz` when `unrar` is unavailable, while keeping `7zz` preferred for 7z/ZIP.
+- **Fixed** inline job-password parsing now matches `http://` and `https://` URL schemes case-insensitively.

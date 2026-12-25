@@ -351,7 +351,7 @@ struct SegmentBuilder {
 /// Sanitize a filename by keeping only its last path component and removing
 /// characters that are unsafe on common filesystems (Windows NTFS, Linux ext4,
 /// macOS HFS+).
-fn sanitize_filename(name: &str) -> String {
+pub fn sanitize_filename(name: &str) -> String {
     // Normalize to NFC first — filenames from NZB subjects may arrive in
     // decomposed (NFD) form, causing duplicate files or lookup failures
     // across platforms (macOS HFS+/APFS uses NFD internally).

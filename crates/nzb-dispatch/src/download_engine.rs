@@ -1165,14 +1165,15 @@ fn plan_deobfuscation(
         if nzb_name == yenc_name {
             continue;
         }
-        let clean_yenc = std::path::Path::new(yenc_name.as_str())
+        let base_yenc = std::path::Path::new(yenc_name.as_str())
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(yenc_name);
-        if clean_yenc.is_empty() || nzb_name == clean_yenc {
+        let clean_yenc = nzb_core::nzb_parser::sanitize_filename(base_yenc);
+        if clean_yenc.is_empty() || nzb_name == &clean_yenc {
             continue;
         }
-        if !has_known_extension(clean_yenc) {
+        if !has_known_extension(&clean_yenc) {
             continue;
         }
         if is_par2_name(nzb_name) {
@@ -1181,11 +1182,11 @@ fn plan_deobfuscation(
         // A clean NZB name beats an obfuscated yEnc name (rustnzb#299).
         if has_known_extension(nzb_name)
             && !looks_obfuscated(file_stem(nzb_name))
-            && looks_obfuscated(file_stem(clean_yenc))
+            && looks_obfuscated(file_stem(&clean_yenc))
         {
             continue;
         }
-        candidates.push((nzb_name.clone(), clean_yenc.to_string()));
+        candidates.push((nzb_name.clone(), clean_yenc));
     }
 
     let lower_targets: HashSet<String> = candidates
@@ -4754,6 +4755,24 @@ mod tests {
             vec![vec![(
                 "9b6a324d7560b87091685020371ba869".to_string(),
                 "movie.mkv".to_string()
+            )]]
+        );
+    }
+
+    #[test]
+    fn plan_sanitizes_bidi_and_invisible_controls_in_yenc_name() {
+        let map = |v: &[(&str, &str)]| -> HashMap<String, String> {
+            v.iter()
+                .map(|(k, n)| (k.to_string(), n.to_string()))
+                .collect()
+        };
+        let nzb = map(&[("1", "9b6a324d7560b87091685020371ba869")]);
+        let plan = plan_deobfuscation(&nzb, &map(&[("1", "clip\u{202E}4pm.mkv")]));
+        assert_eq!(
+            plan,
+            vec![vec![(
+                "9b6a324d7560b87091685020371ba869".to_string(),
+                "clip4pm.mkv".to_string()
             )]]
         );
     }

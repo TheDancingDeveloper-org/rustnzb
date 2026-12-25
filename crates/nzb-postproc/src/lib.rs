@@ -34,10 +34,10 @@ pub use par2_fold::{
 };
 pub use pipeline::{
     PostProcConfig, PostProcResult, run_pipeline, run_pipeline_with_cleanup,
-    run_pipeline_with_resources, run_repair_pipeline,
+    run_pipeline_with_resources, run_repair_pipeline, run_unpack_pipeline,
 };
 pub use resources::{PostProcLimits, PostProcResourcePool, PostProcResourceSnapshot};
 pub use unpack::{
-    extract_tar, extractor_reads_password_from_stdin, find_unrar, normalize_extracted_permissions,
-    rar_password_rejected,
+    extract_tar, extractor_reads_password_from_stdin, find_7z_for_rar, find_unrar,
+    normalize_extracted_permissions, rar_password_rejected,
 };

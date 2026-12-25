@@ -57,6 +57,7 @@ fn corrupt_slice(release: &DamageRelease, dir: &Path, filename: &str, local: u64
 
 fn config(map: Option<SliceMapSummary>, trust: bool) -> PostProcConfig {
     PostProcConfig {
+        cleanup_after_extract: false,
         articles_failed: 1,
         content_articles_failed: 1,
         slice_map: map,
