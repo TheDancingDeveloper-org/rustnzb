@@ -2303,6 +2303,8 @@ fn client_removal_at(
 pub struct HistoryFilter {
     /// Only rows completed at or after this instant.
     pub completed_since: Option<chrono::DateTime<Utc>>,
+    /// Only rows completed at or before this instant.
+    pub completed_before: Option<chrono::DateTime<Utc>>,
     /// Exact status, compared case-insensitively.
     pub status: Option<JobStatus>,
     /// Exact category.
@@ -2318,6 +2320,10 @@ impl HistoryFilter {
         if let Some(since) = self.completed_since {
             args.push(Box::new(since.to_rfc3339()));
             clauses.push(format!("completed_at >= ?{}", args.len()));
+        }
+        if let Some(before) = self.completed_before {
+            args.push(Box::new(before.to_rfc3339()));
+            clauses.push(format!("completed_at <= ?{}", args.len()));
         }
         if let Some(status) = self.status {
             args.push(Box::new(status.to_string()));
@@ -3810,6 +3816,7 @@ mod tests {
                 status: Some(JobStatus::Completed),
                 category: Some("movies".into()),
                 search: Some("MOVIE".into()),
+                ..Default::default()
             },
         ];
         for filter in &filters {
@@ -3872,6 +3879,7 @@ mod tests {
                 status: Some(JobStatus::Completed),
                 category: Some("movies".into()),
                 search: Some("MOVIE".into()),
+                ..Default::default()
             },
         ];
         for filter in &filters {
@@ -4134,6 +4142,7 @@ mod tests {
                 status: Some(JobStatus::Failed),
                 category: Some("tv".into()),
                 search: Some("x".into()),
+                ..Default::default()
             },
         ];
         for filter in &filters {

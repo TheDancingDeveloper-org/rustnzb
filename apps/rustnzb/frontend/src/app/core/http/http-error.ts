@@ -59,13 +59,26 @@ export function httpErrorMessage(err: unknown, fallback: string): string {
   return `${fallback}: ${detail}`;
 }
 
+const authHandledErrors = new WeakSet<object>();
+
 /**
- * A 401 reaching a component means the auth interceptor already tried to
- * refresh the session and has redirected to the login page; a toast on top
- * of that redirect is noise.
+ * Mark an error as already handled by the auth interceptor (which cleared
+ * tokens and navigated to `/login`), so downstream error handlers skip
+ * showing a redundant toast.
+ */
+export function markAuthHandled(err: unknown): void {
+  if (err && typeof err === 'object') {
+    authHandledErrors.add(err);
+  }
+}
+
+/**
+ * True only when the auth interceptor already redirected to `/login` for this
+ * error. Unhandled 401s (such as a failed retry or a WebDAV 401) return false
+ * so components still surface the failure.
  */
 export function isAuthHandledError(err: unknown): boolean {
-  return !!err && typeof err === 'object' && (err as HttpErrorResponse).status === 401;
+  return !!err && typeof err === 'object' && authHandledErrors.has(err);
 }
 
 /** Show a failed request as a toast, unless the auth flow is handling it. */

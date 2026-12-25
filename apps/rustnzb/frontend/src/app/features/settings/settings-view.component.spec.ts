@@ -460,6 +460,26 @@ describe('SettingsViewComponent unsaved changes', () => {
     expect(component.unsavedSections()).toEqual(['maxActive']);
   });
 
+  it('rejects concurrent job limits outside 1-100 without sending a request', () => {
+    const { component, api, snack } = makeComponent();
+    component.ngOnInit();
+    for (const invalid of [0, -1, 101, 2.5, Number.NaN]) {
+      component.maxActiveDownloads = invalid;
+      expect(component.maxActiveValid()).toBe(false);
+      component.saveMaxActive();
+    }
+    expect(api.put).not.toHaveBeenCalled();
+    expect(snack.error).toHaveBeenCalledWith(
+      'Concurrent jobs must be a whole number between 1 and 100',
+    );
+    component.maxActiveDownloads = 100;
+    expect(component.maxActiveValid()).toBe(true);
+    component.saveMaxActive();
+    expect(api.put).toHaveBeenCalledWith('/config/max-active-downloads', {
+      max_active_downloads: 100,
+    });
+  });
+
   it('keeps edits made while a save is in flight unsaved', () => {
     let finish!: () => void;
     const put = vi.fn(

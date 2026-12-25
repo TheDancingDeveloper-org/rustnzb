@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { of, throwError } from 'rxjs';
 
 import { ApiService } from '../../core/services/api.service';
-import { WelcomeComponent } from './welcome.component';
+import { WelcomeComponent, redactApiKey } from './welcome.component';
 
 function makeComponent(overrides: Record<string, ReturnType<typeof vi.fn>> = {}) {
   const api = { get: vi.fn(() => of({ has_servers: false })), post: vi.fn(() => of({})), postForm: vi.fn(() => of({})), ...overrides };
@@ -56,5 +56,28 @@ describe('WelcomeComponent', () => {
     component.applyImport();
     expect(api.post).toHaveBeenCalledWith('/setup/apply', expect.objectContaining({ servers: [expect.objectContaining({ password: 'replacement', password_masked: false })] }));
     expect(router.navigate).toHaveBeenCalledWith(['/downloads']);
+  });
+
+  it('redacts apikey query parameters from displayed error messages', () => {
+    expect(
+      redactApiKey('SABnzbd API not found at http://sab.local:8080/api?mode=get_config&apikey=secret123&output=json'),
+    ).toBe('SABnzbd API not found at http://sab.local:8080/api?mode=get_config&apikey=[redacted]&output=json');
+    expect(redactApiKey('http://sab.local/api?APIKEY=abc')).toBe('http://sab.local/api?APIKEY=[redacted]');
+    expect(redactApiKey(null)).toBeNull();
+
+    const { component } = makeComponent({
+      post: vi.fn(() =>
+        throwError(() => ({
+          error: {
+            human_readable: 'SABnzbd API not found at http://sab.local:8080/api?mode=get_config&apikey=topsecret&output=json',
+          },
+        })),
+      ),
+    });
+    component.sabnzbdUrl.set('http://sab.local:8080');
+    component.sabnzbdApiKey.set('topsecret');
+    component.fetchConfig();
+    expect(component.connectError()).not.toContain('topsecret');
+    expect(component.connectError()).toContain('apikey=[redacted]');
   });
 });

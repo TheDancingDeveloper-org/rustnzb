@@ -1,0 +1,6 @@
+- **Fixed** live log polling no longer resets the view when an out-of-order response from the same server boot arrives with an older sequence number.
+- **Fixed** the History page keeps "Clear all" available when filters match zero rows while history still exists, and stabilizes CSV export pagination against a snapshot timestamp with deduplication.
+- **Fixed** Usenet Groups pagination keeps requests page-sized, discards stale out-of-order responses, guards concurrent "Load more" clicks, and updates read state in place on "Mark read".
+- **Fixed** the Settings concurrency input enforces and explains the 1–100 concurrent jobs limit before saving.
+- **Fixed** unhandled 401 errors (such as WebDAV or failed token-refresh retries) now surface error toasts instead of being silently suppressed.
+- **Security** redacted `apikey` query parameters from setup import error messages in the welcome wizard.

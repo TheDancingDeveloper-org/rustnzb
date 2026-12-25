@@ -97,6 +97,9 @@ pub struct HistoryQuery {
     /// from `chrono::Utc::now()` overflows chrono's DateTime range (about
     /// ±262 000 years), which panics.
     pub days: Option<u32>,
+    /// Only entries completed at or before this RFC 3339 timestamp.
+    /// Used by multi-page exports to paginate against a stable upper bound.
+    pub before: Option<String>,
     /// Include the detail-only `stages` and `server_stats` arrays on every
     /// row. Off by default: they are most of the bytes on a page, the history
     /// table never renders them, and the expanded row fetches them from
@@ -214,6 +217,8 @@ pub struct HistoryResponse {
     pub entries: Vec<HistoryResponseEntry>,
     /// Number of entries matching the filters (across all pages).
     pub total: usize,
+    /// Total non-trashed history entries across all filters and time ranges.
+    pub unfiltered_total: usize,
     pub offset: usize,
     pub limit: usize,
     /// Every category present in history, sorted.
@@ -1169,6 +1174,14 @@ pub async fn h_history_list(
     if q.days.is_some_and(|d| d > MAX_HISTORY_DAYS) {
         return Err(ApiError::bad_request("days must be at most 36500"));
     }
+    let completed_before = match q.before.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            chrono::DateTime::parse_from_rfc3339(raw)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .map_err(|_| ApiError::bad_request("before must be a valid RFC 3339 timestamp"))?,
+        ),
+        None => None,
+    };
     let limit = q.limit.unwrap_or(50);
     let offset = q.offset.unwrap_or(0);
     let completed_since = q
@@ -1182,6 +1195,7 @@ pub async fn h_history_list(
     // An unknown status matches nothing, as the string comparison it replaces did.
     let status_filter = status.map(parse_history_status);
     let filter = HistoryFilter {
+        completed_before,
         status: status_filter.flatten(),
         category: q.category.clone().filter(|c| !c.is_empty()),
         search: q
@@ -1194,8 +1208,9 @@ pub async fn h_history_list(
     };
     let unknown_status = matches!(status_filter, Some(None));
 
-    let (entries, total, categories, stats) = db_blocking(&state, move |db| {
+    let (entries, total, unfiltered_total, categories, stats) = db_blocking(&state, move |db| {
         let categories = db.history_categories()?;
+        let unfiltered_total = db.history_count()?;
         let stats = HistoryStats::from_window_stats(
             &db.history_window_stats(&window)?,
             db.history_failure_messages(&window)?.into_iter(),
@@ -1205,7 +1220,7 @@ pub async fn h_history_list(
         } else {
             db.history_page(&filter, offset, limit)?
         };
-        Ok((entries, total, categories, stats))
+        Ok((entries, total, unfiltered_total, categories, stats))
     })
     .await?;
 
@@ -1221,6 +1236,7 @@ pub async fn h_history_list(
             })
             .collect(),
         total,
+        unfiltered_total,
         offset,
         limit,
         categories,
@@ -1666,6 +1682,7 @@ pub async fn h_history_bulk(
         completed_since: body
             .days
             .map(|d| chrono::Utc::now() - chrono::Duration::days(i64::from(d))),
+        completed_before: None,
         status,
         category: body.category.filter(|c| !c.is_empty()),
         search: body

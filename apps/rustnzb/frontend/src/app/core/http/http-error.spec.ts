@@ -3,7 +3,13 @@ import '@angular/compiler';
 import { HttpErrorResponse } from '@angular/common/http';
 import { describe, expect, it, vi } from 'vitest';
 
-import { httpErrorDetail, httpErrorMessage, isAuthHandledError, showHttpError } from './http-error';
+import {
+  httpErrorDetail,
+  httpErrorMessage,
+  isAuthHandledError,
+  markAuthHandled,
+  showHttpError,
+} from './http-error';
 
 function httpError(status: number, error: unknown): HttpErrorResponse {
   return new HttpErrorResponse({ status, error, url: '/api/x' });
@@ -71,12 +77,22 @@ describe('showHttpError', () => {
     expect(snack.open).toHaveBeenCalledWith('Failed to save: Bad', 'Close', { duration: 5000 });
   });
 
-  it('stays silent on 401s, which the auth interceptor already handles', () => {
+  it('stays silent only on errors marked as handled by the auth interceptor', () => {
     const snack = { open: vi.fn() };
-    const err = httpError(401, { human_readable: 'Unauthorized' });
-    expect(isAuthHandledError(err)).toBe(true);
-    showHttpError(snack, err, 'Failed to save');
+    const handled = httpError(401, { human_readable: 'Unauthorized' });
+    markAuthHandled(handled);
+    expect(isAuthHandledError(handled)).toBe(true);
+    showHttpError(snack, handled, 'Failed to save');
     expect(snack.open).not.toHaveBeenCalled();
+
+    const unhandled = httpError(401, { human_readable: 'WebDAV credentials rejected' });
+    expect(isAuthHandledError(unhandled)).toBe(false);
+    showHttpError(snack, unhandled, 'Failed to browse');
+    expect(snack.open).toHaveBeenCalledWith(
+      'Failed to browse: WebDAV credentials rejected',
+      'Close',
+      { duration: 5000 },
+    );
     expect(isAuthHandledError(httpError(403, null))).toBe(false);
   });
 });

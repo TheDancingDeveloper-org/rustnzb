@@ -1567,11 +1567,11 @@ function emptyCategory(): CategoryConfig {
 
                 <label>Concurrent jobs</label>
                 <div class="inline">
-                  <input type="number" [(ngModel)]="maxActiveDownloads" min="1" />
+                  <input type="number" [(ngModel)]="maxActiveDownloads" min="1" max="100" />
                   <span class="help"
-                    >Max jobs in Downloading state</span
+                    >Max jobs in Downloading state (1–100)</span
                   >
-                  <button class="btn sm" (click)="saveMaxActive()" [disabled]="!canSave('maxActive')">Save</button>
+                  <button class="btn sm" (click)="saveMaxActive()" [disabled]="!canSave('maxActive') || !maxActiveValid()">Save</button>
                 </div>
 
                 <label>History retention</label>
@@ -3176,7 +3176,16 @@ export class SettingsViewComponent implements OnInit, HasUnsavedChanges {
       });
   }
 
+  maxActiveValid(): boolean {
+    const n = this.maxActiveDownloads;
+    return Number.isInteger(n) && n >= 1 && n <= 100;
+  }
+
   saveMaxActive(): void {
+    if (!this.maxActiveValid()) {
+      this.toast.error('Concurrent jobs must be a whole number between 1 and 100');
+      return;
+    }
     this.saveForm(
       'maxActive',
       '/config/max-active-downloads',
