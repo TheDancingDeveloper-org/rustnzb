@@ -622,16 +622,13 @@ async fn read_upload(multipart: &mut Multipart) -> Result<UploadForm, ApiError> 
     let mut form = UploadForm::default();
     while let Some(mut field) = multipart.next_field().await.map_err(ApiError::from)? {
         let key = field.name().unwrap_or_default().to_string();
-        let is_option_field = matches!(
-            key.as_str(),
-            "password" | "category" | "cat" | "name" | "nzbname" | "priority"
-        );
-        // A part with a file name is an upload. So is a filename-less part
-        // with an unrecognized field name (e.g. curl's `-F "file=<x.nzb"` or
-        // `-F "nzb=<x.nzb"`).
+        // A part with a file name is an upload. So is a filename-less `file`
+        // or `nzb` part (e.g. curl's `-F "file=<x.nzb"` or `-F "nzb=<x.nzb"`).
+        // Unknown text fields without a file name are ignored; `h_queue_add`
+        // rejects requests that contain no uploads at all with 400.
         let file_name = match field.file_name() {
             Some(file_name) => Some(file_name.to_string()),
-            None if !is_option_field => Some("unknown.nzb".to_string()),
+            None if matches!(key.as_str(), "file" | "nzb") => Some("unknown.nzb".to_string()),
             None => None,
         };
         if let Some(file_name) = file_name {
@@ -832,6 +829,11 @@ pub async fn h_queue_add(
             Some(idempotency_key),
         )?);
     } else {
+        if form.files.is_empty() {
+            return Err(ApiError::bad_request(
+                "No NZB file provided in multipart upload",
+            ));
+        }
         for (file_name, mut file) in form.files {
             let mut data = Vec::new();
             tokio::io::AsyncReadExt::read_to_end(&mut file, &mut data)
