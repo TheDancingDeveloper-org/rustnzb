@@ -4090,6 +4090,7 @@ pub async fn h_rss_feed_add(
         (status = 400, description = "The feed or its filter regex is invalid", body = ApiError),
         (status = 401, description = "Not authenticated", body = ApiError),
         (status = 404, description = "Feed not found", body = ApiError),
+        (status = 409, description = "Another feed with that name already exists", body = ApiError),
     ),
 )]
 pub async fn h_rss_feed_update(
@@ -4106,6 +4107,18 @@ pub async fn h_rss_feed_update(
             .iter()
             .position(|f| f.name == name)
             .ok_or_else(|| ApiError::not_found("Feed not found"))?;
+        if feed.name != name
+            && config
+                .rss_feeds
+                .iter()
+                .enumerate()
+                .any(|(i, f)| i != idx && f.name == feed.name)
+        {
+            return Err(ApiError::conflict(format!(
+                "RSS feed '{}' already exists",
+                feed.name
+            )));
+        }
         config.rss_feeds[idx] = feed;
         Ok::<_, ApiError>(())
     })?;
@@ -4359,6 +4372,32 @@ fn rss_rule_saved_response(state: &AppState, rule: &RssRule) -> serde_json::Valu
     serde_json::json!({ "status": true, "warnings": warnings })
 }
 
+/// Validate and normalize `feed_names` on an RSS rule.
+///
+/// An empty vector is allowed and means the rule applies to all feeds.
+/// Individual entries must be non-blank after trimming and must not contain
+/// commas (which are used as the storage delimiter).
+fn validate_rule_feed_names(feed_names: Vec<String>) -> Result<Vec<String>, ApiError> {
+    let mut normalized = Vec::with_capacity(feed_names.len());
+    for entry in feed_names {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::from((
+                StatusCode::BAD_REQUEST,
+                "RSS rule feed names must not be blank",
+            )));
+        }
+        if trimmed.contains(',') {
+            return Err(ApiError::from((
+                StatusCode::BAD_REQUEST,
+                "RSS rule feed names must not contain commas",
+            )));
+        }
+        normalized.push(trimmed.to_string());
+    }
+    Ok(normalized)
+}
+
 /// POST /api/rss/rules -- Add an RSS download rule.
 #[utoipa::path(
     post,
@@ -4378,11 +4417,12 @@ pub async fn h_rss_rule_add(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Validate and bound the user-supplied regex.
     compile_rss_regex(&body.match_regex)?;
+    let feed_names = validate_rule_feed_names(body.feed_names)?;
 
     let rule = RssRule {
         id: uuid::Uuid::new_v4().to_string(),
         name: body.name,
-        feed_names: body.feed_names,
+        feed_names,
         category: body.category,
         priority: body.priority.unwrap_or(1),
         match_regex: body.match_regex,
@@ -4418,6 +4458,7 @@ pub async fn h_rss_rule_update(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Validate and bound the user-supplied regex.
     compile_rss_regex(&body.match_regex)?;
+    let feed_names = validate_rule_feed_names(body.feed_names)?;
 
     let exists = state
         .queue_manager
@@ -4432,7 +4473,7 @@ pub async fn h_rss_rule_update(
     let rule = RssRule {
         id,
         name: body.name,
-        feed_names: body.feed_names,
+        feed_names,
         category: body.category,
         priority: body.priority.unwrap_or(1),
         match_regex: body.match_regex,
@@ -6520,5 +6561,28 @@ mod tests {
         assert!(!super::bind_is_loopback("0.0.0.0:8080"));
         assert!(!super::bind_is_loopback("[2001:db8::1]:8080"));
         assert!(!super::bind_is_loopback("not-an-address"));
+    }
+
+    #[test]
+    fn validate_rule_feed_names_rejects_blanks_and_commas_and_trims_valid_names() {
+        assert_eq!(
+            super::validate_rule_feed_names(vec![]).expect("empty means all feeds"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            super::validate_rule_feed_names(vec!["  FeedA  ".into(), "FeedB".into()])
+                .expect("trimmed valid names"),
+            vec!["FeedA".to_string(), "FeedB".to_string()]
+        );
+
+        for invalid in [
+            vec!["".to_string()],
+            vec!["   ".to_string()],
+            vec!["FeedA".to_string(), " ".to_string()],
+            vec!["FeedA,FeedB".to_string()],
+        ] {
+            let err = super::validate_rule_feed_names(invalid).expect_err("should reject");
+            assert_eq!(err.status(), super::StatusCode::BAD_REQUEST);
+        }
     }
 }

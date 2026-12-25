@@ -282,6 +282,7 @@ impl Serialize for ApiError {
                     StatusCode::BAD_REQUEST => "bad_request",
                     StatusCode::NOT_FOUND => "not_found",
                     StatusCode::CONFLICT => "conflict",
+                    StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
                     StatusCode::BAD_GATEWAY => "bad_gateway",
                     _ => "internal_error",
                 },
@@ -413,6 +414,10 @@ mod tests {
         let json = serde_json::to_value(ApiError::precondition_required()).unwrap();
         assert_eq!(json["error_kind"], "precondition_required");
         assert_eq!(json["status"], 428);
+        let json = serde_json::to_value(ApiError::from((StatusCode::PAYLOAD_TOO_LARGE, "too big")))
+            .unwrap();
+        assert_eq!(json["error_kind"], "payload_too_large");
+        assert_eq!(json["status"], 413);
     }
 
     #[test]
