@@ -161,10 +161,10 @@ export class LogsViewComponent implements OnInit, OnDestroy {
 
   private serverRestarted(r: LogsResponse): boolean {
     if (this.lastSeq === null) return false;
-    if (r.boot_id && this.bootId && r.boot_id !== this.bootId) return true;
+    if (r.boot_id && this.bootId) return r.boot_id !== this.bootId;
     // Older servers send no boot_id: a cursor ahead of the server's newest
     // seq can only mean the counter was reset.
-    return typeof r.latest_seq === 'number' && r.latest_seq < this.lastSeq;
+    return !r.boot_id && typeof r.latest_seq === 'number' && r.latest_seq < this.lastSeq;
   }
 
   private scrollToBottom(): void {

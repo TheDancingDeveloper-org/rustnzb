@@ -283,3 +283,39 @@ async fn detail_true_still_carries_the_full_row() {
     assert_eq!(slim["entries"][0]["stages"], serde_json::json!([]));
     assert_eq!(slim["entries"][0]["server_stats"], serde_json::json!([]));
 }
+
+#[tokio::test]
+async fn unfiltered_total_stays_nonzero_when_filters_match_nothing() {
+    let (state, _dir) = state_with_history();
+
+    let empty = list(&state, "search=no-such-release").await;
+    assert_eq!(empty["total"], 0);
+    assert_eq!(empty["unfiltered_total"], 120);
+
+    let unknown = list(&state, "status=bogus").await;
+    assert_eq!(unknown["total"], 0);
+    assert_eq!(unknown["unfiltered_total"], 120);
+}
+
+#[tokio::test]
+async fn before_parameter_pins_upper_bound_and_rejects_invalid_timestamps() {
+    let (state, _dir) = state_with_history();
+
+    let first = list(&state, "limit=5").await;
+    let cutoff = first["entries"][2]["completed_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let encoded = cutoff.replace('+', "%2B").replace(':', "%3A");
+
+    let bounded = list(&state, &format!("before={encoded}&limit=5")).await;
+    assert_eq!(ids(&bounded)[0], "h002");
+    assert_eq!(bounded["total"], 118);
+
+    let uri: axum::http::Uri = "/api/history?before=not-a-timestamp".parse().expect("uri");
+    let q: Query<HistoryQuery> = Query::try_from_uri(&uri).expect("query");
+    match h_history_list(State(state), q).await {
+        Err(err) => assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST),
+        Ok(_) => panic!("invalid before timestamp must be rejected"),
+    }
+}

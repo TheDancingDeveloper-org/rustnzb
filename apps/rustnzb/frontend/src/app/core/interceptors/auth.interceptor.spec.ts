@@ -9,6 +9,7 @@ import { MatDialog } from '@angular/material/dialog';
 
 import { AuthService } from '../services/auth.service';
 import { StepUpDialogComponent } from '../../shared/step-up-dialog.component';
+import { isAuthHandledError } from '../http/http-error';
 import { authInterceptor } from './auth.interceptor';
 
 function setup(token = 'access-1') {
@@ -185,5 +186,48 @@ describe('authInterceptor', () => {
     );
     expect(auth.clearTokens).not.toHaveBeenCalled();
     expect(router.navigate).not.toHaveBeenCalled();
+  });
+
+  it('marks only errors that triggered a login redirect as auth-handled', async () => {
+    const { auth, router, run } = setup();
+    const refreshErr = new HttpErrorResponse({ status: 401, url: '/api/auth/refresh' });
+    auth.refresh.mockReturnValue(throwError(() => refreshErr));
+    const next = vi.fn(() => unauthorized('/api/queue'));
+
+    let caught: unknown;
+    try {
+      await run(new HttpRequest('GET', '/api/queue'), next);
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBe(refreshErr);
+    expect(router.navigate).toHaveBeenCalledWith(['/login']);
+    expect(isAuthHandledError(caught)).toBe(true);
+  });
+
+  it('does not mark WebDAV 401s or retried 401s as auth-handled', async () => {
+    const { run } = setup();
+    const davErr = new HttpErrorResponse({ status: 401, url: '/dav/content' });
+    let caughtDav: unknown;
+    try {
+      await run(new HttpRequest('GET', '/dav/content'), () => throwError(() => davErr));
+    } catch (e) {
+      caughtDav = e;
+    }
+    expect(isAuthHandledError(caughtDav)).toBe(false);
+
+    const retryErr = new HttpErrorResponse({ status: 401, url: '/api/queue' });
+    const next = vi
+      .fn()
+      .mockReturnValueOnce(unauthorized('/api/queue'))
+      .mockReturnValueOnce(throwError(() => retryErr));
+    let caughtRetry: unknown;
+    try {
+      await run(new HttpRequest('GET', '/api/queue'), next);
+    } catch (e) {
+      caughtRetry = e;
+    }
+    expect(isAuthHandledError(caughtRetry)).toBe(false);
   });
 });

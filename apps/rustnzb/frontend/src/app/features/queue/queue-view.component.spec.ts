@@ -9,6 +9,7 @@ import { AddNzbService } from '../../core/services/add-nzb.service';
 import { PauseStateService } from '../../core/services/pause-state.service';
 import { AnnouncerService } from '../../core/services/announcer.service';
 import { ApiService } from '../../core/services/api.service';
+import { markAuthHandled } from '../../core/http/http-error';
 import { LiveStateService } from '../../core/services/live-state.service';
 import { NzbJob } from '../../core/models/queue.model';
 import { QueueViewComponent } from './queue-view.component';
@@ -593,8 +594,10 @@ describe('QueueViewComponent', () => {
   });
 
   it('does not toast a 401 that the auth interceptor is handling', () => {
+    const handled = new HttpErrorResponse({ status: 401 });
+    markAuthHandled(handled);
     const { component, snackBar } = makeComponent({
-      post: vi.fn(() => throwError(() => new HttpErrorResponse({ status: 401 }))),
+      post: vi.fn(() => throwError(() => handled)),
     });
     vi.spyOn(component, 'loadQueue').mockImplementation(() => {});
 

@@ -30,6 +30,8 @@ interface HistoryPage {
   entries: HistoryEntry[];
   /** Entries matching the filters across all pages. */
   total?: number;
+  /** All non-trashed history entries regardless of active filters. */
+  unfiltered_total?: number;
   categories?: string[];
   stats?: HistoryStats;
 }
@@ -156,7 +158,7 @@ const DEFAULT_STATS_DAYS = 7;
               {{ clearingStatus() === 'completed' ? 'Clearing…' : 'Clear completed' }}
             </button>
           }
-          @if (total() > 0) {
+          @if (unfilteredTotal() > 0) {
             <button class="btn danger" (click)="clearAll()">Clear all</button>
           }
         </div>
@@ -446,6 +448,8 @@ export class HistoryViewComponent implements OnInit, OnDestroy {
   entries = signal<HistoryEntry[]>([]);
   /** Entries matching the filters across all pages. */
   total = signal(0);
+  /** All non-trashed history entries regardless of active filters. */
+  unfilteredTotal = signal(0);
   offset = signal(0);
   readonly pageSize = PAGE_SIZE;
   exporting = signal(false);
@@ -531,6 +535,7 @@ export class HistoryViewComponent implements OnInit, OnDestroy {
         this.entries.set(entries);
         this.pruneSelection(entries);
         this.total.set(total);
+        this.unfilteredTotal.set(r.unfiltered_total ?? total);
         this.categories.set(r.categories ?? null);
         if (this.filterTime === 'all') this.loadDefaultStats(seq);
         else this.stats.set(r.stats ?? null);
@@ -963,19 +968,43 @@ export class HistoryViewComponent implements OnInit, OnDestroy {
     this.toast.info(e.output_dir || '(no output path recorded)', 5000);
   }
 
-  /** Every entry matching the current filters, fetched page by page. */
+  /** Every entry matching the current filters, fetched page by page against a stable upper bound. */
   fetchAllMatching(): Observable<HistoryEntry[]> {
     const filters = this.filterParams();
-    const page = (offset: number) =>
-      this.api
-        .get<HistoryPage>('/history', { offset: String(offset), limit: String(EXPORT_PAGE_SIZE), ...filters })
-        .pipe(map(r => ({ offset, entries: r.entries || [], total: r.total ?? 0 })));
+    const fallbackBefore = new Date().toISOString();
+    const page = (offset: number, before?: string) => {
+      const params: Record<string, string> = {
+        offset: String(offset),
+        limit: String(EXPORT_PAGE_SIZE),
+        ...filters,
+      };
+      if (before) params['before'] = before;
+      return this.api.get<HistoryPage>('/history', params).pipe(
+        map((r) => {
+          const entries = r.entries || [];
+          const snapshotBefore = before ?? entries[0]?.completed_at ?? fallbackBefore;
+          return { offset, entries, total: r.total ?? 0, before: snapshotBefore };
+        }),
+      );
+    };
     return page(0).pipe(
-      expand(p => {
+      expand((p) => {
         const next = p.offset + p.entries.length;
-        return p.entries.length > 0 && next < p.total ? page(next) : EMPTY;
+        return p.entries.length > 0 && next < p.total ? page(next, p.before) : EMPTY;
       }),
-      reduce((all, p) => all.concat(p.entries), [] as HistoryEntry[]),
+      reduce(
+        (acc, p) => {
+          for (const e of p.entries) {
+            if (!acc.seen.has(e.id)) {
+              acc.seen.add(e.id);
+              acc.entries.push(e);
+            }
+          }
+          return acc;
+        },
+        { seen: new Set<string>(), entries: [] as HistoryEntry[] },
+      ),
+      map((acc) => acc.entries),
     );
   }
 

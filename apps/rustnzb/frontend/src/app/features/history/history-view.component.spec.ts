@@ -316,6 +316,45 @@ describe('HistoryViewComponent', () => {
     expect(historyCalls().length).toBeLessThanOrEqual(3);
   });
 
+  it('tracks unfilteredTotal separately so Clear all stays available when filters match nothing', () => {
+    api.get.mockImplementation((path: string) =>
+      of(path === '/history' ? { entries: [], total: 0, unfiltered_total: 42 } : {}),
+    );
+    component.filterStatus = 'failed';
+    component.load();
+    expect(component.total()).toBe(0);
+    expect(component.unfilteredTotal()).toBe(42);
+  });
+
+  it('pins subsequent CSV export pages with before and deduplicates entries by id', async () => {
+    const page0 = [
+      entry({ id: 'e0', completed_at: '2026-07-09T12:00:00Z' }),
+      entry({ id: 'e1', completed_at: '2026-07-09T11:00:00Z' }),
+    ];
+    const page1 = [
+      // Duplicate of e1 (e.g. shifted offset) plus new e2
+      entry({ id: 'e1', completed_at: '2026-07-09T11:00:00Z' }),
+      entry({ id: 'e2', completed_at: '2026-07-09T10:00:00Z' }),
+    ];
+    api.get.mockImplementation((path: string, params?: Record<string, string>) => {
+      if (path !== '/history') return of({});
+      return of(
+        params?.['offset'] === '0'
+          ? { entries: page0, total: 3 }
+          : { entries: page1, total: 3 },
+      );
+    });
+
+    const exported = await firstValueFrom(component.fetchAllMatching());
+
+    expect(exported.map((e) => e.id)).toEqual(['e0', 'e1', 'e2']);
+    expect(historyCalls()[0][1]).not.toHaveProperty('before');
+    expect(historyCalls()[1][1]).toMatchObject({
+      offset: '2',
+      before: '2026-07-09T12:00:00Z',
+    });
+  });
+
   it('retries, removes, and queues media through the expected routes', () => {
     const load = vi.spyOn(component, 'load').mockImplementation(() => {});
     component.retry('id one');

@@ -10,6 +10,7 @@ import { Router } from '@angular/router';
 import { catchError, of, switchMap, tap, throwError } from 'rxjs';
 import { StepUpDialogComponent } from '../../shared/step-up-dialog.component';
 import { AuthService, TokenResponse } from '../services/auth.service';
+import { markAuthHandled } from '../http/http-error';
 
 function withToken<T>(req: HttpRequest<T>, token: string): HttpRequest<T> {
   return req.clone({ setHeaders: { Authorization: `Bearer ${token}` } });
@@ -97,6 +98,7 @@ export const authInterceptor: HttpInterceptorFn = (req, next) => {
           }
           authService.clearTokens();
           router.navigate(['/login']);
+          markAuthHandled(refreshError);
           return throwError(() => refreshError);
         }),
         // The retried request is the server's confirmation of this token, so

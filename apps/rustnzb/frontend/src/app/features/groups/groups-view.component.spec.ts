@@ -105,14 +105,48 @@ describe('GroupsViewComponent', () => {
     expect(component.headers().length).toBe(100);
     component.loadMore();
     expect(component.headers().length).toBe(200);
-    // A later refresh (fetch poll, mark-all-read) must not collapse the list
-    // to just the most recent page.
+    // Every request stays page-sized (100), never requesting 0..200.
+    expect(listHeaders).toHaveBeenNthCalledWith(1, 7, { search: undefined, limit: 100, offset: 0 });
+    expect(listHeaders).toHaveBeenNthCalledWith(2, 7, { search: undefined, limit: 100, offset: 100 });
+    // A later refresh (fetch poll) fetches only the newest page and merges without collapsing.
     component.loadHeaders();
+    expect(listHeaders).toHaveBeenNthCalledWith(3, 7, { search: undefined, limit: 100, offset: 0 });
     expect(component.headers().length).toBe(200);
     expect(component.headers()[0].message_id).toBe('<0>');
     expect(new Set(component.headers().map((h) => h.message_id)).size).toBe(200);
+    // markAllRead updates read state in place without refetching all pages.
+    const callsBeforeMarkRead = listHeaders.mock.calls.length;
     component.markAllRead();
+    expect(listHeaders.mock.calls.length).toBe(callsBeforeMarkRead);
     expect(component.headers().length).toBe(200);
+    expect(component.headers().every((h) => h.read)).toBe(true);
+  });
+
+  it('guards concurrent loadMore calls and discards stale responses', () => {
+    const firstMore = new Subject<{ headers: HeaderRow[]; total: number; limit: number; offset: number }>();
+    const listHeaders = vi
+      .fn()
+      .mockReturnValueOnce(of({ headers: [header], total: 3, limit: 100, offset: 0 }))
+      .mockReturnValueOnce(firstMore.asObservable())
+      .mockReturnValueOnce(of({ headers: [{ ...header, id: 9, message_id: '<new>' }], total: 1, limit: 100, offset: 0 }));
+    const { component } = makeComponent({ listHeaders });
+    component.selectGroup(group);
+
+    component.loadMore();
+    expect(component.loadingMore()).toBe(true);
+    // Second click while in flight is ignored.
+    component.loadMore();
+    expect(listHeaders).toHaveBeenCalledTimes(2);
+
+    // Switching search supersedes the in-flight loadMore response.
+    component.searchQuery = 'fresh';
+    component.searchHeaders();
+    expect(component.loadingMore()).toBe(false);
+    expect(component.headers().map((h) => h.message_id)).toEqual(['<new>']);
+
+    // Late arrival from the superseded loadMore is discarded.
+    firstMore.next({ headers: [{ ...header, id: 2, message_id: '<stale>' }], total: 3, limit: 100, offset: 1 });
+    expect(component.headers().map((h) => h.message_id)).toEqual(['<new>']);
   });
 
   describe('header fetch polling (BUG-118)', () => {

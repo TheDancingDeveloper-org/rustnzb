@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { Observable, of, throwError } from 'rxjs';
 
 import { ApiService } from '../../core/services/api.service';
+import { markAuthHandled } from '../../core/http/http-error';
 import { LogsViewComponent } from './logs-view.component';
 
 type TestLog = { seq: number; level: string; message: string; timestamp: string; target?: string };
@@ -34,11 +35,17 @@ describe('LogsViewComponent', () => {
     expect(component.loadError()).toBeNull();
   });
 
-  it('leaves a 401 to the auth flow', () => {
+  it('leaves an auth-handled 401 to the auth flow, but surfaces an unhandled 401', () => {
     const { api, component } = setup();
-    api.get.mockReturnValueOnce(throwError(() => ({ status: 401 })));
+    const handled = { status: 401 };
+    markAuthHandled(handled);
+    api.get.mockReturnValueOnce(throwError(() => handled));
     component.loadLogs();
     expect(component.loadError()).toBeNull();
+
+    api.get.mockReturnValueOnce(throwError(() => ({ status: 401, error: { human_readable: 'Token rejected' } })));
+    component.loadLogs();
+    expect(component.loadError()).toBe("Couldn't load logs: Token rejected");
   });
 
   it('reactively combines level and regex filters', () => {
@@ -129,5 +136,18 @@ describe('LogsViewComponent', () => {
     component.loadLogs();
     expect(api.get).toHaveBeenNthCalledWith(3, '/logs', {});
     expect(component.entries().map((e) => e.seq)).toEqual([0, 1, 2]);
+  });
+
+  it('trusts a matching boot id when an out-of-order response carries a lower latest_seq', () => {
+    const { api, component } = setup();
+    component.entries.set([]);
+    api.get
+      .mockReturnValueOnce(of({ entries: [line(40), line(50)], latest_seq: 50, boot_id: 'same-boot' }))
+      // Stale overlapping poll arrives with lower latest_seq from the same boot.
+      .mockReturnValueOnce(of({ entries: [], latest_seq: 40, boot_id: 'same-boot' }));
+    component.loadLogs();
+    component.loadLogs();
+    expect(api.get).toHaveBeenCalledTimes(2);
+    expect(component.entries().map((e) => e.seq)).toEqual([40, 50]);
   });
 });

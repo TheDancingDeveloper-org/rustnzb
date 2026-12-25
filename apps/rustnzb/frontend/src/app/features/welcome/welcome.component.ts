@@ -9,6 +9,12 @@ import { httpErrorDetail, showHttpError } from '../../core/http/http-error';
 type Step = 'landing' | 'connect' | 'preview' | 'applying';
 type ImportMethod = 'api' | 'ini';
 
+/** Strip any `apikey` / `api_key` query parameter value from displayed error text. */
+export function redactApiKey(message: string | null): string | null {
+  if (!message) return message;
+  return message.replace(/([?&]api_?key=)[^&\s'"#]*/gi, '$1[redacted]');
+}
+
 interface ImportedServer {
   name: string;
   host: string;
@@ -471,7 +477,8 @@ export class WelcomeComponent implements OnInit {
         error: (err) => {
           this.fetching.set(false);
           this.connectError.set(
-            httpErrorDetail(err) ?? 'Failed to connect to SABnzbd. Check the URL and API key.'
+            redactApiKey(httpErrorDetail(err)) ??
+              'Failed to connect to SABnzbd. Check the URL and API key.'
           );
         },
       });
@@ -495,7 +502,7 @@ export class WelcomeComponent implements OnInit {
         error: (err) => {
           this.fetching.set(false);
           this.connectError.set(
-            httpErrorDetail(err) ?? 'Failed to parse the ini file.'
+            redactApiKey(httpErrorDetail(err)) ?? 'Failed to parse the ini file.'
           );
         },
       });
@@ -538,7 +545,7 @@ export class WelcomeComponent implements OnInit {
       },
       error: (err) => {
         this.applyError.set(
-          httpErrorDetail(err) ?? 'Failed to apply settings.'
+          redactApiKey(httpErrorDetail(err)) ?? 'Failed to apply settings.'
         );
         this.step.set('preview');
       },

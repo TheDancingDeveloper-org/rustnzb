@@ -173,7 +173,9 @@ import { formatBytes } from '../../core/format';
             </div>
             @if (headerTotal() > headers().length) {
               <div class="body load-more">
-                <button class="btn sm" (click)="loadMore()">Load more…</button>
+                <button class="btn sm" (click)="loadMore()" [disabled]="loadingMore()">
+                  {{ loadingMore() ? 'Loading…' : 'Load more…' }}
+                </button>
               </div>
             }
             @if (selectedIds().length > 0) {
@@ -415,9 +417,11 @@ export class GroupsViewComponent implements OnInit, AfterViewInit, OnDestroy {
   selectedIds = signal<string[]>([]);
   newAvailable = signal(0);
   fetching = signal(false);
+  loadingMore = signal(false);
   previewHeader = signal<HeaderRow | null>(null);
   articleBody = signal<string | null>(null);
   articleLoading = signal(false);
+  private headersLoadSeq = 0;
   private fetchPoll: ReturnType<typeof setInterval> | null = null;
   private fetchGiveUp: ReturnType<typeof setTimeout> | null = null;
   private searchFocusSub: Subscription | null = null;
@@ -490,25 +494,36 @@ export class GroupsViewComponent implements OnInit, AfterViewInit, OnDestroy {
     this.selectedIds.set([]);
     this.previewHeader.set(null);
     this.articleBody.set(null);
-    this.loadHeaders();
+    this.loadHeaders('replace');
     this.loadStatus();
   }
 
   /**
-   * Reload every page shown so far (0..offset+pageSize) so refreshes from the
-   * fetch poll or mark-all-read don't collapse the list to the last page.
+   * Fetch one page of the newest headers. In `'replace'` mode (group switch or
+   * new search) it replaces the list; in `'refresh'` mode (fetch poll) it
+   * merges the newest page onto the front of already-loaded pages without
+   * refetching every older page.
    */
-  loadHeaders(): void {
+  loadHeaders(mode: 'replace' | 'refresh' = 'refresh'): void {
     const g = this.selectedGroup();
     if (!g) return;
+    const seq = ++this.headersLoadSeq;
+    this.loadingMore.set(false);
     this.svc
       .listHeaders(g.id, {
         search: this.searchQuery || undefined,
-        limit: this.offset + this.pageSize,
+        limit: this.pageSize,
         offset: 0,
       })
       .subscribe((r) => {
-        this.headers.set(r.headers);
+        if (seq !== this.headersLoadSeq) return;
+        if (mode === 'replace') {
+          this.headers.set(r.headers);
+        } else {
+          const freshIds = new Set(r.headers.map((h) => h.message_id));
+          const older = this.headers().filter((h) => !freshIds.has(h.message_id));
+          this.headers.set([...r.headers, ...older]);
+        }
         this.headerTotal.set(r.total);
       });
   }
@@ -527,12 +542,38 @@ export class GroupsViewComponent implements OnInit, AfterViewInit, OnDestroy {
       const g = this.groups().find((x) => x.name === this.groupFilter);
       if (g && g.id !== this.selectedGroup()?.id) this.selectedGroup.set(g);
     }
-    this.loadHeaders();
+    this.loadHeaders('replace');
   }
 
   loadMore(): void {
-    this.offset += this.pageSize;
-    this.loadHeaders();
+    const g = this.selectedGroup();
+    if (!g || this.loadingMore()) return;
+    const nextOffset = this.headers().length;
+    this.offset = nextOffset;
+    const seq = ++this.headersLoadSeq;
+    this.loadingMore.set(true);
+    this.svc
+      .listHeaders(g.id, {
+        search: this.searchQuery || undefined,
+        limit: this.pageSize,
+        offset: nextOffset,
+      })
+      .subscribe({
+        next: (r) => {
+          if (seq !== this.headersLoadSeq) return;
+          this.loadingMore.set(false);
+          const existing = this.headers();
+          const seen = new Set(existing.map((h) => h.message_id));
+          const added = r.headers.filter((h) => !seen.has(h.message_id));
+          this.headers.set([...existing, ...added]);
+          this.headerTotal.set(r.total);
+        },
+        error: (err) => {
+          if (seq !== this.headersLoadSeq) return;
+          this.loadingMore.set(false);
+          showHttpError(this.toast, err, 'Failed to load more headers');
+        },
+      });
   }
 
   fetchHeaders(): void {
@@ -584,7 +625,7 @@ export class GroupsViewComponent implements OnInit, AfterViewInit, OnDestroy {
     if (!g) return;
     this.svc.markAllRead(g.id).subscribe({
       next: () => {
-        this.loadHeaders();
+        this.headers.set(this.headers().map((h) => (h.read ? h : { ...h, read: true })));
         this.loadGroups();
         this.toast.success('All marked read');
       },
