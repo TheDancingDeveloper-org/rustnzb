@@ -1052,13 +1052,19 @@ impl JobContext {
         let renames = self.yenc_names.lock();
         for group in plan_deobfuscation(&self.nzb_filenames, &renames) {
             let ready = group.iter().all(|(old, new)| {
-                self.work_dir.join(old).exists() && !self.work_dir.join(new).exists()
+                let Some(old_path) = nzb_core::path::safe_join(&self.work_dir, old) else {
+                    return false;
+                };
+                let Some(new_path) = nzb_core::path::safe_join(&self.work_dir, new) else {
+                    return false;
+                };
+                old_path.exists() && !new_path.exists()
             });
             if !ready {
                 debug!(
                     job_id = %self.job_id,
                     files = group.len(),
-                    "Skipping deobfuscation: a source is missing or a target exists"
+                    "Skipping deobfuscation: a source is missing, a target exists, or a path is unsafe"
                 );
                 continue;
             }
@@ -1086,10 +1092,26 @@ impl JobContext {
 /// Rename every `(old, new)` pair in `dir`. If one rename fails, the pairs
 /// already renamed are renamed back so the group is never left half done.
 fn rename_all_or_none(dir: &std::path::Path, group: &[(String, String)]) -> std::io::Result<()> {
-    for (done, (old, new)) in group.iter().enumerate() {
-        if let Err(e) = std::fs::rename(dir.join(old), dir.join(new)) {
-            for (old, new) in group[..done].iter().rev() {
-                let _ = std::fs::rename(dir.join(new), dir.join(old));
+    let mut resolved = Vec::with_capacity(group.len());
+    for (old, new) in group {
+        let old_path = nzb_core::path::safe_join(dir, old).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unsafe source path: {old}"),
+            )
+        })?;
+        let new_path = nzb_core::path::safe_join(dir, new).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unsafe target path: {new}"),
+            )
+        })?;
+        resolved.push((old_path, new_path));
+    }
+    for (done, (old_path, new_path)) in resolved.iter().enumerate() {
+        if let Err(e) = std::fs::rename(old_path, new_path) {
+            for (old_path, new_path) in resolved[..done].iter().rev() {
+                let _ = std::fs::rename(new_path, old_path);
             }
             return Err(e);
         }
@@ -3838,8 +3860,19 @@ pub(crate) fn build_job_submission(
     enabled_server_ids: &[String],
 ) -> (Arc<JobContext>, Vec<WorkItem>) {
     let assembler = Arc::new(FileAssembler::new());
+    let mut rejected_files: HashSet<&str> = HashSet::new();
+    let mut rejected_articles: usize = 0;
     for file in &job.files {
-        let output_path = job.work_dir.join(&file.filename);
+        let Some(output_path) = nzb_core::path::safe_join(&job.work_dir, &file.filename) else {
+            error!(
+                job_id = %job.id,
+                file = %file.filename,
+                "Refusing to register file with unsafe path outside work directory"
+            );
+            rejected_files.insert(file.id.as_str());
+            rejected_articles += file.articles.len();
+            continue;
+        };
         let completed_segments: Vec<u32> = file
             .articles
             .iter()
@@ -3903,6 +3936,7 @@ pub(crate) fn build_job_submission(
     let previously_failed = job
         .files
         .iter()
+        .filter(|file| !rejected_files.contains(file.id.as_str()))
         .flat_map(|file| file.articles.iter())
         .filter(|article| is_previously_failed(article))
         .count();
@@ -3910,6 +3944,7 @@ pub(crate) fn build_job_submission(
     let work_items: Vec<WorkItem> = job
         .files
         .iter()
+        .filter(|file| !rejected_files.contains(file.id.as_str()))
         .flat_map(|file| {
             file.articles
                 .iter()
@@ -3937,7 +3972,7 @@ pub(crate) fn build_job_submission(
         total_remaining,
     ));
     ctx.articles_failed
-        .store(previously_failed, Ordering::Relaxed);
+        .store(previously_failed + rejected_articles, Ordering::Relaxed);
     (ctx, work_items)
 }
 
@@ -5263,6 +5298,111 @@ mod tests {
             matches!(result, Err(ArticleError::DecodeError(_))),
             "an =ypart end mismatch is this server's fault, got {result:?}"
         );
+    }
+
+    #[test]
+    fn crafted_nzb_subjects_cannot_write_outside_work_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let work_dir = root.path().join("nested").join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let abs_target = root.path().join("abs.txt");
+        let nzb = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@x.com" date="100" subject="&quot;../../escaped.txt&quot; yEnc (1/1)">
+    <groups><group>alt.test</group></groups>
+    <segments>
+      <segment number="1" bytes="7">seg1@x</segment>
+    </segments>
+  </file>
+  <file poster="p@x.com" date="100" subject="&quot;{}&quot; yEnc (1/1)">
+    <groups><group>alt.test</group></groups>
+    <segments>
+      <segment number="1" bytes="7">seg2@x</segment>
+    </segments>
+  </file>
+</nzb>"#,
+            abs_target.display()
+        );
+
+        let mut job = nzb_core::nzb_parser::parse_nzb("crafted", nzb.as_bytes()).unwrap();
+        job.work_dir = work_dir.clone();
+
+        let (tx, _rx) = mpsc::channel(4);
+        let (ctx, items) = build_job_submission(&job, tx, &["srv1".into()]);
+        assert_eq!(items.len(), 2);
+
+        for item in &items {
+            let (raw, _) = yenc_simd::encode_article(b"payload", &item.filename, 1, 1, 0, 7);
+            decode_and_assemble(item, &raw, &ctx.assembler, None)
+                .expect("sanitized file writes inside work_dir");
+        }
+
+        assert!(!root.path().join("escaped.txt").exists());
+        assert!(!abs_target.exists());
+        assert_eq!(
+            std::fs::read(work_dir.join("escaped.txt")).unwrap(),
+            b"payload"
+        );
+        assert_eq!(std::fs::read(work_dir.join("abs.txt")).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn build_job_submission_refuses_preexisting_unsafe_filenames() {
+        let root = tempfile::tempdir().unwrap();
+        let work_dir = root.path().join("nested").join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let abs_target = root.path().join("abs.txt");
+
+        let mut job = gap_nzb_job(&work_dir);
+        job.files.clear();
+        for (id, filename) in [
+            ("rel", "../../escaped.txt".to_string()),
+            ("abs", abs_target.to_string_lossy().into_owned()),
+        ] {
+            job.files.push(nzb_core::models::NzbFile {
+                id: id.into(),
+                filename,
+                bytes: 7,
+                bytes_downloaded: 0,
+                is_par2: false,
+                par2_setname: None,
+                par2_vol: None,
+                par2_blocks: None,
+                assembled: false,
+                groups: Vec::new(),
+                articles: vec![nzb_core::models::Article {
+                    message_id: format!("{id}@x"),
+                    segment_number: 1,
+                    bytes: 7,
+                    downloaded: false,
+                    data_begin: None,
+                    data_size: None,
+                    crc32: None,
+                    tried_servers: Vec::new(),
+                    tries: 0,
+                }],
+            });
+        }
+
+        let (tx, _rx) = mpsc::channel(4);
+        let (ctx, items) = build_job_submission(&job, tx, &["srv1".into()]);
+
+        assert!(
+            items.is_empty(),
+            "unsafe files must not produce download work items"
+        );
+        assert_eq!(ctx.articles_failed.load(Ordering::Relaxed), 2);
+        assert!(!root.path().join("escaped.txt").exists());
+        assert!(!abs_target.exists());
+
+        // Even if decode_and_assemble is called directly for an unsafe file,
+        // it was never registered and cannot write outside work_dir.
+        let mut forged = decode_test_item(&job.id, 1);
+        forged.file_id = "rel".into();
+        let (raw, _) = yenc_simd::encode_article(b"payload", "escaped.txt", 1, 1, 0, 7);
+        assert!(decode_and_assemble(&forged, &raw, &ctx.assembler, None).is_err());
+        assert!(!root.path().join("escaped.txt").exists());
     }
 
     #[test]

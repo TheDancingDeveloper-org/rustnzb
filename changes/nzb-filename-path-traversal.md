@@ -1,0 +1,1 @@
+- **Security** Prevented crafted NZB file subjects containing path traversal (`..`) or absolute paths from writing outside a job's work directory, and added `safe_join` checks when registering, renaming, tracking, and inspecting downloaded files (reported by xbmc4lyfe).

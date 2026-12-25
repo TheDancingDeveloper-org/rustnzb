@@ -391,7 +391,14 @@ impl JobSlices {
             *self.state.lock() = State::Disabled;
             return Vec::new();
         };
-        let index_path = self.work_dir.join(index_name);
+        let Some(index_path) = nzb_core::path::safe_join(&self.work_dir, index_name) else {
+            warn!(
+                file = %index_name,
+                "Refusing unsafe PAR2 index path outside work directory"
+            );
+            *self.state.lock() = State::Disabled;
+            return Vec::new();
+        };
         let set = match rust_par2::parse(&index_path) {
             Ok(set) => set,
             Err(e) => {
@@ -432,10 +439,16 @@ impl JobSlices {
         let mut files = HashMap::new();
         let mut untracked = HashSet::new();
         for (file_id, index) in &matched {
-            files.insert(
-                file_id.clone(),
-                (*index, self.work_dir.join(&self.filenames[file_id])),
-            );
+            let Some(path) = nzb_core::path::safe_join(&self.work_dir, &self.filenames[file_id])
+            else {
+                warn!(
+                    file = %self.filenames[file_id],
+                    "Refusing unsafe file path outside work directory in slice tracker"
+                );
+                untracked.insert(*index);
+                continue;
+            };
+            files.insert(file_id.clone(), (*index, path));
             if self.resumed.contains(file_id) {
                 untracked.insert(*index);
             }
@@ -536,7 +549,14 @@ impl JobSlices {
                 lens.retain(|len| tracked.hashed.insert((file_id.clone(), *len)));
                 lens
             };
-            let path = self.work_dir.join(&self.filenames[file_id]);
+            let Some(path) = nzb_core::path::safe_join(&self.work_dir, &self.filenames[file_id])
+            else {
+                warn!(
+                    file = %self.filenames[file_id],
+                    "Refusing unsafe file path outside work directory in slice tracker hash match"
+                );
+                continue;
+            };
             for len in lens {
                 let digest: [u8; 16] = match read_range(&path, 0, len) {
                     Ok(bytes) => Md5::digest(&bytes).into(),

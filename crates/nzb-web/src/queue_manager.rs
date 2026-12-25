@@ -3927,10 +3927,21 @@ impl QueueManager {
                                                 &state.job.category,
                                             ) >= 2
                                         {
-                                            tokio::spawn(Arc::clone(&self).check_encryption(
-                                                job_id.clone(),
-                                                state.job.work_dir.join(&file.filename),
-                                            ));
+                                            if let Some(path) = crate::nzb_core::path::safe_join(
+                                                &state.job.work_dir,
+                                                &file.filename,
+                                            ) {
+                                                tokio::spawn(
+                                                    Arc::clone(&self)
+                                                        .check_encryption(job_id.clone(), path),
+                                                );
+                                            } else {
+                                                warn!(
+                                                    job_id = %job_id,
+                                                    file = %file.filename,
+                                                    "Skipping encryption check for unsafe file path outside work directory"
+                                                );
+                                            }
                                         }
 
                                         // Direct unpack: feed completed RAR volumes to the
@@ -3968,12 +3979,22 @@ impl QueueManager {
                                                 }
                                             }
                                             if let Some(ref du) = state.direct_unpacker {
-                                                let path = state.job.work_dir.join(&file.filename);
-                                                du.add_volume(
-                                                    &vol_info.set_name,
-                                                    vol_info.volume_number,
-                                                    path,
-                                                );
+                                                if let Some(path) = crate::nzb_core::path::safe_join(
+                                                    &state.job.work_dir,
+                                                    &file.filename,
+                                                ) {
+                                                    du.add_volume(
+                                                        &vol_info.set_name,
+                                                        vol_info.volume_number,
+                                                        path,
+                                                    );
+                                                } else {
+                                                    warn!(
+                                                        job_id = %job_id,
+                                                        file = %file.filename,
+                                                        "Skipping direct unpack volume with unsafe file path outside work directory"
+                                                    );
+                                                }
                                             }
                                         }
                                     }
