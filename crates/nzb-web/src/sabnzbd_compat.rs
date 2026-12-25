@@ -333,24 +333,28 @@ async fn handle_addurl(
     // disposition names the job the decompressed member is used, so a fetched
     // .nzb.gz is named after the inner NZB rather than the archive.
     // Split SABnzbd's inline password off `nzbname` before it is cleaned.
+    // Always scan the extracted archive member name too so an inner
+    // `Inner{{pw}}.nzb` password is not lost when `nzbname` or
+    // `Content-Disposition` names the job.
     let (nzbname, nzbname_pw) = take_inline_password_opt(nzbname.as_deref());
+    let (member_name, member_pw) = take_inline_password(&nzb_entry_file_name(&nzb_file_name));
     let (job_name, name_pw) = if nzbname.as_deref().and_then(clean_nzb_name).is_none()
         && content_disposition
             .as_deref()
             .and_then(content_disposition_filename)
             .is_none()
     {
-        let (member, member_pw) = take_inline_password(&nzb_entry_file_name(&nzb_file_name));
         (
-            clean_nzb_name(&member).unwrap_or_else(|| "unknown".to_string()),
+            clean_nzb_name(&member_name).unwrap_or_else(|| "unknown".to_string()),
             member_pw,
         )
     } else {
-        addurl_job_name(
+        let (name, file_pw) = addurl_job_name(
             nzbname.as_deref(),
             content_disposition.as_deref(),
             &fetch_plan.url,
-        )
+        );
+        (name, file_pw.or(member_pw))
     };
     let inline_password = nzbname_pw.or(name_pw);
 
@@ -644,6 +648,12 @@ pub async fn h_sabnzbd_api_post(
             if form.pp.is_some() {
                 query_req.pp = form.pp;
             }
+            if form.sort.is_some() {
+                query_req.sort = form.sort;
+            }
+            if form.dir.is_some() {
+                query_req.dir = form.dir;
+            }
         }
         SabPostBody::Multipart => {
             let mut multipart = Multipart::from_request(request, &()).await.map_err(|e| {
@@ -679,10 +689,64 @@ pub async fn h_sabnzbd_api_post(
         return Ok(resp);
     }
 
-    dispatch_post(
-        &state, mode, name, cat, priority, nzb_data, nzb_url, password, query_req,
-    )
+    if matches!(mode.as_str(), "addfile" | "addurl" | "addlocalfile") {
+        return dispatch_post(
+            &state, mode, name, cat, priority, nzb_data, nzb_url, password, query_req,
+        )
+        .await;
+    }
+
+    let req = post_mode_request(mode, name, cat, priority, password, query_req);
+    let result = tokio::task::spawn_blocking(move || {
+        let mode = req.mode.as_deref().unwrap_or("");
+        dispatch_mode(&state, mode, &req)
+    })
     .await
+    .map_err(|e| ApiError::from(anyhow::anyhow!("SABnzbd API task failed: {e}")))?;
+    Ok(result)
+}
+
+fn post_mode_request(
+    mode: String,
+    name: Option<String>,
+    cat: Option<String>,
+    priority: Option<String>,
+    password: Option<String>,
+    query_req: SabApiRequest,
+) -> SabApiRequest {
+    SabApiRequest {
+        mode: Some(mode),
+        name,
+        // Sub-commands like queue/history delete, priority, and rename take
+        // `value`/`value2` as plain query-string parameters even on POST --
+        // these were previously dropped here, silently breaking those actions
+        // over POST.
+        value: query_req.value,
+        value2: query_req.value2,
+        value3: query_req.value3,
+        apikey: None, // already validated by the caller
+        output: None,
+        cat,
+        category: query_req.category,
+        priority,
+        status: query_req.status,
+        search: query_req.search,
+        nzo_ids: query_req.nzo_ids,
+        start: query_req.start,
+        limit: query_req.limit,
+        failed_only: query_req.failed_only,
+        archive: query_req.archive,
+        last_history_update: query_req.last_history_update,
+        password,
+        del_files: query_req.del_files,
+        nzbname: query_req.nzbname,
+        pp: query_req.pp,
+        sort: query_req.sort,
+        dir: query_req.dir,
+        client: query_req.client,
+        section: None,
+        keyword: None,
+    }
 }
 
 /// Fold the fields of a multipart body into the request parameters.
@@ -978,39 +1042,7 @@ async fn dispatch_post(
         }
 
         _ => {
-            let req = SabApiRequest {
-                mode: Some(mode),
-                name,
-                // Sub-commands like queue/history delete, priority, and
-                // rename take `value`/`value2` as plain query-string
-                // parameters even on POST -- these were previously dropped
-                // here, silently breaking those actions over POST.
-                value: query_req.value,
-                value2: query_req.value2,
-                value3: query_req.value3,
-                apikey: None, // already validated by the caller
-                output: None,
-                cat,
-                category: query_req.category,
-                priority,
-                status: query_req.status,
-                search: query_req.search,
-                nzo_ids: query_req.nzo_ids,
-                start: query_req.start,
-                limit: query_req.limit,
-                failed_only: query_req.failed_only,
-                archive: query_req.archive,
-                last_history_update: query_req.last_history_update,
-                password,
-                del_files: query_req.del_files,
-                nzbname: query_req.nzbname,
-                pp: query_req.pp,
-                sort: query_req.sort,
-                dir: query_req.dir,
-                client: query_req.client,
-                section: None,
-                keyword: None,
-            };
+            let req = post_mode_request(mode, name, cat, priority, password, query_req);
             Ok(dispatch_mode(
                 state,
                 req.mode.as_deref().unwrap_or(""),
@@ -1495,7 +1527,7 @@ fn handle_change_complete_action(state: &AppState, req: &SabApiRequest) -> Json<
 /// Most warnings `mode=warnings` lists at once.
 const SAB_WARNINGS_LIMIT: usize = 100;
 
-/// SABnzbd-shaped warnings (`GUIHandler` entries: `type`, `text`, `time`).
+/// SABnzbd-shaped warnings (`GUIHandler` entries: `type`, `text`, `time`, `origin`).
 ///
 /// The live disk-space hold comes first: SABnzbd logs "Too little diskspace
 /// forcing PAUSE" when its free-space check pauses the downloader, and
@@ -1512,6 +1544,7 @@ fn sab_warnings(state: &AppState) -> Vec<serde_json::Value> {
                 "type": "WARNING",
                 "text": "Too little diskspace forcing PAUSE",
                 "time": since.timestamp(),
+                "origin": "disk_guard",
             })
         });
     let logged = state
@@ -1528,6 +1561,7 @@ fn sab_warnings(state: &AppState) -> Vec<serde_json::Value> {
                 "type": kind,
                 "text": entry.message,
                 "time": entry.timestamp.timestamp(),
+                "origin": entry.target,
             })
         });
     hold.into_iter()
@@ -2735,7 +2769,7 @@ fn handle_retry(state: &AppState, req: &SabApiRequest) -> Json<serde_json::Value
     // At most one retry of an entry is in flight: a repeat while it is still
     // queued or running returns the existing job's nzo_id (status true)
     // rather than enqueueing a duplicate.
-    match retry_history_job(state, &entry, req.password.clone()) {
+    match retry_history_job(state, &entry, req.password.clone(), false) {
         Ok(nzo_id) => Json(serde_json::json!({ "status": true, "nzo_ids": [nzo_id] })),
         Err(error) => Json(serde_json::json!({ "status": false, "error": error })),
     }
@@ -2759,7 +2793,7 @@ fn handle_retry_all(state: &AppState) -> Json<serde_json::Value> {
         .iter()
         .filter(|entry| entry.status == JobStatus::Failed && entry.nzb_data.is_some())
         .map(|entry| {
-            retry_history_job(state, entry, None)
+            retry_history_job(state, entry, None, true)
                 .inspect_err(|error| {
                     tracing::warn!(history_id = %entry.id, %error, "retry_all: retry failed");
                 })
@@ -2772,17 +2806,32 @@ fn handle_retry_all(state: &AppState) -> Json<serde_json::Value> {
 /// Re-queue one history entry from its stored NZB, returning the new SAB
 /// `nzo_id`. Shared by `mode=retry` and `mode=retry_all`. A repeat while the
 /// earlier retry is still queued or running returns that job's nzo_id instead
-/// of enqueueing a duplicate.
+/// of enqueueing a duplicate. When `remove_on_start` is true (`retry_all`),
+/// the original history row is removed from the DB once started (without
+/// deleting any retained `work_dir` adopted by the new retry job) so a
+/// repeated `retry_all` does not enqueue duplicates.
 fn retry_history_job(
     state: &AppState,
     entry: &HistoryEntry,
     password: Option<String>,
+    remove_on_start: bool,
 ) -> Result<String, String> {
     match state
         .queue_manager
         .retry_history_entry_with_password(entry, password)
     {
-        Ok(HistoryRetryOutcome::Started(job_id) | HistoryRetryOutcome::InProgress(job_id)) => {
+        Ok(HistoryRetryOutcome::Started(job_id)) => {
+            if remove_on_start && let Err(error) = state.queue_manager.history_remove_row(&entry.id)
+            {
+                tracing::warn!(
+                    history_id = %entry.id,
+                    %error,
+                    "Failed to remove retried history entry"
+                );
+            }
+            Ok(format!("SABnzbd_nzo_{}", sab_id_prefix(&job_id)))
+        }
+        Ok(HistoryRetryOutcome::InProgress(job_id)) => {
             Ok(format!("SABnzbd_nzo_{}", sab_id_prefix(&job_id)))
         }
         Ok(HistoryRetryOutcome::NoNzbData) => {
@@ -2811,7 +2860,7 @@ fn handle_switch(state: &AppState, req: &SabApiRequest) -> Json<serde_json::Valu
     let qm = &state.queue_manager;
     let find_job = |requested: &str| {
         let search_id = requested.trim_prefix("SABnzbd_nzo_");
-        qm.get_jobs()
+        qm.get_active_jobs()
             .into_iter()
             .find(|job| job_id_matches(&job.id, search_id))
     };
@@ -2832,16 +2881,15 @@ fn handle_switch(state: &AppState, req: &SabApiRequest) -> Json<serde_json::Valu
                 }));
             };
             if other.priority != job.priority {
-                if let Err(error) = qm.set_job_priority(&job.id, other.priority) {
+                if let Err(error) = qm.set_job_priority_without_reorder(&job.id, other.priority) {
                     return Json(
                         serde_json::json!({ "status": false, "error": error.to_string() }),
                     );
                 }
                 job.priority = other.priority;
             }
-            // Look the target up after any priority reorder.
             match qm
-                .get_jobs()
+                .get_active_jobs()
                 .iter()
                 .position(|queued| queued.id == other.id)
             {
@@ -2856,7 +2904,7 @@ fn handle_switch(state: &AppState, req: &SabApiRequest) -> Json<serde_json::Valu
     match qm.move_job(&job.id, position) {
         Ok(()) => {
             let new_position = qm
-                .get_jobs()
+                .get_active_jobs()
                 .iter()
                 .position(|queued| queued.id == job.id)
                 .unwrap_or(position);
@@ -3149,13 +3197,16 @@ fn sab_pp_delete_archives(pp: Option<&str>) -> Option<bool> {
 }
 
 /// The SABnzbd-scale level reported for a RustNZB level: an unpacking job
-/// that keeps its archives is SABnzbd's 2 (+repair/unpack without +delete),
-/// so `pp=2` reads back as `unpackopts` "2" and history `pp` "U".
+/// that keeps its archives (`delete_archives == Some(false)`) is SABnzbd's 2
+/// (+repair/unpack without +delete), while unpacking jobs that delete
+/// archives (including native level-2 jobs with `delete_archives == None`)
+/// report SABnzbd's 3 (+delete).
 fn sab_reported_level(level: u8, delete_archives: Option<bool>) -> u8 {
-    if level >= 2 && delete_archives == Some(false) {
-        2
-    } else {
-        level
+    match level {
+        0 => 0,
+        1 => 1,
+        _ if delete_archives == Some(false) => 2,
+        _ => 3,
     }
 }
 
@@ -4135,18 +4186,26 @@ mod tests {
         assert!(slots[0]["completeness"].is_null());
     }
 
-    /// SABnzbd's queue `unpackopts` is the job's post-processing level as a
-    /// string, on the same scale `pp` is accepted on and history reports.
+    /// SABnzbd's queue `unpackopts` is the job's post-processing level on the
+    /// SAB scale: native level 2 with default archive deletion reports "3",
+    /// while `delete_archives == Some(false)` reports "2".
     #[test]
     fn queue_slot_unpackopts_reflects_the_effective_level() {
-        for level in 0..=3_u8 {
-            let jobs = vec![queue_job("upk", "Upk", "tv", JobStatus::Queued)];
+        for (level, delete_archives, expected) in [
+            (0_u8, None, "0"),
+            (1, None, "1"),
+            (2, Some(false), "2"),
+            (2, None, "3"),
+            (3, None, "3"),
+        ] {
+            let mut job = queue_job("upk", "Upk", "tv", JobStatus::Queued);
+            job.delete_archives = delete_archives;
+            let jobs = vec![job];
             let response =
                 build_queue_response(&jobs, false, 0, 0, &SabApiRequest::default(), |_| level);
             assert_eq!(
-                response["queue"]["slots"][0]["unpackopts"],
-                level.to_string(),
-                "level {level}"
+                response["queue"]["slots"][0]["unpackopts"], expected,
+                "level {level}, delete_archives {delete_archives:?}"
             );
         }
     }
@@ -4221,21 +4280,30 @@ mod tests {
                 .map(|slot| slot["unpackopts"].clone())
                 .expect("slot present")
         };
-        assert_eq!(unpackopts("SABnzbd_nzo_upk-category"), "2");
+        assert_eq!(unpackopts("SABnzbd_nzo_upk-category"), "3");
         assert_eq!(unpackopts("SABnzbd_nzo_upk-override"), "0");
     }
 
     /// SABnzbd reports the job's post-processing level as
-    /// `PP_LOOKUP = {0: "", 1: "R", 2: "U", 3: "D"}`.
+    /// `PP_LOOKUP = {0: "", 1: "R", 2: "U", 3: "D"}`: native level 2 with
+    /// default archive deletion maps to "D", while `delete_archives == Some(false)`
+    /// maps to "U".
     #[test]
     fn history_slot_pp_reflects_the_effective_level() {
-        for (level, label) in [(0, ""), (1, "R"), (2, "U"), (3, "D")] {
+        for (level, delete_archives, label) in [
+            (0, None, ""),
+            (1, None, "R"),
+            (2, Some(false), "U"),
+            (2, None, "D"),
+            (3, None, "D"),
+        ] {
             let mut entry = history_entry("pp", "PP", "movies", JobStatus::Completed, 1);
             entry.post_processing = Some(level);
+            entry.delete_archives = delete_archives;
             assert_eq!(
                 SabHistorySlot::from_entry(&entry).pp,
                 label,
-                "level {level}"
+                "level {level}, delete_archives {delete_archives:?}"
             );
         }
         // Rows recorded before the level was stored keep the old answer.
@@ -6147,9 +6215,11 @@ mod tests {
         assert_eq!(warnings.len(), 2, "resp={list}");
         assert_eq!(warnings[0]["type"], "ERROR");
         assert_eq!(warnings[0]["text"], "second problem");
+        assert!(warnings[0]["origin"].is_string(), "resp={list}");
         assert_eq!(warnings[1]["type"], "WARNING");
         assert_eq!(warnings[1]["text"], "first problem");
         assert!(warnings[1]["time"].as_i64().is_some(), "resp={list}");
+        assert!(warnings[1]["origin"].is_string(), "resp={list}");
 
         let clear = SabApiRequest {
             name: Some("clear".into()),
@@ -6558,6 +6628,26 @@ mod tests {
             );
         }
         assert_eq!(test_state.state.queue_manager.get_jobs().len(), 2);
+        // Retried rows are removed from history so a repeat retry_all does not
+        // enqueue duplicates.
+        assert!(
+            test_state
+                .state
+                .queue_manager
+                .history_get("failed-one")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            test_state
+                .state
+                .queue_manager
+                .history_get("failed-two")
+                .unwrap()
+                .is_none()
+        );
+        let repeat = dispatch_mode(&test_state.state, "retry_all", &SabApiRequest::default()).0;
+        assert_eq!(repeat, serde_json::json!({ "status": [] }));
     }
 
     fn set_keep_history_on_arr_delete(test_state: &TestState, keep: bool) {
@@ -7447,5 +7537,174 @@ mod tests {
         let job = add(url, None).await;
         assert_eq!(job.name, "Disp.Show");
         assert_eq!(job.password.as_deref(), Some("disppw"));
+    }
+
+    #[tokio::test]
+    async fn handle_switch_by_id_excludes_terminal_jobs_and_preserves_other_order() {
+        let test_state = test_state();
+        let general = test_state.state.config().general.clone();
+        let add_job = |id: &str, prio: Priority, status: JobStatus| {
+            let mut job = queue_job(id, id, "tv", status);
+            job.priority = prio;
+            job.work_dir = general.incomplete_dir.join(id);
+            job.output_dir = general.complete_dir.join(id);
+            test_state
+                .state
+                .queue_manager
+                .add_job(job, None)
+                .expect("add job");
+        };
+        add_job("src-normal", Priority::Normal, JobStatus::Paused);
+        add_job("mid-low", Priority::Low, JobStatus::Paused);
+        add_job("dst-high", Priority::High, JobStatus::Paused);
+        add_job("done-job", Priority::Normal, JobStatus::Paused);
+        test_state
+            .state
+            .queue_manager
+            .set_job_status_for_test("done-job", JobStatus::Completed);
+
+        // Manually arrange [src-normal, mid-low, dst-high] across priority bands.
+        test_state
+            .state
+            .queue_manager
+            .move_job("src-normal", 0)
+            .unwrap();
+        test_state
+            .state
+            .queue_manager
+            .move_job("mid-low", 1)
+            .unwrap();
+        test_state
+            .state
+            .queue_manager
+            .move_job("dst-high", 2)
+            .unwrap();
+
+        // Switching to a terminal job ID must fail as not found.
+        let req = SabApiRequest {
+            value: Some("SABnzbd_nzo_src-normal".into()),
+            value2: Some("SABnzbd_nzo_done-job".into()),
+            ..SabApiRequest::default()
+        };
+        let resp = handle_switch(&test_state.state, &req).0;
+        assert_eq!(resp["status"], serde_json::json!(false), "resp={resp}");
+
+        // Switching src-normal onto dst-high adopts High priority and moves
+        // src-normal without globally resorting mid-low past dst-high.
+        let req = SabApiRequest {
+            value: Some("SABnzbd_nzo_src-normal".into()),
+            value2: Some("SABnzbd_nzo_dst-high".into()),
+            ..SabApiRequest::default()
+        };
+        let resp = handle_switch(&test_state.state, &req).0;
+        assert_eq!(resp["status"], serde_json::json!(true), "resp={resp}");
+        let active_ids: Vec<String> = test_state
+            .state
+            .queue_manager
+            .get_active_jobs()
+            .into_iter()
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(active_ids, vec!["mid-low", "dst-high", "src-normal"]);
+    }
+
+    #[tokio::test]
+    async fn post_form_queue_sort_forwards_sort_and_dir() {
+        let test_state = test_state();
+        let general = test_state.state.config().general.clone();
+        for (id, name) in [("job-a", "Alpha"), ("job-z", "Zulu")] {
+            let mut job = queue_job(id, name, "tv", JobStatus::Paused);
+            job.work_dir = general.incomplete_dir.join(id);
+            job.output_dir = general.complete_dir.join(id);
+            test_state
+                .state
+                .queue_manager
+                .add_job(job, None)
+                .expect("add job");
+        }
+
+        let state = Arc::new(test_state.state);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/sabnzbd/api")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(
+                "mode=queue&name=sort&sort=name&dir=desc&apikey=contract-api-key",
+            ))
+            .unwrap();
+        let response = h_sabnzbd_api_post(
+            State(state.clone()),
+            Query(SabApiRequest::default()),
+            request,
+        )
+        .await
+        .expect("POST form sort")
+        .into_response();
+        let value = json_body(response).await;
+        assert_eq!(value["status"], serde_json::json!(true), "resp={value}");
+        let names: Vec<String> = state
+            .queue_manager
+            .get_active_jobs()
+            .into_iter()
+            .map(|j| j.name)
+            .collect();
+        assert_eq!(names, vec!["Zulu", "Alpha"]);
+    }
+
+    #[tokio::test]
+    async fn addurl_scans_extracted_archive_member_password_even_with_nzbname() {
+        use std::io::Write as _;
+
+        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut zip_buf);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("folder/Inner{{memberpw}}.nzb", options)
+                .unwrap();
+            zip.write_all(SAMPLE_NZB.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let zip_bytes = zip_buf.into_inner();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = zip_bytes;
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        });
+
+        let TestState { state, _tempdir } = test_state();
+        {
+            let mut config = (*state.config()).clone();
+            config.general.fetch_allowed_hosts = vec!["127.0.0.1".into()];
+            state.config.store(Arc::new(config));
+        }
+        let state = Arc::new(state);
+        let req = SabApiRequest {
+            mode: Some("addurl".into()),
+            name: Some(format!("http://{addr}/outer.zip")),
+            nzbname: Some("Chosen".into()),
+            apikey: Some("contract-api-key".into()),
+            ..SabApiRequest::default()
+        };
+        let response = h_sabnzbd_api_get(State(state.clone()), Query(req), HeaderMap::new())
+            .await
+            .expect("addurl")
+            .into_response();
+        let value = json_body(response).await;
+        assert_eq!(value["status"], serde_json::json!(true), "resp={value}");
+        let job = state.queue_manager.get_jobs().remove(0);
+        assert_eq!(job.name, "Chosen");
+        assert_eq!(job.password.as_deref(), Some("memberpw"));
     }
 }

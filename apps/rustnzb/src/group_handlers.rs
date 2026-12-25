@@ -70,7 +70,8 @@ pub struct GroupListQuery {
     pub subscribed: Option<bool>,
     /// Case-insensitive name substring.
     pub search: Option<String>,
-    /// Maximum rows to return (default 100).
+    /// Maximum rows to return (default 100, clamped to 1000).
+    #[param(maximum = 1000)]
     pub limit: Option<usize>,
     /// Rows to skip.
     pub offset: Option<usize>,
@@ -81,7 +82,8 @@ pub struct GroupListQuery {
 pub struct HeaderListQuery {
     /// Subject or poster substring.
     pub search: Option<String>,
-    /// Maximum rows to return (default 50).
+    /// Maximum rows to return (default 50, clamped to 1000).
+    #[param(maximum = 1000)]
     pub limit: Option<usize>,
     /// Rows to skip.
     pub offset: Option<usize>,
@@ -516,10 +518,11 @@ pub async fn h_header_fetch(
 
     tokio::spawn(async move {
         let _in_flight = in_flight;
-        let Some(_connection) = acquire_browse_connection(&server).await else {
+        let Some(connection) = acquire_browse_connection(&server).await else {
             return;
         };
         run_header_fetch(&qm, &server, group_id, &group_name, last_scanned).await;
+        drop(connection);
         match qm.with_db(|db| db.header_prune_group(group_id, max_headers)) {
             Ok(0) => {}
             Ok(pruned) => {

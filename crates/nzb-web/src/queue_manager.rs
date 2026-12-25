@@ -5228,6 +5228,31 @@ impl QueueManager {
         Ok(())
     }
 
+    /// Change the priority of a specific job without globally resorting
+    /// `job_order`. Used by SABnzbd's ID-based `mode=switch`, which adopts the
+    /// target job's priority and relocates only the source job without
+    /// disturbing manually ordered jobs in other priority bands.
+    pub fn set_job_priority_without_reorder(
+        &self,
+        id: &str,
+        priority: Priority,
+    ) -> crate::nzb_core::Result<()> {
+        let mut jobs = self.jobs.lock();
+        let job_state = jobs
+            .get_mut(id)
+            .ok_or_else(|| crate::nzb_core::NzbError::JobNotFound(id.to_string()))?;
+        job_state.job.priority = priority;
+        let db = self.db.lock();
+        db.queue_update_priority(id, priority as i32)?;
+        info!(
+            job_id = %id,
+            ?priority,
+            priority_val = priority as u8,
+            "Job priority changed without global reorder"
+        );
+        Ok(())
+    }
+
     fn queued_job_outranks_active(
         queued_priority: u8,
         queued_index: usize,
@@ -5511,26 +5536,69 @@ impl QueueManager {
     /// A job removed with no error (the user simply doesn't want it) is
     /// just deleted, matching prior behavior.
     pub fn remove_job(self: &Arc<Self>, id: &str) -> crate::nzb_core::Result<()> {
+        self.remove_job_inner(id, false)
+    }
+
+    /// Atomically remove an existing job from the queue, returning
+    /// [`NzbError::JobNotFound`] if no job with `id` exists under the queue
+    /// lock. Used by bulk actions so concurrent removals or unknown IDs are
+    /// accurately counted as failed.
+    pub fn remove_existing_job(self: &Arc<Self>, id: &str) -> crate::nzb_core::Result<()> {
+        self.remove_job_inner(id, true)
+    }
+
+    fn remove_job_inner(
+        self: &Arc<Self>,
+        id: &str,
+        require_existing: bool,
+    ) -> crate::nzb_core::Result<()> {
         // Post-processing owns the work directory and JobState until its
         // terminal history transaction completes. Treat an external queue
         // cleanup request during this window as deferred view cleanup; do
         // not cancel the task or delete files beneath PAR2/extraction.
-        if self.jobs.lock().get(id).is_some_and(|state| {
-            matches!(
-                state.job.status,
-                JobStatus::PostProcessing
-                    | JobStatus::Verifying
-                    | JobStatus::Repairing
-                    | JobStatus::Extracting
-            )
-        }) {
-            info!(job_id = %id, "Queue removal deferred while post-processing is active");
-            return Ok(());
+        {
+            let jobs = self.jobs.lock();
+            match jobs.get(id) {
+                None if require_existing => {
+                    return Err(crate::nzb_core::NzbError::JobNotFound(id.to_string()));
+                }
+                Some(state)
+                    if matches!(
+                        state.job.status,
+                        JobStatus::PostProcessing
+                            | JobStatus::Verifying
+                            | JobStatus::Repairing
+                            | JobStatus::Extracting
+                    ) =>
+                {
+                    info!(job_id = %id, "Queue removal deferred while post-processing is active");
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
 
         // Silently cancel in the pool — drains queued items and unregisters.
         self.dispatch.cancel_job(id);
-        let removed = self.jobs.lock().remove(id);
+        let removed = {
+            let mut jobs = self.jobs.lock();
+            if jobs.get(id).is_some_and(|state| {
+                matches!(
+                    state.job.status,
+                    JobStatus::PostProcessing
+                        | JobStatus::Verifying
+                        | JobStatus::Repairing
+                        | JobStatus::Extracting
+                )
+            }) {
+                info!(job_id = %id, "Queue removal deferred while post-processing is active");
+                return Ok(());
+            }
+            jobs.remove(id)
+        };
+        if removed.is_none() && require_existing {
+            return Err(crate::nzb_core::NzbError::JobNotFound(id.to_string()));
+        }
         if let Some(state) = removed {
             // Removing the last active job drains the queue. Checked under the
             // same lock as the removal, so only the removal that empties it
@@ -6835,6 +6903,26 @@ impl QueueManager {
     pub fn history_get_retry_data(&self, id: &str) -> crate::nzb_core::Result<Option<Vec<u8>>> {
         let db = self.db.lock();
         db.history_get_retry_data(id)
+    }
+
+    /// Remove a history row from the database without deleting any retained
+    /// work directory on disk (used when a retry job has adopted that work
+    /// directory).
+    pub fn history_remove_row(&self, id: &str) -> crate::nzb_core::Result<()> {
+        let db = self.db.lock();
+        let existed = db.history_get(id)?.is_some();
+        db.history_remove(id)?;
+        if existed {
+            self.history_changed();
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_job_status_for_test(&self, id: &str, status: JobStatus) {
+        if let Some(state) = self.jobs.lock().get_mut(id) {
+            state.job.status = status;
+        }
     }
 
     /// Remove a history entry.
