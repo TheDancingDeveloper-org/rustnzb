@@ -1,0 +1,11 @@
+- **Fixed** per-server statistics snapshots so concurrent job completions cannot be undercounted and dormant paused or queued jobs are no longer rebucketed into today's totals.
+- **Fixed** `move_to_history` to preserve the queue row and skip history log writes when the atomic history and statistics transaction fails.
+- **Fixed** graceful shutdown to capture live active download durations before shutting down the dispatcher and to flush checkpoints for all resumable jobs with loaded article state without clobbering lazily-loaded checkpoints.
+- **Fixed** startup restore to reload checkpoint accounting (`server_stats`, `prior_download_secs`, `carried_bytes`), last-progress timestamps, and per-job `StorageUnavailable` holds for paused and queued jobs without re-parsing their NZBs.
+- **Fixed** download-only (`pp=0`) jobs to skip damage-based hopeless aborts while keeping stall timeouts, and to fail when no output files were produced instead of completing with an empty directory.
+- **Fixed** post-processing to freeze the captured post-processing level for the duration of the run so mid-run category edits cannot alter reported levels, hook environments, or recorded history.
+- **Fixed** download-only (`pp=0`) and repair-only (`pp=1`) jobs to deliver files into the output directory before running success post-processing hooks so `SAB_FILES` includes the delivered files.
+- **Fixed** history retries to preserve the original job's `post_processing` and `delete_archives` options.
+- **Fixed** scheduler preemption so preempted jobs are not reported as manual pauses, and excluded invalid category output overrides from disk-guard paths.
+- **Fixed** HTTP `413 Payload Too Large` API errors to serialize as `payload_too_large` instead of `internal_error`.
+- **Fixed** RSS rule validation to reject blank or comma-containing feed names, RSS feed updates to reject renaming onto an existing feed name with `409 Conflict`, and RSS schedule tracking to key by `(name, url)`.

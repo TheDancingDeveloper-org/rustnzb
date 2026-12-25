@@ -473,7 +473,7 @@ fn effective_poll_interval(feed: &RssFeedConfig) -> Duration {
     Duration::from_secs(feed.poll_interval_secs.max(MIN_POLL_INTERVAL_SECS))
 }
 
-/// When each enabled feed was last checked, keyed by feed name.
+/// When each enabled feed was last checked, keyed by `(feed.name, feed.url)`.
 ///
 /// A feed's next due time is derived from its *current* `poll_interval_secs`
 /// on every pass, so an interval edit takes effect immediately. Feeds that are
@@ -481,9 +481,9 @@ fn effective_poll_interval(feed: &RssFeedConfig) -> Duration {
 /// due at once; deleted or disabled feeds are forgotten.
 #[derive(Debug, Default)]
 struct FeedSchedule {
-    last_checked: HashMap<String, (String, Instant)>,
+    last_checked: HashMap<(String, String), Instant>,
     /// Feeds already warned about for an interval below the floor.
-    clamped: HashSet<String>,
+    clamped: HashSet<(String, String)>,
 }
 
 impl FeedSchedule {
@@ -491,21 +491,24 @@ impl FeedSchedule {
     /// and warn (once per feed) about intervals below the floor. Returns the
     /// names newly warned about.
     fn sync(&mut self, feeds: &[RssFeedConfig]) -> Vec<String> {
-        self.last_checked.retain(|name, (url, _)| {
+        self.last_checked.retain(|(name, url), _| {
             feeds
                 .iter()
                 .any(|f| f.enabled && &f.name == name && &f.url == url)
         });
 
-        let too_fast: HashSet<&str> = feeds
+        let too_fast: HashSet<(&str, &str)> = feeds
             .iter()
             .filter(|f| f.enabled && f.poll_interval_secs < MIN_POLL_INTERVAL_SECS)
-            .map(|f| f.name.as_str())
+            .map(|f| (f.name.as_str(), f.url.as_str()))
             .collect();
-        self.clamped.retain(|name| too_fast.contains(name.as_str()));
+        self.clamped
+            .retain(|(name, url)| too_fast.contains(&(name.as_str(), url.as_str())));
         let mut warned = Vec::new();
         for feed in feeds {
-            if too_fast.contains(feed.name.as_str()) && self.clamped.insert(feed.name.clone()) {
+            if too_fast.contains(&(feed.name.as_str(), feed.url.as_str()))
+                && self.clamped.insert((feed.name.clone(), feed.url.clone()))
+            {
                 warn!(
                     feed = %feed.name,
                     poll_interval_secs = feed.poll_interval_secs,
@@ -519,12 +522,14 @@ impl FeedSchedule {
     }
 
     fn due_at(&self, feed: &RssFeedConfig) -> Option<Instant> {
-        self.last_checked.get(&feed.name).map(|(_, at)| {
-            // An absurd interval must not overflow `Instant`; a year out
-            // is effectively "never" for a poller.
-            at.checked_add(effective_poll_interval(feed))
-                .unwrap_or(*at + Duration::from_secs(365 * 86_400))
-        })
+        self.last_checked
+            .get(&(feed.name.clone(), feed.url.clone()))
+            .map(|at| {
+                // An absurd interval must not overflow `Instant`; a year out
+                // is effectively "never" for a poller.
+                at.checked_add(effective_poll_interval(feed))
+                    .unwrap_or(*at + Duration::from_secs(365 * 86_400))
+            })
     }
 
     fn is_due(&self, feed: &RssFeedConfig, now: Instant) -> bool {
@@ -533,7 +538,7 @@ impl FeedSchedule {
 
     fn mark_checked(&mut self, feed: &RssFeedConfig, at: Instant) {
         self.last_checked
-            .insert(feed.name.clone(), (feed.url.clone(), at));
+            .insert((feed.name.clone(), feed.url.clone()), at);
     }
 
     /// Earliest due time across enabled feeds; `None` when there are none.
@@ -1031,8 +1036,18 @@ mod tests {
         schedule.sync(&feeds);
 
         assert!(!schedule.is_due(&kept, t0));
-        assert!(!schedule.last_checked.contains_key("deleted"));
-        assert!(!schedule.last_checked.contains_key("toggled"));
+        assert!(
+            !schedule
+                .last_checked
+                .keys()
+                .any(|(name, _)| name == "deleted")
+        );
+        assert!(
+            !schedule
+                .last_checked
+                .keys()
+                .any(|(name, _)| name == "toggled")
+        );
         assert!(
             schedule.is_due(&moved, t0),
             "a re-pointed feed is checked at once"
@@ -1080,5 +1095,25 @@ mod tests {
             schedule.sync(std::slice::from_ref(&zero)),
             vec!["zero".to_string()]
         );
+    }
+
+    #[test]
+    fn schedule_tracks_same_name_feeds_independently_by_url() {
+        let t0 = Instant::now();
+        let fast = schedule_feed("shared", "https://example.test/fast", 60);
+        let slow = schedule_feed("shared", "https://example.test/slow", 300);
+        let feeds = vec![fast.clone(), slow.clone()];
+        let mut schedule = FeedSchedule::default();
+
+        schedule.sync(&feeds);
+        schedule.mark_checked(&fast, t0);
+        schedule.mark_checked(&slow, t0);
+
+        // Checking the faster feed again at t0 + 120s must not postpone the slower feed.
+        schedule.mark_checked(&fast, t0 + Duration::from_secs(120));
+        assert_eq!(schedule.due_at(&fast), Some(t0 + Duration::from_secs(180)));
+        assert_eq!(schedule.due_at(&slow), Some(t0 + Duration::from_secs(300)));
+        assert!(schedule.is_due(&slow, t0 + Duration::from_secs(300)));
+        assert!(!schedule.is_due(&fast, t0 + Duration::from_secs(179)));
     }
 }

@@ -892,6 +892,14 @@ struct JobCheckpoint {
     /// resumed job is not stopped for them again.
     #[serde(default)]
     encryption_checked: bool,
+    /// When the job last recorded article progress (completion or failure),
+    /// so dormant jobs are not rebucketed into today's stats on query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_progress_at: Option<DateTime<Utc>>,
+    /// Whether this job was paused by a per-job `StorageUnavailable` hold, so
+    /// the disk guard can lift the hold automatically after a restart.
+    #[serde(default)]
+    storage_unavailable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -957,6 +965,88 @@ fn checkpoint_for_job(job: &NzbJob, output_dir_claimed: bool) -> JobCheckpoint {
         server_stats: job.server_stats.clone(),
         password: None,
         encryption_checked: false,
+        last_progress_at: None,
+        storage_unavailable: false,
+    }
+}
+
+/// Clear `storage_unavailable` in a persisted checkpoint without touching its
+/// article progress, used when a user pause or disk recovery lifts a hold on a
+/// job whose NZB was not lazily loaded in memory.
+fn clear_checkpoint_storage_hold(db: &Database, job_id: &str) {
+    if let Ok(Some(data)) = db.queue_load_job_data(job_id)
+        && let Ok(mut checkpoint) = serde_json::from_slice::<JobCheckpoint>(&data)
+        && checkpoint.storage_unavailable
+    {
+        checkpoint.storage_unavailable = false;
+        if let Ok(updated) = serde_json::to_vec(&checkpoint) {
+            let _ = db.queue_store_job_data(job_id, &updated);
+        }
+    }
+}
+
+/// Returns `true` when `dir` contains at least one top-level regular file.
+fn has_regular_output_file(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).ok().is_some_and(|entries| {
+        entries.flatten().any(|entry| {
+            std::fs::symlink_metadata(entry.path())
+                .map(|metadata| metadata.file_type().is_file())
+                .unwrap_or(false)
+        })
+    })
+}
+
+/// Move top-level regular files from `work_dir` into `output_dir`, skipping
+/// unsafe names and refusing to overwrite symlinks.
+fn move_work_files_to_output(
+    job_id: &str,
+    work_dir: &std::path::Path,
+    output_dir: &std::path::Path,
+) {
+    if let Err(e) = std::fs::create_dir_all(output_dir) {
+        warn!(job_id = %job_id, "Failed to create output dir: {e}");
+    }
+    if let Ok(entries) = std::fs::read_dir(work_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_regular = std::fs::symlink_metadata(&path)
+                .map(|metadata| metadata.file_type().is_file())
+                .unwrap_or(false);
+            let Some(dest) =
+                crate::nzb_core::path::safe_join(output_dir, &entry.file_name().to_string_lossy())
+            else {
+                warn!(
+                    job_id = %job_id,
+                    file = %path.display(),
+                    "Refusing to move file with an unsafe output name"
+                );
+                continue;
+            };
+            if is_regular {
+                if std::fs::symlink_metadata(&dest)
+                    .map(|metadata| metadata.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    warn!(
+                        job_id = %job_id,
+                        file = %dest.display(),
+                        "Refusing to replace symlink in output directory"
+                    );
+                    continue;
+                }
+                if let Err(e) = std::fs::rename(&path, &dest) {
+                    if let Err(e2) = std::fs::copy(&path, &dest) {
+                        warn!(
+                            job_id = %job_id,
+                            file = %path.display(),
+                            "Failed to move file: rename={e}, copy={e2}"
+                        );
+                    } else {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1807,6 +1897,14 @@ struct JobState {
     encryption_checked: bool,
     /// The job is being aborted for an encrypted archive, not missing articles.
     encryption_abort: bool,
+    /// Timestamp of the most recent article completion or failure.
+    last_progress_at: Option<DateTime<Utc>>,
+    /// Post-processing level captured when the job entered post-processing,
+    /// so category edits mid-run cannot change the reported or recorded level.
+    frozen_pp_level: Option<u8>,
+    /// Whether the scheduler paused this job to make room for a higher-priority
+    /// download (distinct from a user-initiated manual pause).
+    preempted: bool,
 }
 
 /// Field a manual queue sort orders by.
@@ -2337,9 +2435,18 @@ impl QueueManager {
     }
 
     /// Update category configs (e.g. after config reload).
-    /// Post-processing level for a job: its own override (e.g. SABnzbd's
-    /// `pp`), else its category's setting, else repair+unpack (3).
+    /// Post-processing level for a job: its frozen level while post-processing,
+    /// else its own override (e.g. SABnzbd's `pp`), else its category's
+    /// setting, else repair+unpack (3).
     pub fn post_processing_level(&self, job: &NzbJob) -> u8 {
+        if let Some(pp) = self
+            .jobs
+            .lock()
+            .get(&job.id)
+            .and_then(|state| state.frozen_pp_level)
+        {
+            return pp;
+        }
         self.post_processing_level_for(job.pp_override, &job.category)
     }
 
@@ -2961,6 +3068,7 @@ impl QueueManager {
         // Mark as Downloading while still holding the lock
         if let Some(state) = jobs.get_mut(&id) {
             state.job.status = JobStatus::Downloading;
+            state.preempted = false;
             info!(job_id = %id, name = %state.job.name, "Starting queued job");
         }
         Some(id)
@@ -2989,6 +3097,7 @@ impl QueueManager {
             if let Some(state) = jobs.get_mut(job_id) {
                 state.job.error_message = None;
                 state.failure_code = None;
+                state.preempted = false;
                 // The paused interval must not count toward the no-progress
                 // watchdog (GH #123).
                 if let Some(tracker) = state.hopeless_tracker.as_mut() {
@@ -3245,6 +3354,9 @@ impl QueueManager {
                 persisted_status: None,
                 encryption_checked: false,
                 encryption_abort: false,
+                last_progress_at: None,
+                frozen_pp_level: None,
+                preempted: false,
             };
             self.jobs.lock().insert(job_id.clone(), state);
             if !requested_paused {
@@ -3275,6 +3387,9 @@ impl QueueManager {
             persisted_status: None,
             encryption_checked: false,
             encryption_abort: false,
+            last_progress_at: None,
+            frozen_pp_level: None,
+            preempted: false,
         };
         self.jobs.lock().insert(job_id.clone(), state);
         self.job_order.lock().push(job_id);
@@ -3357,6 +3472,8 @@ impl QueueManager {
             .in_scope(|| nzb_parser::parse_nzb(&entry.name, nzb_data))?;
         crate::record_stage("parse", parse_started.elapsed().as_secs_f64());
         job.category = entry.category.clone();
+        job.pp_override = entry.post_processing;
+        job.delete_archives = entry.delete_archives;
         job.output_dir = self.output_dir_for(&job.category, &job.name)?;
         job.work_dir = self.incomplete_dir().join(&job.id);
 
@@ -3434,6 +3551,9 @@ impl QueueManager {
                                 state.encryption_checked |= checkpoint.encryption_checked;
                                 (state.prior_download_secs, state.carried_bytes) =
                                     restore_checkpoint_accounting(&mut state.job, &checkpoint);
+                                if state.last_progress_at.is_none() {
+                                    state.last_progress_at = checkpoint.last_progress_at;
+                                }
                                 if !state.output_dir_claimed {
                                     state.output_dir_claimed =
                                         restore_claimed_output_dir(&mut state.job, &checkpoint);
@@ -3497,6 +3617,7 @@ impl QueueManager {
                 state.failure_code = Some(JobFailureCode::StorageUnavailable);
             }
             drop(jobs);
+            self.persist_job_progress(job_id);
             if let Some(alert) = alert {
                 self.notify(alert);
             }
@@ -3741,6 +3862,7 @@ impl QueueManager {
                             }
                             state.job.downloaded_bytes += decoded_bytes;
                             state.job.articles_downloaded += 1;
+                            state.last_progress_at = Some(Utc::now());
 
                             // Update per-server stats
                             if let Some(ref sid) = server_id {
@@ -3881,6 +4003,7 @@ impl QueueManager {
                         let mut jobs = self.jobs.lock();
                         if let Some(state) = jobs.get_mut(&job_id) {
                             state.job.articles_failed += 1;
+                            state.last_progress_at = Some(Utc::now());
 
                             if let Some(article) = state
                                 .job
@@ -4002,11 +4125,23 @@ impl QueueManager {
                                     kind = failure.kind.as_str(),
                                     "Hopeless tracker updated after article failure"
                                 );
-                                tracker.check(
-                                    self.abort_hopeless,
-                                    self.early_failure_check,
-                                    self.required_completion_pct,
-                                )
+                                // Download-only jobs (`pp == 0`) deliver
+                                // whatever raw files complete, so exempt them
+                                // from damage-based aborts while keeping
+                                // `scan_for_no_progress_jobs` stall timeouts.
+                                if self.post_processing_level_for(
+                                    state.job.pp_override,
+                                    &state.job.category,
+                                ) == 0
+                                {
+                                    None
+                                } else {
+                                    tracker.check(
+                                        self.abort_hopeless,
+                                        self.early_failure_check,
+                                        self.required_completion_pct,
+                                    )
+                                }
                             } else {
                                 None
                             }
@@ -4293,7 +4428,10 @@ impl QueueManager {
             }
 
             let cat = state.job.category.clone();
-            let pp = self.post_processing_level(&state.job);
+            let pp = state
+                .frozen_pp_level
+                .unwrap_or_else(|| self.post_processing_level_for(state.job.pp_override, &cat));
+            state.frozen_pp_level = Some(pp);
             // Post-processing writes into the complete folder from here on.
             Self::claim_output_dir(state);
             let du = state.direct_unpacker.take();
@@ -4483,19 +4621,45 @@ impl QueueManager {
         } else {
             info!(job_id = %job_id, pp_level, "Post-processing disabled for job, skipping pipeline");
             // Download only (SABnzbd `pp=0`): nothing is verified or
-            // repaired, so the raw files are delivered as downloaded, as
-            // SABnzbd does. Hopeless jobs never reach this point.
+            // repaired, so partial raw files are delivered as downloaded.
+            // If every article failed and no regular output file was written,
+            // fail the job instead of creating an empty completed directory.
             if success {
                 Vec::new()
             } else {
-                vec![StageResult {
-                    name: "Verify".to_string(),
-                    status: StageStatus::Skipped,
-                    message: Some(format!(
-                        "Post-processing disabled; {articles_failed} article(s) failed to download"
-                    )),
-                    duration_secs: 0.0,
-                }]
+                let wd = work_dir.clone();
+                let produced_output =
+                    tokio::task::spawn_blocking(move || has_regular_output_file(&wd))
+                        .await
+                        .unwrap_or(false);
+                if produced_output {
+                    vec![StageResult {
+                        name: "Verify".to_string(),
+                        status: StageStatus::Skipped,
+                        message: Some(format!(
+                            "Post-processing disabled; {articles_failed} article(s) failed to download"
+                        )),
+                        duration_secs: 0.0,
+                    }]
+                } else {
+                    let message = format!(
+                        "Download produced no output files ({articles_failed} article(s) failed)"
+                    );
+                    {
+                        let mut jobs = self.jobs.lock();
+                        if let Some(state) = jobs.get_mut(job_id) {
+                            state.job.status = JobStatus::Failed;
+                            state.job.error_message = Some(message.clone());
+                            state.failure_code = Some(JobFailureCode::DownloadFailed);
+                        }
+                    }
+                    vec![StageResult {
+                        name: "Download".to_string(),
+                        status: StageStatus::Failed,
+                        message: Some(message),
+                        duration_secs: 0.0,
+                    }]
+                }
             }
         };
 
@@ -4511,8 +4675,24 @@ impl QueueManager {
                 }
             })
         };
+        // For download-only (0) and repair-only (1) jobs that have not failed,
+        // deliver the files from `work_dir` into the reserved `output_dir`
+        // before running the success hook so `SAB_FILES` and the hook's cwd
+        // see the delivered archives.
+        if pp_level <= 1 && script_status == Some(JobStatus::Completed) {
+            let jid = job_id.to_string();
+            let wd = work_dir.clone();
+            let od = output_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                move_work_files_to_output(&jid, &wd, &od);
+            })
+            .await;
+        }
         let script_stage = match script_status {
-            Some(status) => self.run_postproc_script(job_id, status, &stages).await,
+            Some(status) => {
+                self.run_postproc_script(job_id, status, &stages, pp_level)
+                    .await
+            }
             None => None,
         };
         let mut stages = stages;
@@ -4567,6 +4747,7 @@ impl QueueManager {
         job_id: &str,
         final_status: JobStatus,
         stages: &[StageResult],
+        pp_level: u8,
     ) -> Option<StageResult> {
         let (job, script_config) = {
             let jobs = self.jobs.lock();
@@ -4592,7 +4773,6 @@ impl QueueManager {
         };
 
         let args = postproc_script_args(&job, stages);
-        let pp_level = self.post_processing_level(&job);
         let env = postproc_script_env(&job, final_status, stages, &script, pp_level);
         Some(
             run_bounded_script(
@@ -4678,7 +4858,9 @@ impl QueueManager {
         // so a bad job cannot pollute the completed directory.
         // Only unpacking jobs promise extracted output: download-only (0) and
         // repair-only (1) jobs deliver the archives themselves.
-        let pp_level = self.post_processing_level(&state.job);
+        let pp_level = state.frozen_pp_level.unwrap_or_else(|| {
+            self.post_processing_level_for(state.job.pp_override, &state.job.category)
+        });
         if final_status == JobStatus::Completed && pp_level >= 2 && !stages.is_empty() {
             let output_has_payload = has_usable_output(&state.job.output_dir).unwrap_or(false);
             let work_has_payload = has_usable_output(&state.job.work_dir).unwrap_or(false);
@@ -4697,55 +4879,11 @@ impl QueueManager {
             }
         }
 
-        // Move files from work_dir to output_dir (if not already done by pipeline extract).
+        // Move files from work_dir to output_dir (if not already done by pipeline extract
+        // or the pre-hook delivery for pp_level <= 1).
         if final_status == JobStatus::Completed {
             Self::claim_output_dir(state);
-            if let Err(e) = std::fs::create_dir_all(&state.job.output_dir) {
-                warn!(job_id = %state.job.id, "Failed to create output dir: {e}");
-            }
-            if let Ok(entries) = std::fs::read_dir(&state.job.work_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let is_regular = std::fs::symlink_metadata(&path)
-                        .map(|metadata| metadata.file_type().is_file())
-                        .unwrap_or(false);
-                    let Some(dest) = crate::nzb_core::path::safe_join(
-                        &state.job.output_dir,
-                        &entry.file_name().to_string_lossy(),
-                    ) else {
-                        warn!(
-                            job_id = %state.job.id,
-                            file = %path.display(),
-                            "Refusing to move file with an unsafe output name"
-                        );
-                        continue;
-                    };
-                    if is_regular {
-                        if std::fs::symlink_metadata(&dest)
-                            .map(|metadata| metadata.file_type().is_symlink())
-                            .unwrap_or(false)
-                        {
-                            warn!(
-                                job_id = %state.job.id,
-                                file = %dest.display(),
-                                "Refusing to replace symlink in output directory"
-                            );
-                            continue;
-                        }
-                        if let Err(e) = std::fs::rename(&path, &dest) {
-                            if let Err(e2) = std::fs::copy(&path, &dest) {
-                                warn!(
-                                    job_id = %state.job.id,
-                                    file = %path.display(),
-                                    "Failed to move file: rename={e}, copy={e2}"
-                                );
-                            } else {
-                                let _ = std::fs::remove_file(&path);
-                            }
-                        }
-                    }
-                }
-            }
+            move_work_files_to_output(&state.job.id, &state.job.work_dir, &state.job.output_dir);
         }
 
         let file_move_secs = move_start.elapsed().as_secs_f64();
@@ -4834,20 +4972,7 @@ impl QueueManager {
             }
         };
 
-        // Capture and persist per-job logs from the ring buffer
-        if let Some(ref log_buffer) = self.log_buffer {
-            let logs = log_buffer.get_entries(Some(&state.job.id), None, None, 5000);
-            if !logs.is_empty() {
-                let logs_json = serde_json::to_string(&logs).unwrap_or_default();
-                if let Err(e) = db.history_store_logs(&state.job.id, &logs_json) {
-                    warn!(job_id = %state.job.id, "Failed to store logs in history: {e}");
-                }
-            }
-        }
-
-        if let Err(e) = db.queue_remove(&state.job.id) {
-            error!(job_id = %state.job.id, "Failed to remove from queue: {e}");
-        }
+        self.finalize_queue_after_history(&db, &state.job.id, history_persisted);
         prune_damage_ledger(&db);
 
         // Enforce retention
@@ -4872,6 +4997,26 @@ impl QueueManager {
                 work_dir = %state.job.work_dir.display(),
                 "Retaining terminal work directory because history persistence failed"
             );
+        }
+    }
+
+    /// Persist per-job logs and remove the queue row only once the terminal
+    /// history row has been durably written.
+    fn finalize_queue_after_history(&self, db: &Database, job_id: &str, history_persisted: bool) {
+        if !history_persisted {
+            return;
+        }
+        if let Some(ref log_buffer) = self.log_buffer {
+            let logs = log_buffer.get_entries(Some(job_id), None, None, 5000);
+            if !logs.is_empty() {
+                let logs_json = serde_json::to_string(&logs).unwrap_or_default();
+                if let Err(e) = db.history_store_logs(job_id, &logs_json) {
+                    warn!(job_id = %job_id, "Failed to store logs in history: {e}");
+                }
+            }
+        }
+        if let Err(e) = db.queue_remove(job_id) {
+            error!(job_id = %job_id, "Failed to remove from queue: {e}");
         }
     }
 
@@ -4918,6 +5063,9 @@ impl QueueManager {
             let mut checkpoint = checkpoint_for_job(&state.job, state.output_dir_claimed);
             checkpoint.carried_bytes = state.carried_bytes;
             checkpoint.encryption_checked = state.encryption_checked;
+            checkpoint.last_progress_at = state.last_progress_at;
+            checkpoint.storage_unavailable =
+                state.failure_code == Some(JobFailureCode::StorageUnavailable);
             (
                 state.persisted_status != Some(state.job.status),
                 state.job.downloaded_bytes,
@@ -5142,6 +5290,7 @@ impl QueueManager {
                         let mut jobs = self.jobs.lock();
                         if let Some(state) = jobs.get_mut(d_id.as_str()) {
                             state.job.status = JobStatus::Paused;
+                            state.preempted = true;
                             // Persist to DB
                             state.persisted_status = Some(JobStatus::Paused);
                             let db = self.db.lock();
@@ -5184,15 +5333,21 @@ impl QueueManager {
                 .ok_or_else(|| crate::nzb_core::NzbError::JobNotFound(id.to_string()))?;
 
             state.job.status = JobStatus::Paused;
+            state.preempted = false;
             // An explicit pause supersedes a disk-space hold, so the disk
             // guard must not resume this job when space frees up.
-            if state.failure_code == Some(JobFailureCode::StorageUnavailable) {
+            let cleared_storage_hold =
+                state.failure_code == Some(JobFailureCode::StorageUnavailable);
+            if cleared_storage_hold {
                 state.failure_code = None;
                 state.job.error_message = None;
             }
 
             state.persisted_status = Some(JobStatus::Paused);
             let db = self.db.lock();
+            if cleared_storage_hold {
+                clear_checkpoint_storage_hold(&db, id);
+            }
             db.queue_update_progress(
                 id,
                 JobStatus::Paused,
@@ -5247,8 +5402,18 @@ impl QueueManager {
                 // paused in the pool; `start_next_queued` resumes it once a
                 // slot frees up.
                 state.job.status = JobStatus::Queued;
+                state.preempted = false;
+                let cleared_storage_hold =
+                    state.failure_code == Some(JobFailureCode::StorageUnavailable);
+                if cleared_storage_hold {
+                    state.failure_code = None;
+                    state.job.error_message = None;
+                }
                 state.persisted_status = Some(JobStatus::Queued);
                 let db = self.db.lock();
+                if cleared_storage_hold {
+                    clear_checkpoint_storage_hold(&db, id);
+                }
                 let _ = db.queue_update_progress(
                     id,
                     JobStatus::Queued,
@@ -5265,7 +5430,10 @@ impl QueueManager {
                 // Job context still lives in the pool — just unpause it.
                 state.job.status = JobStatus::Downloading;
                 state.job.error_message = None;
+                let cleared_storage_hold =
+                    state.failure_code == Some(JobFailureCode::StorageUnavailable);
                 state.failure_code = None;
+                state.preempted = false;
                 // The no-progress watchdog measures wall-clock idle time and
                 // does not stop while paused, so restart its clock here or the
                 // paused interval counts toward the article timeout and aborts
@@ -5275,6 +5443,9 @@ impl QueueManager {
                 }
                 state.persisted_status = Some(JobStatus::Downloading);
                 let db = self.db.lock();
+                if cleared_storage_hold {
+                    clear_checkpoint_storage_hold(&db, id);
+                }
                 let _ = db.queue_update_progress(
                     id,
                     JobStatus::Downloading,
@@ -5288,7 +5459,14 @@ impl QueueManager {
                 // Pool has no context — we need to rebuild work items and submit.
                 state.job.status = JobStatus::Downloading;
                 state.job.error_message = None;
+                let cleared_storage_hold =
+                    state.failure_code == Some(JobFailureCode::StorageUnavailable);
                 state.failure_code = None;
+                state.preempted = false;
+                if cleared_storage_hold {
+                    let db = self.db.lock();
+                    clear_checkpoint_storage_hold(&db, id);
+                }
                 true
             }
         };
@@ -5371,7 +5549,9 @@ impl QueueManager {
                     failure_code: Some(
                         state.failure_code.unwrap_or(JobFailureCode::DownloadFailed),
                     ),
-                    post_processing: Some(self.post_processing_level(&state.job)),
+                    post_processing: Some(state.frozen_pp_level.unwrap_or_else(|| {
+                        self.post_processing_level_for(state.job.pp_override, &state.job.category)
+                    })),
                     delete_archives: state.job.delete_archives,
                     server_stats: state.job.server_stats.clone(),
                     nzb_data: state.nzb_data.clone(),
@@ -6128,9 +6308,10 @@ impl QueueManager {
         self.resume_hold(|holds| holds.disk = None);
     }
 
-    /// Why a queued job is paused, or `None` when it is not paused.
+    /// Why a queued job is paused, or `None` when it is not paused (or was
+    /// paused by scheduler preemption rather than a manual/global/error hold).
     pub fn pause_reason(&self, job_id: &str) -> Option<PauseReason> {
-        let (storage_hold, server_error) = {
+        let (storage_hold, server_error, preempted) = {
             let jobs = self.jobs.lock();
             let state = jobs.get(job_id)?;
             if state.job.status != JobStatus::Paused {
@@ -6139,6 +6320,7 @@ impl QueueManager {
             (
                 state.failure_code == Some(JobFailureCode::StorageUnavailable),
                 state.job.error_message.is_some(),
+                state.preempted,
             )
         };
         if storage_hold {
@@ -6147,11 +6329,13 @@ impl QueueManager {
         if self.globally_paused_jobs.lock().contains(job_id) {
             return Some(self.global_pause_reason().unwrap_or(PauseReason::Global));
         }
-        Some(if server_error {
-            PauseReason::Server
-        } else {
-            PauseReason::Manual
-        })
+        if server_error {
+            return Some(PauseReason::Server);
+        }
+        if preempted {
+            return None;
+        }
+        Some(PauseReason::Manual)
     }
 
     /// Run the disk-space guard once: pause all downloads when a configured
@@ -6193,23 +6377,45 @@ impl QueueManager {
         if self.is_paused() {
             return;
         }
-        let mut resumed = 0u32;
+        let mut resumed_ids = Vec::new();
         {
             let mut jobs = self.jobs.lock();
-            for state in jobs.values_mut() {
+            for (id, state) in jobs.iter_mut() {
                 if state.job.status == JobStatus::Paused
                     && state.failure_code == Some(JobFailureCode::StorageUnavailable)
                 {
                     state.job.error_message = None;
                     state.failure_code = None;
+                    state.preempted = false;
                     state.job.status = JobStatus::Queued;
-                    resumed += 1;
+                    state.persisted_status = Some(JobStatus::Queued);
+                    resumed_ids.push((
+                        id.clone(),
+                        state.job.downloaded_bytes,
+                        state.job.articles_downloaded,
+                        state.job.articles_failed,
+                        state.job.files_completed,
+                    ));
                 }
             }
         }
-        if resumed > 0 {
+        if !resumed_ids.is_empty() {
+            {
+                let db = self.db.lock();
+                for (id, downloaded, ok, failed, files) in &resumed_ids {
+                    clear_checkpoint_storage_hold(&db, id);
+                    let _ = db.queue_update_progress(
+                        id,
+                        JobStatus::Queued,
+                        *downloaded,
+                        *ok,
+                        *failed,
+                        *files,
+                    );
+                }
+            }
             info!(
-                count = resumed,
+                count = resumed_ids.len(),
                 "Resumed jobs held for low disk space now that space is available"
             );
             self.start_next_queued();
@@ -6295,13 +6501,8 @@ impl QueueManager {
             let Some(root) = category.output_dir.as_ref() else {
                 continue;
             };
-            let resolved = if root.is_absolute() {
-                root.clone()
-            } else if let Some(resolved) =
-                crate::nzb_core::path::safe_join(&complete, &root.to_string_lossy())
-            {
-                resolved
-            } else {
+            let Some(resolved) = crate::nzb_core::path::category_output_root(&complete, root)
+            else {
                 continue;
             };
             if !paths.contains(&resolved) {
@@ -6460,22 +6661,38 @@ impl QueueManager {
             }
         };
 
+        // Snapshot in-memory jobs BEFORE reading the ledger: if a job finishes
+        // and is removed between the two reads, it is present in the ledger;
+        // if it finishes after the ledger read, it is in the jobs snapshot; if
+        // it is in both, skipping recorded ledger IDs counts it exactly once.
+        let job_snapshots: Vec<_> = {
+            let jobs = self.jobs.lock();
+            jobs.values()
+                .map(|state| {
+                    (
+                        state.job.id.clone(),
+                        state.job.status,
+                        state.last_progress_at,
+                        state.job.added_at,
+                        state.job.server_stats.clone(),
+                    )
+                })
+                .collect()
+        };
         let ledger = {
             let db = self.db.lock();
             db.download_statistics_list().unwrap_or_default()
         };
-        {
-            // A terminal job stays in the map for a few seconds after
-            // move_to_history wrote its statistics row; count it once, from
-            // the ledger. Live progress is happening now, whenever the job
-            // was queued.
-            let recorded: HashSet<&str> =
-                ledger.iter().map(|entry| entry.job_id.as_str()).collect();
-            let jobs = self.jobs.lock();
-            for state in jobs.values() {
-                if !recorded.contains(state.job.id.as_str()) {
-                    apply(now, &state.job.server_stats, true);
-                }
+        let recorded: HashSet<&str> = ledger.iter().map(|entry| entry.job_id.as_str()).collect();
+        for (job_id, status, last_progress_at, added_at, server_stats) in &job_snapshots {
+            if !recorded.contains(job_id.as_str()) {
+                let active = *status == JobStatus::Downloading;
+                let timestamp = if active {
+                    now
+                } else {
+                    last_progress_at.unwrap_or(*added_at)
+                };
+                apply(timestamp, server_stats, active);
             }
         }
         for entry in &ledger {
@@ -7132,6 +7349,8 @@ impl QueueManager {
             let mut prior_download_secs = 0.0;
             let mut carried_bytes = 0;
             let mut download_time_secs = None;
+            let mut last_progress_at = None;
+            let mut failure_code = None;
 
             let nzb_data = if was_active {
                 let db = self.db.lock();
@@ -7167,6 +7386,7 @@ impl QueueManager {
                             output_dir_claimed = restore_claimed_output_dir(&mut job, &checkpoint);
                             (prior_download_secs, carried_bytes) =
                                 restore_checkpoint_accounting(&mut job, &checkpoint);
+                            last_progress_at = checkpoint.last_progress_at;
 
                             let remaining = job
                                 .article_count
@@ -7202,9 +7422,32 @@ impl QueueManager {
                     output_dir_claimed = restore_claimed_output_dir(&mut job, &checkpoint);
                     (prior_download_secs, carried_bytes) =
                         restore_checkpoint_accounting(&mut job, &checkpoint);
+                    last_progress_at = checkpoint.last_progress_at;
                     // The download already resolved; its checkpoint holds the
                     // final active time. Older checkpoints have none.
                     download_time_secs = (prior_download_secs > 0.0).then_some(prior_download_secs);
+                }
+            } else {
+                // Paused/Queued jobs keep lazy NZB parsing, but still restore
+                // checkpoint accounting, last-progress time, and any per-job
+                // StorageUnavailable hold so server stats and disk-guard
+                // recovery work immediately after restart.
+                let checkpoint_data = {
+                    let db = self.db.lock();
+                    db.queue_load_job_data(&job_id).unwrap_or(None)
+                };
+                if let Some(checkpoint) = checkpoint_data
+                    .as_deref()
+                    .and_then(|data| serde_json::from_slice::<JobCheckpoint>(data).ok())
+                {
+                    output_dir_claimed = restore_claimed_output_dir(&mut job, &checkpoint);
+                    (prior_download_secs, carried_bytes) =
+                        restore_checkpoint_accounting(&mut job, &checkpoint);
+                    last_progress_at = checkpoint.last_progress_at;
+                    encryption_checked = checkpoint.encryption_checked;
+                    if checkpoint.storage_unavailable {
+                        failure_code = Some(JobFailureCode::StorageUnavailable);
+                    }
                 }
             }
 
@@ -7230,12 +7473,15 @@ impl QueueManager {
                 download_time_secs,
                 prior_download_secs,
                 carried_bytes,
-                failure_code: None,
+                failure_code,
                 par2_volumes: None,
                 output_dir_claimed,
                 persisted_status: None,
                 encryption_checked,
                 encryption_abort: false,
+                last_progress_at,
+                frozen_pp_level: None,
+                preempted: false,
             };
             self.jobs.lock().insert(job_id.clone(), state);
             self.job_order.lock().push(job_id);
@@ -7272,24 +7518,36 @@ impl QueueManager {
         // 1. Set globally paused to prevent new downloads from starting
         self.globally_paused.store(true, Ordering::Relaxed);
 
-        // 2. Mark downloading jobs as Queued for next restart, and collect
+        // 2. Mark downloading jobs as Queued for next restart, collect
         //    progress-handler task handles so they can be aborted after the
-        //    pool drains.
+        //    pool drains, and collect job IDs so we can snapshot active
+        //    download durations before tearing down the dispatcher.
         let mut handles = Vec::new();
-        let mut interrupted: HashSet<String> = HashSet::new();
+        let mut job_ids = Vec::new();
         {
             let mut jobs = self.jobs.lock();
             for (id, state) in jobs.iter_mut() {
                 if state.job.status == JobStatus::Downloading {
                     info!(job_id = %id, "Marking download for shutdown");
                     state.job.status = JobStatus::Queued; // Will resume on restart
-                    interrupted.insert(id.clone());
                 }
                 if let Some(handle) = state.progress_handle.take() {
                     handles.push(handle);
                 }
+                job_ids.push(id.clone());
             }
         }
+
+        // Capture live active download durations before shutting down the
+        // dispatcher, which drops job contexts.
+        let active_secs: HashMap<String, f64> = job_ids
+            .iter()
+            .filter_map(|id| {
+                self.dispatch
+                    .job_active_secs(id)
+                    .map(|secs| (id.clone(), secs))
+            })
+            .collect();
 
         // 3. Shut down the worker pool gracefully. In-flight articles finish
         //    first (finish-in-flight), then workers exit.
@@ -7329,18 +7587,29 @@ impl QueueManager {
             }
         }
 
-        // 6. Flush per-file article checkpoints for downloads that were
-        //    mid-flight, so a restart resumes from the last completed
-        //    article instead of re-downloading whole files.
-        if !interrupted.is_empty() {
+        // 6. Flush per-file article checkpoints for all resumable jobs that
+        //    have loaded article state (skipping lazily-loaded jobs with empty
+        //    `files` so their existing persisted checkpoints remain intact).
+        {
             let jobs = self.jobs.lock();
             let db = self.db.lock();
-            for id in &interrupted {
-                let Some(state) = jobs.get(id) else {
+            for (id, state) in jobs.iter() {
+                if !matches!(
+                    state.job.status,
+                    JobStatus::Downloading | JobStatus::Paused | JobStatus::Queued
+                ) || state.job.files.is_empty()
+                {
                     continue;
-                };
+                }
                 let mut checkpoint = checkpoint_for_job(&state.job, state.output_dir_claimed);
+                checkpoint.download_time_secs = state.download_time_secs.unwrap_or_else(|| {
+                    state.prior_download_secs + active_secs.get(id).copied().unwrap_or(0.0)
+                });
+                checkpoint.carried_bytes = state.carried_bytes;
                 checkpoint.encryption_checked = state.encryption_checked;
+                checkpoint.last_progress_at = state.last_progress_at;
+                checkpoint.storage_unavailable =
+                    state.failure_code == Some(JobFailureCode::StorageUnavailable);
                 match serde_json::to_vec(&checkpoint) {
                     Ok(data) => {
                         if let Err(e) = db.queue_store_job_data(id, &data) {
@@ -7964,6 +8233,9 @@ mod global_pause_tests {
                 persisted_status: None,
                 encryption_checked: false,
                 encryption_abort: false,
+                last_progress_at: None,
+                frozen_pp_level: None,
+                preempted: false,
             },
         );
         manager.job_order.lock().push(id);
@@ -8304,7 +8576,7 @@ mod global_pause_tests {
         insert_job(&manager, completed);
 
         let stage = manager
-            .run_postproc_script("script-job", JobStatus::Completed, &[])
+            .run_postproc_script("script-job", JobStatus::Completed, &[], 3)
             .await
             .unwrap();
         assert_eq!(stage.status, StageStatus::Success);
@@ -8336,7 +8608,7 @@ mod global_pause_tests {
         insert_job(&manager, completed.clone());
 
         let stage = manager
-            .run_postproc_script("script-job", JobStatus::Completed, &[])
+            .run_postproc_script("script-job", JobStatus::Completed, &[], 3)
             .await
             .unwrap();
         assert_eq!(stage.status, StageStatus::Success, "{stage:?}");
@@ -8408,7 +8680,7 @@ mod global_pause_tests {
             duration_secs: 0.0,
         }];
         let stage = manager
-            .run_postproc_script("broken-job", JobStatus::Failed, &stages)
+            .run_postproc_script("broken-job", JobStatus::Failed, &stages, 3)
             .await
             .unwrap();
         assert_eq!(stage.status, StageStatus::Success, "{stage:?}");
@@ -10562,6 +10834,445 @@ mod global_pause_tests {
                 tempdir.path().join("complete").join("Name")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn server_stats_does_not_rebucket_dormant_paused_jobs_into_today() {
+        let (manager, tempdir) = manager();
+        let ten_days_ago = Utc::now() - chrono::Duration::days(10);
+
+        let mut paused = job("paused-dormant", JobStatus::Paused, tempdir.path());
+        paused.added_at = ten_days_ago - chrono::Duration::days(5);
+        paused.server_stats = vec![ServerArticleStats {
+            server_id: "srv-1".into(),
+            server_name: "Primary".into(),
+            articles_downloaded: 3,
+            articles_failed: 1,
+            bytes_downloaded: 3_000,
+        }];
+        insert_job(&manager, paused);
+        manager
+            .jobs
+            .lock()
+            .get_mut("paused-dormant")
+            .unwrap()
+            .last_progress_at = Some(ten_days_ago);
+
+        let mut active = job("active-now", JobStatus::Downloading, tempdir.path());
+        active.added_at = ten_days_ago;
+        active.server_stats = vec![ServerArticleStats {
+            server_id: "srv-1".into(),
+            server_name: "Primary".into(),
+            articles_downloaded: 2,
+            articles_failed: 0,
+            bytes_downloaded: 2_000,
+        }];
+        insert_job(&manager, active);
+
+        let servers = vec![ServerConfig::new("srv-1", "news.example.test")];
+        let stats = manager.server_stats_get_all(&servers);
+        assert_eq!(stats.len(), 1);
+        let s = &stats[0];
+        assert_eq!(s.total_bytes, 5_000);
+        assert_eq!(s.month_bytes, 5_000);
+        assert_eq!(
+            s.week_bytes, 2_000,
+            "dormant paused job must not count in week"
+        );
+        assert_eq!(
+            s.today_bytes, 2_000,
+            "dormant paused job must not count in today"
+        );
+        assert_eq!(s.today_ok, 2);
+        assert_eq!(s.total_ok, 5);
+        assert_eq!(s.total_fail, 1);
+        assert_eq!(s.today_fail, 0);
+    }
+
+    #[tokio::test]
+    async fn move_to_history_preserves_queue_row_when_history_insert_fails() {
+        let (manager, tempdir) = manager();
+        let j = job("tx-fail", JobStatus::PostProcessing, tempdir.path());
+        std::fs::create_dir_all(&j.work_dir).unwrap();
+        insert_job(&manager, j);
+
+        {
+            let db = manager.db.lock();
+            manager.finalize_queue_after_history(&db, "tx-fail", false);
+        }
+
+        let queued = manager.db.lock().queue_list().expect("queue_list");
+        assert!(
+            queued.iter().any(|row| row.id == "tx-fail"),
+            "queue row must survive when history persistence fails"
+        );
+
+        {
+            let db = manager.db.lock();
+            manager.finalize_queue_after_history(&db, "tx-fail", true);
+        }
+
+        let queued = manager.db.lock().queue_list().expect("queue_list");
+        assert!(
+            !queued.iter().any(|row| row.id == "tx-fail"),
+            "queue row must be removed once history is persisted"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_loaded_paused_job_and_preserves_lazy_checkpoint() {
+        let (manager, tempdir) = manager();
+
+        // 1. Paused job with loaded files: shutdown must flush its checkpoint.
+        let mut loaded = nzb_parser::parse_nzb("loaded-paused", DUPLICATE_NZB).unwrap();
+        loaded.id = "loaded-paused".into();
+        loaded.status = JobStatus::Paused;
+        loaded.work_dir = tempdir.path().join("incomplete/loaded-paused");
+        loaded.output_dir = tempdir.path().join("complete/loaded-paused");
+        loaded.files[0].articles[0].downloaded = true;
+        loaded.articles_downloaded = 1;
+        loaded.downloaded_bytes = 100;
+        let progress_ts = Utc::now() - chrono::Duration::hours(3);
+        insert_job(&manager, loaded);
+        {
+            let mut jobs = manager.jobs.lock();
+            let state = jobs.get_mut("loaded-paused").unwrap();
+            state.prior_download_secs = 42.5;
+            state.carried_bytes = 50;
+            state.last_progress_at = Some(progress_ts);
+            state.failure_code = Some(JobFailureCode::StorageUnavailable);
+        }
+
+        // 2. Lazily-loaded paused job with empty `files`: shutdown must NOT
+        //    overwrite its existing DB checkpoint.
+        let lazy = job("lazy-paused", JobStatus::Paused, tempdir.path());
+        insert_job(&manager, lazy);
+        let sentinel_cp = br#"{"files":{"keep.rar":[1,2]},"downloaded_bytes":200,"articles_downloaded":2,"articles_failed":0,"files_completed":0,"download_time_secs":15.0,"carried_bytes":0,"server_stats":[],"storage_unavailable":true}"#;
+        manager
+            .db
+            .lock()
+            .queue_store_job_data("lazy-paused", sentinel_cp)
+            .unwrap();
+
+        manager.shutdown().await;
+
+        let loaded_data = manager
+            .db
+            .lock()
+            .queue_load_job_data("loaded-paused")
+            .unwrap()
+            .expect("loaded paused job checkpoint must be flushed");
+        let loaded_cp: JobCheckpoint = serde_json::from_slice(&loaded_data).unwrap();
+        assert_eq!(loaded_cp.articles_downloaded, 1);
+        assert_eq!(loaded_cp.download_time_secs, 42.5);
+        assert_eq!(loaded_cp.carried_bytes, 50);
+        assert_eq!(loaded_cp.last_progress_at, Some(progress_ts));
+        assert!(loaded_cp.storage_unavailable);
+
+        let lazy_data = manager
+            .db
+            .lock()
+            .queue_load_job_data("lazy-paused")
+            .unwrap()
+            .expect("lazy paused job checkpoint must remain intact");
+        assert_eq!(lazy_data, sentinel_cp);
+    }
+
+    #[tokio::test]
+    async fn restore_from_db_restores_accounting_and_storage_hold_for_paused_jobs() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let db_path = tempdir.path().join("state.db");
+        let make_mgr = || {
+            QueueManager::new(
+                Vec::new(),
+                Database::open(&db_path).unwrap(),
+                tempdir.path().join("incomplete"),
+                tempdir.path().join("complete"),
+                LogBuffer::default(),
+                2,
+                Vec::new(),
+                0,
+                0,
+                false,
+                5,
+                false,
+                false,
+                100.0,
+                30,
+            )
+        };
+
+        let first = make_mgr();
+        let mut paused = job("held-paused", JobStatus::Paused, tempdir.path());
+        paused.server_stats = vec![ServerArticleStats {
+            server_id: "srv-1".into(),
+            server_name: "Primary".into(),
+            articles_downloaded: 4,
+            articles_failed: 0,
+            bytes_downloaded: 4_000,
+        }];
+        let mut cp = checkpoint_for_job(&paused, false);
+        cp.download_time_secs = 19.5;
+        cp.carried_bytes = 1_000;
+        cp.storage_unavailable = true;
+        let progress_ts = Utc::now() - chrono::Duration::days(2);
+        cp.last_progress_at = Some(progress_ts);
+        {
+            let db = first.db.lock();
+            db.queue_insert(&paused).unwrap();
+            db.queue_store_job_data("held-paused", &serde_json::to_vec(&cp).unwrap())
+                .unwrap();
+        }
+        drop(first);
+
+        let restored = make_mgr();
+        restored.restore_from_db().expect("restore_from_db");
+
+        {
+            let jobs = restored.jobs.lock();
+            let state = jobs.get("held-paused").expect("restored job");
+            assert!(state.job.files.is_empty(), "NZB parsing stays lazy");
+            assert_eq!(state.prior_download_secs, 19.5);
+            assert_eq!(state.carried_bytes, 1_000);
+            assert_eq!(state.last_progress_at, Some(progress_ts));
+            assert_eq!(state.failure_code, Some(JobFailureCode::StorageUnavailable));
+            assert_eq!(state.job.server_stats.len(), 1);
+            assert_eq!(state.job.server_stats[0].bytes_downloaded, 4_000);
+        }
+        assert_eq!(
+            restored.pause_reason("held-paused"),
+            Some(PauseReason::DiskSpace)
+        );
+    }
+
+    #[tokio::test]
+    async fn pp_zero_fails_with_no_output_and_completes_with_partial_file() {
+        let (manager, tempdir) = manager();
+
+        // Case 1: pp == 0, success == false, empty work_dir -> Failed (DownloadFailed).
+        let mut empty_job = job("pp0-empty", JobStatus::PostProcessing, tempdir.path());
+        empty_job.pp_override = Some(0);
+        std::fs::create_dir_all(&empty_job.work_dir).unwrap();
+        insert_job(&manager, empty_job);
+
+        manager.on_job_finished("pp0-empty", false, 3).await;
+
+        let empty_hist = manager
+            .db
+            .lock()
+            .history_get("pp0-empty")
+            .unwrap()
+            .expect("empty pp=0 job in history");
+        assert_eq!(empty_hist.status, JobStatus::Failed);
+        assert_eq!(
+            empty_hist.failure_code,
+            Some(JobFailureCode::DownloadFailed)
+        );
+
+        // Case 2: pp == 0, success == false, partial file in work_dir -> Completed.
+        let mut partial_job = job("pp0-partial", JobStatus::PostProcessing, tempdir.path());
+        partial_job.pp_override = Some(0);
+        std::fs::create_dir_all(&partial_job.work_dir).unwrap();
+        std::fs::write(partial_job.work_dir.join("raw.bin"), b"partial-data").unwrap();
+        let expected_output = partial_job.output_dir.clone();
+        insert_job(&manager, partial_job);
+
+        manager.on_job_finished("pp0-partial", false, 1).await;
+
+        let partial_hist = manager
+            .db
+            .lock()
+            .history_get("pp0-partial")
+            .unwrap()
+            .expect("partial pp=0 job in history");
+        assert_eq!(partial_hist.status, JobStatus::Completed);
+        assert!(expected_output.join("raw.bin").is_file());
+    }
+
+    #[tokio::test]
+    async fn frozen_pp_level_survives_category_change_during_postprocessing() {
+        let (manager, tempdir) = manager();
+        manager.set_categories(vec![CategoryConfig {
+            name: "raw".into(),
+            output_dir: None,
+            post_processing: 1,
+            cleanup_patterns: Vec::new(),
+            unwanted_extensions: Vec::new(),
+        }]);
+
+        let mut j = job("frozen-pp", JobStatus::PostProcessing, tempdir.path());
+        j.category = "raw".into();
+        std::fs::create_dir_all(&j.work_dir).unwrap();
+        // Only a .rar archive in work_dir — valid for pp=1, would fail pp>=2 usable-output check.
+        std::fs::write(j.work_dir.join("archive.rar"), b"rar-bytes").unwrap();
+        insert_job(&manager, j.clone());
+        manager
+            .jobs
+            .lock()
+            .get_mut("frozen-pp")
+            .unwrap()
+            .frozen_pp_level = Some(1);
+
+        // Mutate category to level 3 mid-run.
+        manager.set_categories(vec![CategoryConfig {
+            name: "raw".into(),
+            output_dir: None,
+            post_processing: 3,
+            cleanup_patterns: Vec::new(),
+            unwanted_extensions: Vec::new(),
+        }]);
+
+        assert_eq!(manager.post_processing_level(&j), 1);
+
+        {
+            let mut jobs = manager.jobs.lock();
+            let state = jobs.get_mut("frozen-pp").unwrap();
+            manager.move_to_history(
+                state,
+                vec![StageResult {
+                    name: "Verify".into(),
+                    status: StageStatus::Success,
+                    message: None,
+                    duration_secs: 0.1,
+                }],
+            );
+        }
+
+        let hist = manager
+            .db
+            .lock()
+            .history_get("frozen-pp")
+            .unwrap()
+            .expect("history row");
+        assert_eq!(hist.status, JobStatus::Completed);
+        assert_eq!(hist.post_processing, Some(1));
+    }
+
+    #[tokio::test]
+    async fn prepare_retry_job_copies_post_processing_and_delete_archives() {
+        let (manager, tempdir) = manager();
+        let entry = HistoryEntry {
+            client_removal: None,
+            id: "orig-pp2".into(),
+            name: "Show.S01E01".into(),
+            category: "Default".into(),
+            status: JobStatus::Failed,
+            total_bytes: 100,
+            downloaded_bytes: 0,
+            added_at: Utc::now(),
+            completed_at: Utc::now(),
+            download_time_secs: None,
+            output_dir: tempdir.path().join("complete/Show.S01E01"),
+            stages: Vec::new(),
+            error_message: Some("failed".into()),
+            failure_code: Some(JobFailureCode::DownloadFailed),
+            post_processing: Some(2),
+            delete_archives: Some(false),
+            server_stats: Vec::new(),
+            nzb_data: None,
+            retry_data: None,
+            par2_volumes_fetched: None,
+            par2_volumes_available: None,
+        };
+
+        let retried = manager
+            .prepare_retry_job(&entry, DUPLICATE_NZB, None)
+            .expect("prepare_retry_job");
+        assert_eq!(retried.pp_override, Some(2));
+        assert_eq!(retried.delete_archives, Some(false));
+    }
+
+    #[tokio::test]
+    async fn preempted_job_is_not_reported_as_manual_pause() {
+        let (manager, tempdir) = manager();
+        let j = job("victim", JobStatus::Paused, tempdir.path());
+        insert_job(&manager, j);
+        manager.jobs.lock().get_mut("victim").unwrap().preempted = true;
+
+        assert_eq!(
+            manager.pause_reason("victim"),
+            None,
+            "scheduler preemption must not report PauseReason::Manual"
+        );
+
+        manager.pause_job("victim").expect("explicit pause");
+        assert_eq!(
+            manager.pause_reason("victim"),
+            Some(PauseReason::Manual),
+            "explicit user pause clears preemption and reports Manual"
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_guard_paths_excludes_invalid_category_overrides() {
+        let (manager, tempdir) = manager();
+        manager.set_categories(vec![
+            CategoryConfig {
+                name: "bad".into(),
+                output_dir: Some(std::path::PathBuf::from("/mnt/full/../full")),
+                post_processing: 3,
+                cleanup_patterns: Vec::new(),
+                unwanted_extensions: Vec::new(),
+            },
+            CategoryConfig {
+                name: "good".into(),
+                output_dir: Some(std::path::PathBuf::from("movies")),
+                post_processing: 3,
+                cleanup_patterns: Vec::new(),
+                unwanted_extensions: Vec::new(),
+            },
+        ]);
+
+        let paths = manager.disk_guard_paths();
+        assert!(
+            !paths.contains(&std::path::PathBuf::from("/mnt/full/../full")),
+            "invalid override must be excluded from disk_guard_paths"
+        );
+        assert!(paths.contains(&tempdir.path().join("complete/movies")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pp_zero_delivers_files_before_success_hook_runs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (manager, tempdir) = manager();
+        let scripts_dir = tempdir.path().join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        let marker = tempdir.path().join("hook-saw-files.txt");
+        let script_path = scripts_dir.join("check_files.sh");
+        std::fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$SAB_FILES\" > \"{}\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        manager.set_postproc_scripts(
+            Some(scripts_dir),
+            Some(std::path::PathBuf::from("check_files.sh")),
+            None,
+            30,
+            4096,
+        );
+
+        let mut j = job("pp0-hook", JobStatus::PostProcessing, tempdir.path());
+        j.pp_override = Some(0);
+        std::fs::create_dir_all(&j.work_dir).unwrap();
+        std::fs::write(j.work_dir.join("payload.rar"), b"archive-bytes").unwrap();
+        insert_job(&manager, j);
+
+        manager.on_job_finished("pp0-hook", true, 0).await;
+
+        let saw =
+            std::fs::read_to_string(&marker).expect("hook should have run and written marker");
+        let files: Vec<String> = serde_json::from_str(&saw).expect("SAB_FILES json");
+        assert_eq!(files, vec!["payload.rar".to_string()]);
     }
 }
 
