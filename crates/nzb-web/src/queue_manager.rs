@@ -27,6 +27,7 @@ use crate::nzb_core::nzb_parser;
 use nzb_postproc::{
     PostProcConfig, PostProcLimits, PostProcResourcePool, PostProcResourceSnapshot,
     has_usable_output, parse_rar_volume, run_pipeline_with_cleanup, run_repair_pipeline,
+    run_unpack_pipeline,
 };
 
 use crate::damage_recorder::LedgerRecorder;
@@ -4592,9 +4593,22 @@ impl QueueManager {
             };
 
             let pp_span = tracing::info_span!(parent: None, "postproc", job_id = %job_id, pp_level);
-            let result = if pp_level >= 2 {
+            let result = if pp_level >= 3 {
                 tracing::Instrument::instrument(
                     run_pipeline_with_cleanup(
+                        &work_dir,
+                        &config,
+                        Some(&self.postproc_resources),
+                        &cleanup_patterns,
+                        &unwanted_extensions,
+                    ),
+                    pp_span,
+                )
+                .await
+            } else if pp_level == 2 {
+                // Unpack only (`pp=2`): skip PAR2 verification and repair.
+                tracing::Instrument::instrument(
+                    run_unpack_pipeline(
                         &work_dir,
                         &config,
                         Some(&self.postproc_resources),
@@ -10334,6 +10348,55 @@ mod global_pause_tests {
         );
         assert!(entry.stages.iter().all(|stage| stage.name != "Extract"));
         assert!(output.join("release.zip").exists());
+    }
+
+    /// `pp=2` is unpack-only: it skips PAR2 verification/repair even when
+    /// articles failed and proceeds directly to extraction.
+    #[tokio::test]
+    async fn unpack_only_pipeline_skips_par2_verify_and_repair() {
+        let (manager, tempdir) = manager();
+        set_default_pp(&manager, 2);
+        let raw = job("unpack-no-par2", JobStatus::PostProcessing, tempdir.path());
+        std::fs::create_dir_all(&raw.work_dir).unwrap();
+        let zip_path = raw.work_dir.join("release.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("payload.txt", options).unwrap();
+            std::io::Write::write_all(&mut zip, b"unpack-only payload").unwrap();
+            zip.finish().unwrap();
+        }
+        let output = raw.output_dir.clone();
+        insert_job(&manager, raw);
+
+        manager.on_job_finished("unpack-no-par2", false, 2).await;
+
+        let entry = manager
+            .db
+            .lock()
+            .history_get("unpack-no-par2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            entry.status,
+            JobStatus::Completed,
+            "{:?}",
+            entry.error_message
+        );
+        assert!(
+            entry
+                .stages
+                .iter()
+                .all(|stage| stage.name != "Verify" && stage.name != "Repair"),
+            "{:?}",
+            entry.stages
+        );
+        assert_eq!(
+            std::fs::read(output.join("payload.txt")).unwrap(),
+            b"unpack-only payload"
+        );
     }
 
     /// `pp=0` does not verify or repair, so missing articles do not fail

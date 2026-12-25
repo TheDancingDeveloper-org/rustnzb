@@ -422,21 +422,46 @@ pub async fn run_pipeline_with_cleanup(
         cleanup_patterns,
         unwanted_extensions,
         true,
+        true,
     )
     .await
 }
 
-/// Run only PAR2 verification and repair, without extraction or cleanup.
+/// Run extraction, content check, and cleanup without PAR2 verification or repair.
+///
+/// This is RustNZB's unpack-only post-processing level (`pp=2`): archives are
+/// extracted directly without verifying or repairing PAR2 sets.
+pub async fn run_unpack_pipeline(
+    job_dir: &Path,
+    config: &PostProcConfig,
+    resources: Option<&Arc<PostProcResourcePool>>,
+    cleanup_patterns: &[String],
+    unwanted_extensions: &[String],
+) -> PostProcResult {
+    run_stages(
+        job_dir,
+        config,
+        resources,
+        cleanup_patterns,
+        unwanted_extensions,
+        false,
+        true,
+    )
+    .await
+}
+
+/// Run PAR2 verification, repair, and PAR2 cleanup without extraction.
 ///
 /// This is SABnzbd's "repair only" post-processing level (`pp=1`): the
 /// archives themselves are the job's output, so they are neither unpacked
-/// nor removed.
+/// nor removed, while PAR2 index and recovery files are cleaned up after
+/// a successful repair.
 pub async fn run_repair_pipeline(
     job_dir: &Path,
     config: &PostProcConfig,
     resources: Option<&Arc<PostProcResourcePool>>,
 ) -> PostProcResult {
-    run_stages(job_dir, config, resources, &[], &[], false).await
+    run_stages(job_dir, config, resources, &[], &[], true, false).await
 }
 
 async fn run_stages(
@@ -445,6 +470,7 @@ async fn run_stages(
     resources: Option<&Arc<PostProcResourcePool>>,
     cleanup_patterns: &[String],
     unwanted_extensions: &[String],
+    repair: bool,
     unpack: bool,
 ) -> PostProcResult {
     let mut stages: Vec<StageResult> = Vec::new();
@@ -456,6 +482,155 @@ async fn run_stages(
     // ------------------------------------------------------------------
     // Stage 1: Native PAR2 verification
     // ------------------------------------------------------------------
+    if repair {
+        run_par2_stage(
+            job_dir,
+            config,
+            resources,
+            &mut stages,
+            &mut pipeline_ok,
+            &mut failure_code,
+        )
+        .await;
+    }
+
+    let mut passwords =
+        PasswordAttempts::new(config.password.as_deref(), &config.password_candidates);
+    // ------------------------------------------------------------------
+    // Stage 3: Extract
+    // ------------------------------------------------------------------
+    // Extraction is safe only after verification/repair succeeded (or source
+    // content was already known-good). Confirmed unrepaired content damage
+    // must not be mistaken for a successful archive.
+    let should_extract = unpack && pipeline_ok;
+    let mut extracted_archives = Vec::new();
+    if should_extract {
+        let output_dir = config.output_dir.as_deref().unwrap_or(job_dir);
+        // Direct unpack has already extracted the outer archive, but its output
+        // can itself contain archives. Scan that directory so a nested archive
+        // cannot be silently left behind just because direct unpack was used.
+        let source_dir = if config.skip_extract {
+            info!("Outer extraction completed by direct unpack; checking for nested archives");
+            output_dir
+        } else {
+            job_dir
+        };
+        // Direct unpack only handles RAR sets. Any ZIP/7z/TAR posted alongside
+        // them is still in the job directory and must be extracted here, or
+        // cleanup would delete it without its contents ever reaching output.
+        let job_dir_archives: Vec<_> = if config.skip_extract && source_dir != job_dir {
+            find_archives(job_dir)
+                .into_iter()
+                .filter(|(archive_type, _)| *archive_type != ArchiveType::Rar)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let _extract_permit = if let Some(resources) = resources {
+            Some(resources.acquire_extract().await)
+        } else {
+            None
+        };
+        let (result, processed_archives, extract_failure_code) = tracing::Instrument::instrument(
+            run_extract_stage(
+                source_dir,
+                job_dir_archives,
+                output_dir,
+                &mut passwords,
+                config.max_nested_archive_depth,
+            ),
+            tracing::info_span!("extract"),
+        )
+        .await;
+        extracted_archives = processed_archives;
+        if result.status == StageStatus::Failed {
+            pipeline_ok = false;
+            failure_code = extract_failure_code.or(Some(JobFailureCode::ArchiveInvalid));
+        } else if result.status == StageStatus::Success {
+            // Extraction succeeded despite verify/repair failure — recover
+            pipeline_ok = true;
+        }
+        stages.push(result);
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 4: Content check (rustnzb#369)
+    // ------------------------------------------------------------------
+    // PAR2 only proves the files match what the poster hashed. A fake or
+    // broken post can carry a zero-filled video with no container header
+    // and still verify, so check the finished videos before reporting the
+    // job complete; a failure makes the *arr blocklist the release.
+    if pipeline_ok && config.content_check.enabled {
+        let stage = run_content_check_stage(job_dir, config).await;
+        if stage.status == StageStatus::Failed {
+            pipeline_ok = false;
+            failure_code = Some(JobFailureCode::ContentInvalid);
+        }
+        // A skip with nothing to say (no eligible video) is not reported.
+        if stage.status != StageStatus::Skipped || stage.message.is_some() {
+            stages.push(stage);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 5: Cleanup
+    // ------------------------------------------------------------------
+    if pipeline_ok && config.cleanup_after_extract {
+        let cleanup_root = config.output_dir.as_deref().unwrap_or(job_dir);
+        let started = Instant::now();
+        let result = tracing::info_span!("cleanup").in_scope(|| {
+            run_cleanup_stage_with_rules(
+                job_dir,
+                cleanup_root,
+                &extracted_archives,
+                cleanup_patterns,
+                unwanted_extensions,
+                unpack && config.delete_archives,
+            )
+        });
+        record_stage("cleanup", started.elapsed().as_secs_f64());
+        stages.push(result);
+    }
+
+    let error = if pipeline_ok {
+        None
+    } else {
+        // Collect failure messages from stages
+        let msgs: Vec<String> = stages
+            .iter()
+            .filter(|s| s.status == StageStatus::Failed)
+            .filter_map(|s| s.message.clone())
+            .collect();
+        Some(msgs.join("; "))
+    };
+
+    info!(
+        success = pipeline_ok,
+        stages = stages.len(),
+        "Post-processing pipeline finished"
+    );
+
+    PostProcResult {
+        success: pipeline_ok,
+        stages,
+        error,
+        failure_code: if pipeline_ok {
+            None
+        } else {
+            failure_code.or(Some(JobFailureCode::DownloadFailed))
+        },
+        password: passwords.listed_password.map(str::to_string),
+    }
+}
+
+async fn run_par2_stage(
+    job_dir: &Path,
+    config: &PostProcConfig,
+    resources: Option<&Arc<PostProcResourcePool>>,
+    stages: &mut Vec<StageResult>,
+    pipeline_ok: &mut bool,
+    failure_code: &mut Option<JobFailureCode>,
+) {
     // Parse the PAR2 index file and verify all files via MD5 hashing.
     // This is pure Rust — no process spawn, no stdout parsing.
     //
@@ -479,8 +654,8 @@ async fn run_stages(
 
     if par2_files.is_empty() {
         if config.content_articles_failed > 0 {
-            pipeline_ok = false;
-            failure_code = Some(JobFailureCode::ArticlesUnavailable);
+            *pipeline_ok = false;
+            *failure_code = Some(JobFailureCode::ArticlesUnavailable);
             stages.push(StageResult {
                 name: "Verify".to_string(),
                 status: StageStatus::Failed,
@@ -537,8 +712,8 @@ async fn run_stages(
                     "par2.repair_success"
                 });
                 if repair_result.status == StageStatus::Failed {
-                    pipeline_ok = false;
-                    failure_code = Some(JobFailureCode::RepairFailed);
+                    *pipeline_ok = false;
+                    *failure_code = Some(JobFailureCode::RepairFailed);
                 }
                 stages.push(repair_result);
             }
@@ -670,8 +845,8 @@ async fn run_stages(
                                             "Native PAR2 repair complete"
                                         );
                                         if !result.success {
-                                            pipeline_ok = false;
-                                            failure_code = Some(JobFailureCode::RepairFailed);
+                                            *pipeline_ok = false;
+                                            *failure_code = Some(JobFailureCode::RepairFailed);
                                         }
                                         stages.push(StageResult {
                                             name: "Repair".to_string(),
@@ -700,8 +875,8 @@ async fn run_stages(
                                             recovery_set_count,
                                             "Native PAR2 repair failed"
                                         );
-                                        pipeline_ok = false;
-                                        failure_code = Some(JobFailureCode::RepairFailed);
+                                        *pipeline_ok = false;
+                                        *failure_code = Some(JobFailureCode::RepairFailed);
                                         stages.push(StageResult {
                                             name: "Repair".to_string(),
                                             status: StageStatus::Failed,
@@ -719,8 +894,8 @@ async fn run_stages(
                 }
                 Err(e) => {
                     error!(error = %e, "Verify/repair task panicked");
-                    pipeline_ok = false;
-                    failure_code = Some(JobFailureCode::RepairFailed);
+                    *pipeline_ok = false;
+                    *failure_code = Some(JobFailureCode::RepairFailed);
                     stages.push(StageResult {
                         name: "Verify".to_string(),
                         status: StageStatus::Failed,
@@ -730,134 +905,6 @@ async fn run_stages(
                 }
             }
         }
-    }
-
-    let mut passwords =
-        PasswordAttempts::new(config.password.as_deref(), &config.password_candidates);
-    // ------------------------------------------------------------------
-    // Stage 3: Extract
-    // ------------------------------------------------------------------
-    // Extraction is safe only after verification/repair succeeded (or source
-    // content was already known-good). Confirmed unrepaired content damage
-    // must not be mistaken for a successful archive.
-    let should_extract = unpack && pipeline_ok;
-    let mut extracted_archives = Vec::new();
-    if should_extract {
-        let output_dir = config.output_dir.as_deref().unwrap_or(job_dir);
-        // Direct unpack has already extracted the outer archive, but its output
-        // can itself contain archives. Scan that directory so a nested archive
-        // cannot be silently left behind just because direct unpack was used.
-        let source_dir = if config.skip_extract {
-            info!("Outer extraction completed by direct unpack; checking for nested archives");
-            output_dir
-        } else {
-            job_dir
-        };
-        // Direct unpack only handles RAR sets. Any ZIP/7z/TAR posted alongside
-        // them is still in the job directory and must be extracted here, or
-        // cleanup would delete it without its contents ever reaching output.
-        let job_dir_archives: Vec<_> = if config.skip_extract && source_dir != job_dir {
-            find_archives(job_dir)
-                .into_iter()
-                .filter(|(archive_type, _)| *archive_type != ArchiveType::Rar)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let _extract_permit = if let Some(resources) = resources {
-            Some(resources.acquire_extract().await)
-        } else {
-            None
-        };
-        let (result, processed_archives, extract_failure_code) = tracing::Instrument::instrument(
-            run_extract_stage(
-                source_dir,
-                job_dir_archives,
-                output_dir,
-                &mut passwords,
-                config.max_nested_archive_depth,
-            ),
-            tracing::info_span!("extract"),
-        )
-        .await;
-        extracted_archives = processed_archives;
-        if result.status == StageStatus::Failed {
-            pipeline_ok = false;
-            failure_code = extract_failure_code.or(Some(JobFailureCode::ArchiveInvalid));
-        } else if result.status == StageStatus::Success {
-            // Extraction succeeded despite verify/repair failure — recover
-            pipeline_ok = true;
-        }
-        stages.push(result);
-    }
-
-    // ------------------------------------------------------------------
-    // Stage 4: Content check (rustnzb#369)
-    // ------------------------------------------------------------------
-    // PAR2 only proves the files match what the poster hashed. A fake or
-    // broken post can carry a zero-filled video with no container header
-    // and still verify, so check the finished videos before reporting the
-    // job complete; a failure makes the *arr blocklist the release.
-    if pipeline_ok && config.content_check.enabled {
-        let stage = run_content_check_stage(job_dir, config).await;
-        if stage.status == StageStatus::Failed {
-            pipeline_ok = false;
-            failure_code = Some(JobFailureCode::ContentInvalid);
-        }
-        // A skip with nothing to say (no eligible video) is not reported.
-        if stage.status != StageStatus::Skipped || stage.message.is_some() {
-            stages.push(stage);
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Stage 5: Cleanup
-    // ------------------------------------------------------------------
-    if unpack && pipeline_ok && config.cleanup_after_extract {
-        let cleanup_root = config.output_dir.as_deref().unwrap_or(job_dir);
-        let started = Instant::now();
-        let result = tracing::info_span!("cleanup").in_scope(|| {
-            run_cleanup_stage_with_rules(
-                job_dir,
-                cleanup_root,
-                &extracted_archives,
-                cleanup_patterns,
-                unwanted_extensions,
-                config.delete_archives,
-            )
-        });
-        record_stage("cleanup", started.elapsed().as_secs_f64());
-        stages.push(result);
-    }
-
-    let error = if pipeline_ok {
-        None
-    } else {
-        // Collect failure messages from stages
-        let msgs: Vec<String> = stages
-            .iter()
-            .filter(|s| s.status == StageStatus::Failed)
-            .filter_map(|s| s.message.clone())
-            .collect();
-        Some(msgs.join("; "))
-    };
-
-    info!(
-        success = pipeline_ok,
-        stages = stages.len(),
-        "Post-processing pipeline finished"
-    );
-
-    PostProcResult {
-        success: pipeline_ok,
-        stages,
-        error,
-        failure_code: if pipeline_ok {
-            None
-        } else {
-            failure_code.or(Some(JobFailureCode::DownloadFailed))
-        },
-        password: passwords.listed_password.map(str::to_string),
     }
 }
 
@@ -1672,11 +1719,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repair_pipeline_neither_extracts_nor_cleans_up() {
+    async fn repair_pipeline_cleans_par2_without_extracting_or_deleting_archives() {
         let source = tempfile::tempdir().unwrap();
         let output = tempfile::tempdir().unwrap();
         let archive = source.path().join("release.zip");
         write_zip(&archive, &[("payload.txt", b"payload")]);
+        let par2 = source.path().join("release.par2");
+        fs::write(&par2, b"par2 index").unwrap();
 
         let config = PostProcConfig {
             output_dir: Some(output.path().to_path_buf()),
@@ -1686,15 +1735,50 @@ mod tests {
 
         assert!(result.success, "{result:?}");
         assert!(
-            result
-                .stages
-                .iter()
-                .all(|stage| stage.name != "Extract" && stage.name != "Cleanup"),
+            result.stages.iter().all(|stage| stage.name != "Extract"),
+            "{:?}",
+            result.stages
+        );
+        assert!(
+            result.stages.iter().any(|stage| stage.name == "Cleanup"),
             "{:?}",
             result.stages
         );
         assert!(archive.exists());
+        assert!(!par2.exists());
         assert!(!output.path().join("payload.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn unpack_pipeline_skips_par2_verify_and_repair() {
+        let source = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let archive = source.path().join("release.zip");
+        write_zip(&archive, &[("payload.txt", b"unpacked payload")]);
+
+        // Even with failed content articles and no PAR2 files, unpack-only
+        // skips Stage 1 verify/repair and proceeds directly to extraction.
+        let config = PostProcConfig {
+            output_dir: Some(output.path().to_path_buf()),
+            articles_failed: 2,
+            content_articles_failed: 2,
+            ..Default::default()
+        };
+        let result = run_unpack_pipeline(source.path(), &config, None, &[], &[]).await;
+
+        assert!(result.success, "{result:?}");
+        assert!(
+            result
+                .stages
+                .iter()
+                .all(|stage| stage.name != "Verify" && stage.name != "Repair"),
+            "{:?}",
+            result.stages
+        );
+        assert_eq!(
+            fs::read(output.path().join("payload.txt")).unwrap(),
+            b"unpacked payload"
+        );
     }
 
     #[tokio::test]

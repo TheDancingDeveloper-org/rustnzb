@@ -10,6 +10,7 @@ pub fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
         || normalized.starts_with('/')
         || normalized.as_bytes().get(1) == Some(&b':')
         || normalized.chars().any(char::is_control)
+        || normalized.chars().any(is_bidi_or_invisible_control)
     {
         return None;
     }
@@ -39,7 +40,7 @@ pub fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
 /// sequences (family, flag and profession emoji) and by scripts such as
 /// Persian and the Indic scripts, so stripping them would corrupt
 /// legitimate names.
-pub(crate) fn is_bidi_or_invisible_control(ch: char) -> bool {
+pub fn is_bidi_or_invisible_control(ch: char) -> bool {
     matches!(
         ch,
         '\u{202A}'..='\u{202E}'
@@ -175,7 +176,8 @@ pub fn sanitize_job_name(name: &str) -> String {
 /// [`sanitize_job_name`], which would otherwise turn `/` into `_` and keep
 /// the braces in the folder name.
 pub fn split_job_password(name: &str) -> Option<(String, String)> {
-    if name.contains("http://") || name.contains("https://") {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("http://") || lower.contains("https://") {
         return None;
     }
     let name = strip_nzb_extensions(name);
@@ -482,6 +484,9 @@ mod tests {
             }
         }
         assert_eq!(split_job_password("https://host/a{{b}}.nzb"), None);
+        assert_eq!(split_job_password("HTTPS://host/a{{b}}.nzb"), None);
+        assert_eq!(split_job_password("HTTP://host/a/b.nzb"), None);
+        assert_eq!(split_job_password("HtTpS://host/release/pass"), None);
         assert_eq!(
             split_job_password("Show{{}}"),
             Some(("Show".to_string(), String::new()))
@@ -523,5 +528,16 @@ mod tests {
         assert!(safe_component("tv\u{FEFF}").is_none());
         assert!(safe_component("\u{1F468}\u{200D}\u{1F469}").is_some());
         assert!(safe_component("映画").is_some());
+    }
+
+    #[test]
+    fn safe_join_rejects_bidi_and_invisible_controls() {
+        let root = Path::new("/tmp/extract");
+        assert!(safe_join(root, "clip\u{202E}4pm.exe").is_none());
+        assert!(safe_join(root, "sub/\u{2066}file\u{2069}.mkv").is_none());
+        assert!(safe_join(root, "a\u{200B}b.txt").is_none());
+        assert!(safe_join(root, "\u{FEFF}payload.mkv").is_none());
+        assert!(safe_join(root, "sub/\u{1F468}\u{200D}\u{1F469}.mkv").is_some());
+        assert!(safe_join(root, "sub/映画.mkv").is_some());
     }
 }

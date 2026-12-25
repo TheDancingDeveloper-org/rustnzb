@@ -303,7 +303,7 @@ impl Database {
         Ok(count)
     }
 
-    /// Keeps only the newest `keep` headers in the group; returns rows deleted.
+    /// Keeps only the most recently inserted `keep` headers in the group; returns rows deleted.
     pub fn header_prune_group(&self, group_id: i64, keep: usize) -> Result<u64, NzbError> {
         if keep == 0 {
             return Ok(0);
@@ -312,7 +312,7 @@ impl Database {
         let deleted = self.conn.execute(
             "DELETE FROM headers WHERE group_id = ?1 AND id NOT IN (
                  SELECT id FROM headers WHERE group_id = ?1
-                 ORDER BY article_num DESC, id DESC LIMIT ?2
+                 ORDER BY id DESC LIMIT ?2
              )",
             params![group_id, keep],
         )?;
@@ -351,14 +351,12 @@ impl Database {
             |row| row.get(0),
         )?;
 
-        // `MAX(article_num)` makes SQLite take the bare subject/author/date
-        // columns from each thread's newest article; they are used when the
-        // root article itself is not stored.
+        // When the root article itself is not stored, resolve fallback
+        // metadata explicitly from the thread's highest article_num (then id)
+        // rather than relying on bare columns alongside `MAX(date)`.
         let sql = format!(
             "WITH threads AS (
                  SELECT {THREAD_ROOT} AS root,
-                        MAX(article_num) AS newest,
-                        subject, author, date,
                         COUNT(*) AS articles,
                         SUM(read = 0) AS unread,
                         MAX(date) AS last_reply_date
@@ -367,15 +365,19 @@ impl Database {
                   ORDER BY last_reply_date DESC, root
                   LIMIT ?2 OFFSET ?3)
              SELECT t.root,
-                    COALESCE(r.subject, t.subject),
-                    COALESCE(r.author, t.author),
-                    COALESCE(r.date, t.date),
+                    COALESCE(r.subject, f.subject),
+                    COALESCE(r.author, f.author),
+                    COALESCE(r.date, f.date),
                     t.last_reply_date, t.articles, t.unread
                FROM threads t
                LEFT JOIN headers r ON r.id = (
                     SELECT id FROM headers
                      WHERE message_id = t.root AND group_id = ?1
                      ORDER BY id LIMIT 1)
+               LEFT JOIN headers f ON r.id IS NULL AND f.id = (
+                    SELECT id FROM headers
+                     WHERE group_id = ?1 AND {THREAD_ROOT} = t.root
+                     ORDER BY article_num DESC, id DESC LIMIT 1)
               ORDER BY t.last_reply_date DESC, t.root"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -613,6 +615,38 @@ mod tests {
     }
 
     #[test]
+    fn header_prune_group_retains_newer_inserts_across_server_article_spaces() {
+        let db = Database::open_memory().unwrap();
+        let group_id = seeded_group(&db);
+        // Old provider with high article numbers.
+        db.header_insert_batch(
+            group_id,
+            &[
+                entry(50_000_000, "old1@test", ""),
+                entry(50_000_001, "old2@test", ""),
+            ],
+        )
+        .unwrap();
+        // New provider with lower article numbers inserted later.
+        db.header_insert_batch(
+            group_id,
+            &[
+                entry(1_000_000, "new1@test", ""),
+                entry(1_000_001, "new2@test", ""),
+            ],
+        )
+        .unwrap();
+
+        let deleted = db.header_prune_group(group_id, 2).unwrap();
+
+        assert_eq!(deleted, 2);
+        assert!(db.header_get_by_message_id("new1@test").unwrap().is_some());
+        assert!(db.header_get_by_message_id("new2@test").unwrap().is_some());
+        assert!(db.header_get_by_message_id("old1@test").unwrap().is_none());
+        assert!(db.header_get_by_message_id("old2@test").unwrap().is_none());
+    }
+
+    #[test]
     fn header_clear_group_deletes_headers_and_resets_watermark() {
         let db = Database::open_memory().unwrap();
         db.group_upsert_batch(&[("alt.binaries.test".into(), 30, 10)])
@@ -804,5 +838,47 @@ mod tests {
             members,
             [("<c1@test>", 1), ("<c2@test>", 2), ("<r1@test>", 0)]
         );
+    }
+
+    #[test]
+    fn orphan_thread_uses_max_article_num_row_even_when_date_is_older() {
+        let db = Database::open_memory().unwrap();
+        let group_id = seeded_group(&db);
+        db.header_insert_batch(
+            group_id,
+            &[
+                XoverEntry {
+                    article_num: 10,
+                    subject: "Old article with newer date".into(),
+                    from: "author-old".into(),
+                    date: "2026-02-01 00:00:00".into(),
+                    message_id: "<reply-a@test>".into(),
+                    references: "<missing-root@test>".into(),
+                    bytes: 100,
+                    lines: 5,
+                },
+                XoverEntry {
+                    article_num: 20,
+                    subject: "Re: New article with older date".into(),
+                    from: "author-new".into(),
+                    date: "2026-01-01 00:00:00".into(),
+                    message_id: "<reply-b@test>".into(),
+                    references: "<missing-root@test>".into(),
+                    bytes: 100,
+                    lines: 5,
+                },
+            ],
+        )
+        .unwrap();
+
+        let (threads, total) = db.header_list_threads(group_id, 10, 0).unwrap();
+        assert_eq!(total, 1);
+        let thread = &threads[0];
+        assert_eq!(thread.root_message_id, "<missing-root@test>");
+        assert_eq!(thread.subject, "New article with older date");
+        assert_eq!(thread.author, "author-new");
+        assert_eq!(thread.date, "2026-01-01 00:00:00");
+        assert_eq!(thread.last_reply_date, "2026-02-01 00:00:00");
+        assert_eq!(thread.reply_count, 1);
     }
 }
