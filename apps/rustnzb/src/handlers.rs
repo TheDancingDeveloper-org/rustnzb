@@ -66,6 +66,49 @@ fn priority_from_i32(p: i32) -> Priority {
     }
 }
 
+/// Validate and map an integer wire priority (0-3) to [`Priority`].
+fn parse_priority(p: i32) -> Result<Priority, ApiError> {
+    match p {
+        0..=3 => Ok(priority_from_i32(p)),
+        _ => Err(ApiError::bad_request(
+            "Invalid priority value (expected 0-3)",
+        )),
+    }
+}
+
+/// Map JSON parsing/deserialization failures to 400 Bad Request while
+/// preserving protocol and size-limit statuses (such as 415 Unsupported Media
+/// Type and 413 Payload Too Large).
+fn json_rejection_error(rejection: JsonRejection) -> ApiError {
+    let status = match &rejection {
+        JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => {
+            StatusCode::BAD_REQUEST
+        }
+        _ => rejection.status(),
+    };
+    ApiError::from((status, rejection.body_text()))
+}
+
+fn percent_decode_lossy(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let Some(byte) = value
+                .get(index + 1..index + 3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            decoded.push(byte);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy_owned(decoded)
+}
+
 // ---------------------------------------------------------------------------
 // Query parameters
 // ---------------------------------------------------------------------------
@@ -115,11 +158,13 @@ const MAX_HISTORY_DAYS: u32 = 36_500;
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct AddNzbQuery {
-    /// Category to file the job under.
+    /// Category to file the job under (alias: `cat`).
+    #[serde(alias = "cat")]
     pub category: Option<String>,
     /// Priority: 0 low, 1 normal, 2 high, 3 force.
     pub priority: Option<i32>,
-    /// Display name; defaults to the uploaded file's name.
+    /// Display name; defaults to the uploaded file's name (alias: `nzbname`).
+    #[serde(alias = "nzbname")]
     pub name: Option<String>,
 }
 
@@ -327,6 +372,12 @@ pub struct HistoryResponseEntry {
     /// the per-server breakdown.
     pub articles_served: usize,
     pub articles_missing: usize,
+    /// Effective post-processing level that ran (0 = download only, 1 = repair,
+    /// 2 = unpack, 3 = repair + unpack), or null on older rows.
+    pub post_processing: Option<u8>,
+    /// Whether archive volumes were deleted after extraction (false when kept
+    /// via SAB `pp=2`), or null when using the default.
+    pub delete_archives: Option<bool>,
     /// Set when an *arr removed the job through the SABnzbd API and the row
     /// was kept.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -378,6 +429,8 @@ impl From<HistoryEntry> for HistoryResponseEntry {
             average_speed_bps,
             articles_served,
             articles_missing,
+            post_processing: e.post_processing,
+            delete_archives: e.delete_archives,
             client_removal: e.client_removal,
         }
     }
@@ -544,7 +597,7 @@ pub async fn h_queue_list(
 /// A parsed `POST /api/queue/add` multipart body.
 #[derive(Default)]
 struct UploadForm {
-    files: Vec<(String, Vec<u8>)>,
+    files: Vec<(String, tokio::fs::File)>,
     /// The optional archive `password` text field.
     password: Option<String>,
     category: Option<String>,
@@ -564,23 +617,45 @@ impl UploadForm {
 }
 
 /// Read a whole `POST /api/queue/add` body. Parts that carry a file name
-/// (or are named `file`) are NZB uploads; text fields `password`, `category` (alias `cat`), `priority`
-/// and `name` (alias `nzbname`) set job options, in any order relative to
-/// the files. Other text fields are ignored.
+/// (or filename-less parts with unrecognized field names, such as `file` or
+/// `nzb`) are spooled to tempfiles as NZB uploads; text fields `password`,
+/// `category` (alias `cat`), `priority` and `name` (alias `nzbname`) set job
+/// options, in any order relative to the files.
 async fn read_upload(multipart: &mut Multipart) -> Result<UploadForm, ApiError> {
+    use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+
     let mut form = UploadForm::default();
-    while let Some(field) = multipart.next_field().await.map_err(ApiError::from)? {
+    while let Some(mut field) = multipart.next_field().await.map_err(ApiError::from)? {
         let key = field.name().unwrap_or_default().to_string();
-        // A part with a file name is an upload. So is a bare `file` part
-        // (curl's `-F "file=<x.nzb"` sends the contents without a name).
+        let is_option_field = matches!(
+            key.as_str(),
+            "password" | "category" | "cat" | "name" | "nzbname" | "priority"
+        );
+        // A part with a file name is an upload. So is a filename-less part
+        // with an unrecognized field name (e.g. curl's `-F "file=<x.nzb"` or
+        // `-F "nzb=<x.nzb"`).
         let file_name = match field.file_name() {
             Some(file_name) => Some(file_name.to_string()),
-            None if key == "file" => Some("unknown.nzb".to_string()),
+            None if !is_option_field => Some("unknown.nzb".to_string()),
             None => None,
         };
         if let Some(file_name) = file_name {
-            let data = field.bytes().await.map_err(ApiError::from)?;
-            form.files.push((file_name, data.to_vec()));
+            let std_file = tempfile::tempfile().map_err(|e| {
+                ApiError::from(anyhow::anyhow!("Failed to create upload tempfile: {e}"))
+            })?;
+            let mut file = tokio::fs::File::from_std(std_file);
+            while let Some(chunk) = field.chunk().await.map_err(ApiError::from)? {
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| ApiError::from(anyhow::anyhow!("Failed to spool upload: {e}")))?;
+            }
+            file.flush()
+                .await
+                .map_err(|e| ApiError::from(anyhow::anyhow!("Failed to flush upload: {e}")))?;
+            file.seek(std::io::SeekFrom::Start(0))
+                .await
+                .map_err(|e| ApiError::from(anyhow::anyhow!("Failed to rewind upload: {e}")))?;
+            form.files.push((file_name, file));
             continue;
         }
         let text = field.text().await.map_err(ApiError::from)?;
@@ -589,11 +664,12 @@ async fn read_upload(multipart: &mut Multipart) -> Result<UploadForm, ApiError> 
             "category" | "cat" => form.category = Some(text),
             "name" | "nzbname" => form.name = Some(text),
             "priority" => {
-                form.priority = Some(
-                    text.trim()
-                        .parse()
-                        .map_err(|_| ApiError::bad_request("priority must be an integer"))?,
-                )
+                let prio: i32 = text
+                    .trim()
+                    .parse()
+                    .map_err(|_| ApiError::bad_request("priority must be an integer"))?;
+                parse_priority(prio)?;
+                form.priority = Some(prio);
             }
             _ => {}
         }
@@ -673,7 +749,7 @@ fn enqueue_nzb(
         job.category = cat.clone();
     }
     if let Some(prio) = q.priority {
-        job.priority = priority_from_i32(prio);
+        job.priority = parse_priority(prio)?;
     }
 
     let qm = &state.queue_manager;
@@ -731,14 +807,20 @@ pub async fn h_queue_add(
 ) -> Result<impl IntoResponse, ApiError> {
     let idempotency_key = IdempotencyKey::from_headers(&headers)?;
     let mut nzo_ids = Vec::new();
+    let form = read_upload(&mut multipart).await?;
+    let q = form.options(&q);
     if let Some(idempotency_key) = idempotency_key.as_ref() {
         // A keyed admission binds exactly one payload, so the request must carry
         // exactly one NZB — a multi-NZB upload has no single job to replay.
-        let form = read_upload(&mut multipart).await?;
-        let q = form.options(&q);
         let mut uploaded_nzbs = Vec::new();
-        for (file_name, data) in &form.files {
-            uploaded_nzbs.extend(extract_nzbs(file_name, data).map_err(bad_upload)?);
+        for (file_name, mut file) in form.files {
+            let mut data = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut file, &mut data)
+                .await
+                .map_err(|e| {
+                    ApiError::from(anyhow::anyhow!("Failed to read spooled upload: {e}"))
+                })?;
+            uploaded_nzbs.extend(extract_nzbs(&file_name, &data).map_err(bad_upload)?);
         }
         if uploaded_nzbs.len() != 1 {
             return Err(ApiError::bad_request(
@@ -755,11 +837,15 @@ pub async fn h_queue_add(
             Some(idempotency_key),
         )?);
     } else {
-        let form = read_upload(&mut multipart).await?;
-        let q = form.options(&q);
-        for (file_name, data) in &form.files {
+        for (file_name, mut file) in form.files {
+            let mut data = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut file, &mut data)
+                .await
+                .map_err(|e| {
+                    ApiError::from(anyhow::anyhow!("Failed to read spooled upload: {e}"))
+                })?;
             // Extract NZBs (handles zip/gz/bz2 archives or plain .nzb)
-            for (nzb_name, nzb_data) in extract_nzbs(file_name, data).map_err(bad_upload)? {
+            for (nzb_name, nzb_data) in extract_nzbs(&file_name, &data).map_err(bad_upload)? {
                 nzo_ids.push(enqueue_nzb(
                     &state,
                     &q,
@@ -946,15 +1032,15 @@ pub async fn h_queue_add_url(
 
     let data = read_response_bytes_limited(response, MAX_FETCH_BODY_BYTES).await?;
 
-    // Derive file name from URL path for archive extraction and job naming.
-    let file_name = body
+    // Derive file name from the parsed URL path, percent-decoding it before
+    // archive extraction and inline password scanning.
+    let file_name = fetch_plan
         .url
-        .rsplit('/')
-        .next()
-        .and_then(|s| s.split('?').next())
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
         .filter(|s| !s.is_empty())
-        .unwrap_or("download.nzb")
-        .to_string();
+        .map(percent_decode_lossy)
+        .unwrap_or_else(|| "download.nzb".to_string());
 
     let q = AddNzbQuery {
         name: body.name,
@@ -2161,7 +2247,7 @@ pub async fn h_config_patch(
     if state.config_managed() {
         return Err(ApiError::conflict("managed"));
     }
-    let Json(body) = body.map_err(|_| ApiError::bad_request("invalid JSON body"))?;
+    let Json(body) = body.map_err(json_rejection_error)?;
     let if_match = headers
         .get(header::IF_MATCH)
         .and_then(|value| value.to_str().ok())
@@ -3669,8 +3755,7 @@ pub async fn h_schedule_update(
     State(state): State<Arc<AppState>>,
     body: Result<Json<ScheduleUpdate>, JsonRejection>,
 ) -> Result<Json<ScheduleResponse>, ApiError> {
-    let Json(body) =
-        body.map_err(|rejection| ApiError::from((StatusCode::BAD_REQUEST, rejection.body_text())))?;
+    let Json(body) = body.map_err(json_rejection_error)?;
 
     let mut seen = std::collections::HashSet::new();
     for (i, rule) in body.rules.iter().enumerate() {
@@ -5050,18 +5135,14 @@ fn bind_is_loopback(addr: &str) -> bool {
 )]
 pub async fn h_general_update(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    extensions: http::Extensions,
     method: Option<Extension<AuthMethod>>,
-    request: Request,
+    body: Result<Json<UpdateGeneralBody>, JsonRejection>,
 ) -> Result<Json<GeneralUpdateResponse>, ApiError> {
-    let (parts, body_stream) = request.into_parts();
-    let headers = parts.headers;
-    let bytes = axum::body::to_bytes(body_stream, 1024 * 1024)
-        .await
-        .map_err(|_| ApiError::bad_request("request body could not be read"))?;
-    // Map extractor failures (unknown field, wrong type) to a 400 that names
-    // the offending field, instead of axum's plain-text 422.
-    let Json(body) = Json::<UpdateGeneralBody>::from_bytes(&bytes)
-        .map_err(|rejection| ApiError::from((StatusCode::BAD_REQUEST, rejection.body_text())))?;
+    // Map extractor data/syntax failures (unknown field, wrong type) to a 400
+    // that names the offending field, while preserving 413/415 rejections.
+    let Json(body) = body.map_err(json_rejection_error)?;
     validate_general_update(&body)?;
     if nzb_web::auth_class::general_update_sensitive_fields(|field| match field {
         "data_dir" => body.data_dir.is_some(),
@@ -5078,7 +5159,7 @@ pub async fn h_general_update(
         ensure_step_up(
             &state,
             &headers,
-            Some(&parts.extensions),
+            Some(&extensions),
             method.map(|Extension(m)| m),
         )
         .await?;
@@ -5753,33 +5834,55 @@ pub async fn h_queue_bulk_action(
     let mut failures = Vec::new();
 
     for id in &body.ids {
-        let result = match body.action.as_str() {
-            "pause" => qm.pause_job(id),
-            "resume" => qm.resume_job(id),
-            // `remove_job` is idempotent and returns Ok for an unknown id;
-            // a bulk request must report that id as failed.
-            "delete" if !qm.contains_job(id) => {
-                Err(nzb_web::nzb_core::NzbError::JobNotFound(id.clone()))
+        let result: Result<(), ApiError> = match body.action.as_str() {
+            "pause" => qm.pause_job(id).map_err(ApiError::from),
+            "resume" => {
+                if qm.is_paused() {
+                    Err(ApiError::conflict(
+                        "Cannot resume an individual job while downloads are globally paused",
+                    ))
+                } else {
+                    qm.resume_job(id).map_err(|err| match err {
+                        NzbError::Other(msg) if msg.contains("globally paused") => {
+                            ApiError::conflict(msg)
+                        }
+                        other => ApiError::from(other),
+                    })
+                }
             }
-            "delete" => qm.remove_job(id),
-            "priority" => {
-                let p = body.value.as_ref().and_then(|v| v.as_i64()).unwrap_or(1) as i32;
-                qm.set_job_priority(id, priority_from_i32(p))
-            }
-            "category" => {
-                let cat = body.value.as_ref().and_then(|v| v.as_str()).unwrap_or("");
-                qm.change_job_category(id, cat)
-            }
-            _ => Err(nzb_web::nzb_core::NzbError::Other(format!(
-                "Unknown action: {}",
-                body.action
+            "delete" => qm.remove_existing_job(id).map_err(ApiError::from),
+            "priority" => match body.value.as_ref() {
+                None => qm
+                    .set_job_priority(id, Priority::Normal)
+                    .map_err(ApiError::from),
+                Some(v) => match v.as_i64().and_then(|n| i32::try_from(n).ok()) {
+                    Some(p) => match parse_priority(p) {
+                        Ok(priority) => qm.set_job_priority(id, priority).map_err(ApiError::from),
+                        Err(err) => Err(err),
+                    },
+                    None => Err(ApiError::bad_request(
+                        "Invalid priority value (expected 0-3)",
+                    )),
+                },
+            },
+            "category" => match body.value.as_ref().and_then(|v| v.as_str()) {
+                Some(cat) if nzb_web::nzb_core::path::safe_component(cat).is_some() => {
+                    qm.change_job_category(id, cat).map_err(ApiError::from)
+                }
+                _ => Err(ApiError::bad_request(
+                    "category must be a single safe path component",
+                )),
+            },
+            _ => Err(ApiError::from((
+                StatusCode::BAD_REQUEST,
+                format!("Unknown action: {}", body.action),
             ))),
         };
         match result {
-            Ok(_) => succeeded += 1,
+            Ok(()) => succeeded += 1,
             Err(error) => failures.push(BulkActionFailure {
                 id: id.clone(),
-                error: ApiError::from(error),
+                error,
             }),
         }
     }
@@ -5887,29 +5990,38 @@ pub async fn h_import_sabnzbd_api(
 
     // SABnzbd exposes its API at /api (default) or /sabnzbd/api (when configured
     // with a URL base prefix). Try /api first, fall back to /sabnzbd/api.
+    // Keep the API key out of the endpoint string so error messages never leak
+    // credentials.
+    let mut clean_base = fetch_plan.url.clone();
+    clean_base.set_query(None);
+    clean_base.set_fragment(None);
+    let clean_base = clean_base.as_str().trim_end_matches('/');
     let candidates = [
-        format!(
-            "{}/api?mode=get_config&output=json&apikey={}",
-            base_url, req.api_key
-        ),
-        format!(
-            "{}/sabnzbd/api?mode=get_config&output=json&apikey={}",
-            base_url, req.api_key
-        ),
+        format!("{clean_base}/api"),
+        format!("{clean_base}/sabnzbd/api"),
     ];
 
     let mut last_err = String::new();
-    for url in &candidates {
-        let resp = match client.get(url).send().await {
+    for endpoint in &candidates {
+        let resp = match client
+            .get(endpoint)
+            .query(&[
+                ("mode", "get_config"),
+                ("output", "json"),
+                ("apikey", req.api_key.as_str()),
+            ])
+            .send()
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
-                last_err = format!("Failed to connect to SABnzbd: {e}");
+                last_err = format!("Failed to connect to SABnzbd: {}", e.without_url());
                 continue;
             }
         };
 
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            last_err = format!("SABnzbd API not found at {url}");
+            last_err = format!("SABnzbd API not found at {endpoint}");
             continue;
         }
 
@@ -6601,5 +6713,79 @@ mod tests {
             let err = super::validate_rule_feed_names(invalid).expect_err("should reject");
             assert_eq!(err.status(), super::StatusCode::BAD_REQUEST);
         }
+    }
+
+    #[test]
+    fn add_nzb_query_accepts_cat_and_nzbname_aliases() {
+        let q: super::AddNzbQuery = serde_json::from_value(serde_json::json!({
+            "cat": "tv",
+            "nzbname": "Chosen",
+            "priority": 2,
+        }))
+        .expect("deserialize aliases");
+        assert_eq!(q.category.as_deref(), Some("tv"));
+        assert_eq!(q.name.as_deref(), Some("Chosen"));
+        assert_eq!(q.priority, Some(2));
+    }
+
+    #[test]
+    fn parse_priority_validates_bounds() {
+        use http::StatusCode;
+        use nzb_web::nzb_core::models::Priority;
+
+        assert_eq!(super::parse_priority(0).unwrap(), Priority::Low);
+        assert_eq!(super::parse_priority(1).unwrap(), Priority::Normal);
+        assert_eq!(super::parse_priority(2).unwrap(), Priority::High);
+        assert_eq!(super::parse_priority(3).unwrap(), Priority::Force);
+        assert_eq!(
+            super::parse_priority(-1).unwrap_err().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            super::parse_priority(4).unwrap_err().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn percent_decode_lossy_decodes_inline_password_markers() {
+        let decoded = super::percent_decode_lossy("Show%7B%7Bpw%7D%7D.nzb");
+        assert_eq!(decoded, "Show{{pw}}.nzb");
+        let (name, pw) = super::take_inline_password(&decoded);
+        assert_eq!(name, "Show");
+        assert_eq!(pw.as_deref(), Some("pw"));
+    }
+
+    #[test]
+    fn history_response_entry_copies_post_processing_and_delete_archives() {
+        use nzb_web::nzb_core::models::{HistoryEntry, JobStatus};
+
+        let now = chrono::Utc::now();
+        let entry = HistoryEntry {
+            client_removal: None,
+            id: "h1".into(),
+            name: "Show".into(),
+            category: "tv".into(),
+            status: JobStatus::Completed,
+            total_bytes: 100,
+            downloaded_bytes: 100,
+            added_at: now,
+            completed_at: now,
+            download_time_secs: Some(1.0),
+            output_dir: std::path::PathBuf::from("/tmp/out"),
+            stages: Vec::new(),
+            error_message: None,
+            failure_code: None,
+            post_processing: Some(3),
+            delete_archives: Some(false),
+            server_stats: Vec::new(),
+            nzb_data: None,
+            retry_data: None,
+            par2_volumes_fetched: None,
+            par2_volumes_available: None,
+        };
+        let resp = super::HistoryResponseEntry::from(entry);
+        assert_eq!(resp.post_processing, Some(3));
+        assert_eq!(resp.delete_archives, Some(false));
     }
 }

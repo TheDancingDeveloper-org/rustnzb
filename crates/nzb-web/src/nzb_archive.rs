@@ -63,7 +63,12 @@ fn extract_nzbs_bounded(
                 .by_index(i)
                 .map_err(|e| anyhow::anyhow!("Zip entry error: {e}"))?;
             let entry_name = entry.name()?.into_owned();
-            if entry_name.to_lowercase().ends_with(".nzb") {
+            let base_name = entry_name
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&entry_name)
+                .to_string();
+            if base_name.to_lowercase().ends_with(".nzb") {
                 if nzbs.len() >= MAX_ZIP_NZB_ENTRIES {
                     anyhow::bail!("Zip archive '{file_name}' contains too many NZB files");
                 }
@@ -94,7 +99,7 @@ fn extract_nzbs_bounded(
                         MAX_NZB_DECOMPRESSED_BYTES / 1024 / 1024
                     );
                 }
-                nzbs.push((entry_name, buf));
+                nzbs.push((base_name, buf));
             }
         }
         if nzbs.is_empty() {
@@ -223,6 +228,19 @@ mod tests {
         assert_eq!(nzbs.len(), 1);
         assert_eq!(nzbs[0].0, "sample.nzb");
         assert_eq!(nzbs[0].1, br#"<nzb><file subject="ok" /></nzb>"#);
+    }
+
+    #[test]
+    fn extract_nzbs_strips_zip_directory_prefixes() {
+        let body = br#"<nzb><file subject="ok" /></nzb>"#;
+        let zip = build_zip(&[
+            ("season/show.nzb", body.as_slice()),
+            ("nested\\folder\\episode{{pw}}.nzb", body.as_slice()),
+        ]);
+        let nzbs = extract_nzbs("bundle.zip", &zip).unwrap();
+        assert_eq!(nzbs.len(), 2);
+        assert_eq!(nzbs[0].0, "show.nzb");
+        assert_eq!(nzbs[1].0, "episode{{pw}}.nzb");
     }
 
     #[test]
