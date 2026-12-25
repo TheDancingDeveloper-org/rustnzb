@@ -348,15 +348,23 @@ struct SegmentBuilder {
     message_id: String,
 }
 
-/// Sanitize a filename by removing/replacing characters that are unsafe on
-/// common filesystems (Windows NTFS, Linux ext4, macOS HFS+).
+/// Sanitize a filename by keeping only its last path component and removing
+/// characters that are unsafe on common filesystems (Windows NTFS, Linux ext4,
+/// macOS HFS+).
 fn sanitize_filename(name: &str) -> String {
     // Normalize to NFC first — filenames from NZB subjects may arrive in
     // decomposed (NFD) form, causing duplicate files or lookup failures
     // across platforms (macOS HFS+/APFS uses NFD internally).
     let normalized: String = name.nfc().collect();
-    let mut out = String::with_capacity(normalized.len());
-    for ch in normalized.chars() {
+    // Keep only the last non-empty path component across both `/` and `\` so
+    // crafted NZB subjects like `../../escaped.txt` or `/etc/cron.d/pwn`
+    // cannot escape the job's work directory.
+    let last_component = normalized
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+        .unwrap_or("");
+    let mut out = String::with_capacity(last_component.len());
+    for ch in last_component.chars() {
         match ch {
             // Illegal on Windows / problematic everywhere
             '<' | '>' | ':' | '"' | '|' | '?' | '*' => {}
@@ -365,15 +373,15 @@ fn sanitize_filename(name: &str) -> String {
             // Bidi overrides/isolates/marks and zero-width spaces enable
             // RTL-override filename spoofing; ZWJ/ZWNJ are kept.
             c if crate::path::is_bidi_or_invisible_control(c) => {}
-            // Backslash → forward slash is also risky; strip it
-            '\\' => {}
             _ => out.push(ch),
         }
     }
-    // Trim leading/trailing whitespace and dots (Windows rejects trailing dots)
+    // Trim leading/trailing whitespace and trailing dots (Windows rejects
+    // trailing dots, and trimming trailing dots also turns `.` and `..` into
+    // empty strings).
     let trimmed = out.trim().trim_end_matches('.');
-    if trimmed.is_empty() {
-        // Extremely unlikely, but don't return an empty filename
+    if trimmed.is_empty() || crate::path::safe_component(trimmed).is_none() {
+        // Extremely unlikely, but don't return an empty or unsafe filename
         return "unnamed".to_string();
     }
     trimmed.to_string()
@@ -1073,6 +1081,58 @@ mod tests {
     fn test_sanitize_empty_returns_unnamed() {
         assert_eq!(sanitize_filename(""), "unnamed");
         assert_eq!(sanitize_filename("<>:"), "unnamed");
+    }
+
+    #[test]
+    fn test_sanitize_strips_path_traversal_and_keeps_last_component() {
+        assert_eq!(sanitize_filename("../../escaped.txt"), "escaped.txt");
+        assert_eq!(sanitize_filename("/some/absolute/path/abs.txt"), "abs.txt");
+        assert_eq!(sanitize_filename(r"..\..\windows\evil.txt"), "evil.txt");
+        assert_eq!(sanitize_filename(r"C:\Users\victim\evil.txt"), "evil.txt");
+        assert_eq!(sanitize_filename("folder/sub/"), "sub");
+        for degenerate in [".", "..", "../../..", "/", "\\", "dir/.."] {
+            assert_eq!(sanitize_filename(degenerate), "unnamed", "{degenerate}");
+        }
+        for input in [
+            "../../escaped.txt",
+            "/some/absolute/path/abs.txt",
+            r"C:\Users\victim\evil.txt",
+            "dir/..",
+            "...",
+        ] {
+            let cleaned = sanitize_filename(input);
+            assert!(
+                crate::path::safe_component(&cleaned).is_some(),
+                "sanitize_filename({input:?}) = {cleaned:?} must be a safe component"
+            );
+            assert!(
+                crate::path::safe_join(Path::new("/work"), &cleaned).is_some(),
+                "sanitize_filename({input:?}) = {cleaned:?} must safe_join"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_nzb_strips_traversal_and_absolute_paths_in_subjects() {
+        let nzb_data = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@x.com" date="100" subject="&quot;../../escaped.txt&quot; yEnc (1/1)">
+    <groups><group>alt.test</group></groups>
+    <segments>
+      <segment number="1" bytes="10">seg1@x</segment>
+    </segments>
+  </file>
+  <file poster="p@x.com" date="100" subject="&quot;/some/absolute/path/abs.txt&quot; yEnc (1/1)">
+    <groups><group>alt.test</group></groups>
+    <segments>
+      <segment number="1" bytes="10">seg2@x</segment>
+    </segments>
+  </file>
+</nzb>"#;
+
+        let job = parse_nzb("traversal_test", nzb_data).unwrap();
+        assert_eq!(job.files[0].filename, "escaped.txt");
+        assert_eq!(job.files[1].filename, "abs.txt");
     }
 
     // -----------------------------------------------------------------------
