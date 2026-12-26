@@ -13,6 +13,24 @@ also carries generated release notes with the merged pull requests.
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-12-26
+
+### Security
+
+- **nzb:** prevented crafted NZB file subjects containing path traversal (`..`) or absolute paths from writing outside a job's work directory, and added `safe_join` checks when registering, renaming, tracking, and inspecting downloaded files (reported by xbmc4lyfe) ([#381](https://github.com/TheDancingDeveloper-org/rustnzb/pull/381), [`f84e2cd`](https://github.com/TheDancingDeveloper-org/rustnzb/commit/f84e2cd2972df962a3be1abdb64588d1cc955f50)).
+- **postproc:** sanitized yEnc filenames during deobfuscation and rejected bidi and invisible control characters in archive output paths and externally extracted filenames ([#383](https://github.com/TheDancingDeveloper-org/rustnzb/pull/383), [`4b7b68b`](https://github.com/TheDancingDeveloper-org/rustnzb/commit/4b7b68b9d86415fea032a015c330bd5ca1ba5182)).
+- **frontend:** redacted `apikey` query parameters from setup import error messages in the welcome wizard ([#382](https://github.com/TheDancingDeveloper-org/rustnzb/pull/382), [`fd7f677`](https://github.com/TheDancingDeveloper-org/rustnzb/commit/fd7f677861a6c5ea1588d9fec088a9cf57451be8)).
+
+### Fixed
+
+- **api:** validated priorities on native API `/api/queue/add`, `/api/queue/add-url`, `/api/queue/bulk`, `/api/history`, `/api/config/*`, newsgroup listing, and SABnzbd import endpoints; accepted `cat`/`nzbname` query aliases, spooled multipart uploads to tempfiles, ignored unknown text fields in multipart uploads (returning `400` when no file is uploaded), stripped ZIP directory prefixes and percent-decoded URL filenames before inline password parsing, preserved `413`/`415` JSON rejection statuses, exposed persisted post-processing options in history, avoided leaking SABnzbd API keys in import errors, released browse permits before header pruning, and documented listing limit caps in OpenAPI ([#385](https://github.com/TheDancingDeveloper-org/rustnzb/pull/385), [`de60169`](https://github.com/TheDancingDeveloper-org/rustnzb/commit/de60169791c6186cf7875cc82679ed7f9bb37b79), [`fc4d8c6`](https://github.com/TheDancingDeveloper-org/rustnzb/commit/fc4d8c635587a532c124591b3a94f9838d29dd6e)).
+- **sab:** fixed SABnzbd compatibility endpoints (`mode=retry_all`, `mode=switch`, `mode=warnings`, `mode=addurl`, `mode=queue` POST form sort, and `unpackopts`/`pp` reporting) to remove retried history rows cleanly off the async runtime, preserve unrelated queue order and exclude terminal jobs during ID switches, include `origin` on warnings, forward POST form `sort`/`dir`, scan extracted archive member passwords under name overrides, and report archive-deleting native level-2 jobs as SAB level 3 ([#385](https://github.com/TheDancingDeveloper-org/rustnzb/pull/385), [`de60169`](https://github.com/TheDancingDeveloper-org/rustnzb/commit/de60169791c6186cf7875cc82679ed7f9bb37b79)).
+- **core:** `header_list_threads` now selects orphan thread fallback metadata explicitly from the highest `article_num` row rather than relying on SQLite bare columns alongside `MAX(date)`, and `header_prune_group` now prunes by insertion order (`id DESC`) so switching browse servers does not discard newly fetched headers across incompatible article-number spaces ([#383](https://github.com/TheDancingDeveloper-org/rustnzb/pull/383), [`4b7b68b`](https://github.com/TheDancingDeveloper-org/rustnzb/commit/4b7b68b9d86415fea032a015c330bd5ca1ba5182)).
+- **postproc:** repair-only (`pp=1`) post-processing now removes PAR2 files while retaining archives, unpack-only (`pp=2`) skips PAR2 verification and repair, RAR extraction fallback prefers plugin-capable `7z` over standalone `7zz` when `unrar` is unavailable (keeping `7zz` preferred for 7z/ZIP), and inline job-password parsing matches `http://` and `https://` URL schemes case-insensitively ([#383](https://github.com/TheDancingDeveloper-org/rustnzb/pull/383), [`4b7b68b`](https://github.com/TheDancingDeveloper-org/rustnzb/commit/4b7b68b9d86415fea032a015c330bd5ca1ba5182)).
+- **queue:** fixed per-server statistics snapshots so concurrent job completions cannot be undercounted and dormant paused or queued jobs are no longer rebucketed into today's totals; preserved the queue row and skipped history log writes when `move_to_history`'s atomic transaction fails; improved graceful shutdown and startup checkpoint restore; updated `pp=0`/`pp=1` delivery, hook ordering, and empty-output failure handling; froze captured post-processing levels during runs; preserved `post_processing` and `delete_archives` on history retries; prevented scheduler preemption from reporting as manual pause; excluded invalid category output overrides from disk-guard paths; and serialized HTTP `413 Payload Too Large` errors as `payload_too_large` ([#384](https://github.com/TheDancingDeveloper-org/rustnzb/pull/384), [`0028e48`](https://github.com/TheDancingDeveloper-org/rustnzb/commit/0028e48a91c1848013ecbb01238b7a202dd53e58)).
+- **rss:** rejected blank or comma-containing feed names in RSS rule validation, returned `409 Conflict` when renaming an RSS feed onto an existing name, and keyed RSS schedule tracking by `(name, url)` ([#384](https://github.com/TheDancingDeveloper-org/rustnzb/pull/384), [`0028e48`](https://github.com/TheDancingDeveloper-org/rustnzb/commit/0028e48a91c1848013ecbb01238b7a202dd53e58)).
+- **frontend:** prevented out-of-order live log polls from resetting the view, kept History "Clear all" available when filters match zero rows and stabilized CSV export pagination, fixed Usenet Groups pagination and in-place "Mark read", enforced the 1–100 concurrent jobs limit in Settings, and surfaced error toasts for unhandled 401 errors ([#382](https://github.com/TheDancingDeveloper-org/rustnzb/pull/382), [`fd7f677`](https://github.com/TheDancingDeveloper-org/rustnzb/commit/fd7f677861a6c5ea1588d9fec088a9cf57451be8)).
+
 ## [1.8.1] - 2026-12-24
 
 ### Fixed
@@ -403,7 +421,8 @@ Tagged on the same commit as 1.5.0-beta.1, with no further changes.
 Releases before 1.5.0 (1.0.0 to 1.4.7) are described on the
 [GitHub Releases page](https://github.com/TheDancingDeveloper-org/rustnzb/releases).
 
-[Unreleased]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.8.1...HEAD
+[Unreleased]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.8.2...HEAD
+[1.8.2]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.8.0-beta.1...v1.8.0
 [1.8.0-beta.1]: https://github.com/TheDancingDeveloper-org/rustnzb/compare/v1.7.1...v1.8.0-beta.1
