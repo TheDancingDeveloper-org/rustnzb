@@ -6,10 +6,11 @@ uses [Semantic Versioning](https://semver.org/). Pre-releases
 (`-beta.N`) are soak builds published to the `:beta` image tag; see
 [docs/RELEASING.md](docs/RELEASING.md).
 
-Entries are generated from the conventional-commit subjects between tags
-(`feat` → Added, `fix` → Fixed, `perf` → Performance, `docs` →
-Documentation). Test, CI and chore commits are left out. Each GitHub release
-also carries generated release notes with the merged pull requests.
+Entries are assembled by the release pull request from the fragments in
+[`changes/`](changes/README.md). A change that landed without a fragment is
+taken from its conventional-commit subject (`feat` → Added, `fix` → Fixed,
+`perf` → Performance, `docs` → Documentation); test, CI and chore commits are
+left out. Each entry links its pull request and commits.
 
 ## [Unreleased]
 
