@@ -110,6 +110,13 @@ GitHub generates release notes from the tagged history, unless the tag has a
 checked-in `docs/releases/<tag>.md`; that file is then used verbatim as the
 release body. Review the notes before publishing.
 
+Check in a notes file for every tag you push, in the release pull request.
+Each entry in it, and in the `CHANGELOG.md` section it is built from, links the
+pull request and the commits that made the change, as full URLs;
+[`docs/releases/v1.8.2.md`](releases/v1.8.2.md) is the model. A stable release
+created by the promotion workflow gets GitHub-generated notes even when a
+notes file exists; edit the release body afterwards if the file should be used.
+
 ## AppImage and macOS dmg
 
 Both workflows wrap the Linux tarballs' binaries in
