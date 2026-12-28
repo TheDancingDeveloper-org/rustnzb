@@ -16,7 +16,7 @@ and run it all again.
 | `workflow_dispatch` | everything | both languages | — | — |
 
 Two workflows also run outside a merge: `release-dry-run.yml` on a PR that
-touches the release tooling and the packaging paths, nightly on `main` (see below), and
+touches the release tooling and the packaging paths, or on demand (see below), and
 `quality-schedule.yml` on its own schedule.
 
 `ci-images.yml` is `workflow_dispatch` only: it wraps `ci/tasks/build-ci-images` to
@@ -108,8 +108,10 @@ unnoticed in the queue run that merged the v1.8.0 release.
 
 `.github/workflows/release-dry-run.yml` exercises the packaging path without
 publishing anything. It runs on a PR that changes `.github/workflows/release*.yml`,
-`ci/tasks/**`, `packaging/**` or `installer/**`, nightly on `main`, and on
-`workflow_dispatch`.
+`ci/tasks/**`, `packaging/**`, `installer/**`, `Dockerfile*` or
+`ci/images.lock`, and on `workflow_dispatch`. There is no schedule: the nightly
+run was removed in #367. Dispatch it on `main` before cutting a tag when the
+release path changed since the last tag.
 
 It mirrors the `release-assets` job in `release.yml`: the same pinned
 `CROSS_IMAGE`, the same `ci/tasks` build sequence (frontend, Linux, arm64,
