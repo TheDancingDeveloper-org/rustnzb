@@ -76,6 +76,9 @@ body. Do not present unverified AI output as tested or production-ready.
 
 - Branch from current `main` and keep each pull request focused.
 - Add or update tests for behavior changes.
+- For a user-visible change, add a changelog fragment under
+  [`changes/`](changes/README.md). Do not edit `CHANGELOG.md`; the release
+  pull request assembles the fragments.
 - Run the relevant Rust and frontend checks above before requesting review.
 - Describe user-visible behavior, compatibility implications, and test
   coverage in the pull request.
