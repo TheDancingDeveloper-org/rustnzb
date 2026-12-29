@@ -24,6 +24,12 @@ async fn read_line(reader: &mut BufReader<TcpStream>) -> String {
     line
 }
 
+/// The numeric status code that starts a response line, or 0 if there is none.
+/// Assertions compare this instead of printing what came off the socket.
+fn status(line: &str) -> u16 {
+    line.get(..3).and_then(|c| c.parse().ok()).unwrap_or(0)
+}
+
 async fn auth_anon(reader: &mut BufReader<TcpStream>) {
     reader
         .get_mut()
@@ -86,7 +92,7 @@ async fn silent_close_mid_session() {
 
     let mut reader = connect(&server).await;
     let banner = read_line(&mut reader).await;
-    assert!(banner.starts_with("200"), "unexpected banner: {banner:?}");
+    assert_eq!(status(&banner), 200);
 
     // Send a command that would normally produce a long response.
     reader
@@ -101,11 +107,7 @@ async fn silent_close_mid_session() {
 
     // Total bytes received (banner + rest) should not exceed the limit.
     let total = banner.len() + rest.len();
-    assert!(
-        total <= 30,
-        "expected ≤30 bytes total, got {total}: banner={banner:?} rest={:?}",
-        String::from_utf8_lossy(&rest)
-    );
+    assert!(total <= 30, "expected ≤30 bytes total, got {total}");
 }
 
 // ---------------------------------------------------------------------------
@@ -140,10 +142,8 @@ async fn hang_after_command_stops_responding() {
 
     // Reading should time out because the server never responds.
     let result = timeout(Duration::from_millis(500), read_line(&mut reader)).await;
-    assert!(
-        result.is_err() || result.as_ref().unwrap().is_empty(),
-        "expected hang (timeout or empty), got: {result:?}"
-    );
+    let received = result.map_or(0, |line| line.len());
+    assert_eq!(received, 0, "expected hang (timeout or empty)");
 }
 
 #[tokio::test]
@@ -156,7 +156,7 @@ async fn hang_does_not_affect_pre_hang_commands() {
 
     let mut reader = connect(&server).await;
     let banner = read_line(&mut reader).await;
-    assert!(banner.starts_with("200"));
+    assert_eq!(status(&banner), 200);
 
     // AUTHINFO is not the hang verb, should respond normally.
     reader
@@ -165,7 +165,7 @@ async fn hang_does_not_affect_pre_hang_commands() {
         .await
         .unwrap();
     let resp = read_line(&mut reader).await;
-    assert!(resp.starts_with("381"), "expected 381, got {resp:?}");
+    assert_eq!(status(&resp), 381);
 }
 
 // ---------------------------------------------------------------------------
@@ -190,7 +190,7 @@ async fn close_after_n_commands_drops_socket() {
         .await
         .unwrap();
     let r1 = read_line(&mut reader).await;
-    assert!(r1.starts_with("381"), "cmd 1: {r1:?}");
+    assert_eq!(status(&r1), 381);
 
     // Command 2: should succeed, then server closes.
     reader
@@ -199,12 +199,12 @@ async fn close_after_n_commands_drops_socket() {
         .await
         .unwrap();
     let r2 = read_line(&mut reader).await;
-    assert!(r2.starts_with("281"), "cmd 2: {r2:?}");
+    assert_eq!(status(&r2), 281);
 
     // Command 3: socket should be closed → read returns EOF.
     let _ = reader.get_mut().write_all(b"AUTHINFO USER z\r\n").await; // may or may not error depending on TCP state
     let r3 = read_line(&mut reader).await;
-    assert!(r3.is_empty(), "expected EOF after 2 commands, got: {r3:?}");
+    assert_eq!(r3.len(), 0, "expected EOF after 2 commands");
 }
 
 // ---------------------------------------------------------------------------
@@ -260,14 +260,11 @@ async fn article_response_override_returns_custom_code() {
     let _ = read_line(&mut reader).await; // banner
     auth_anon(&mut reader).await;
 
-    for (mid, expected_code) in &[("dead-1", "430"), ("dead-2", "502"), ("dead-3", "403")] {
+    for (mid, expected_code) in &[("dead-1", 430), ("dead-2", 502), ("dead-3", 403)] {
         let cmd = format!("ARTICLE <{mid}>\r\n");
         reader.get_mut().write_all(cmd.as_bytes()).await.unwrap();
         let resp = read_line(&mut reader).await;
-        assert!(
-            resp.starts_with(expected_code),
-            "for {mid}: expected {expected_code}, got {resp:?}"
-        );
+        assert_eq!(status(&resp), *expected_code, "for {mid}");
     }
 }
 
@@ -284,7 +281,7 @@ async fn article_without_override_falls_through_to_404() {
         .await
         .unwrap();
     let resp = read_line(&mut reader).await;
-    assert!(resp.starts_with("430"), "expected 430, got {resp:?}");
+    assert_eq!(status(&resp), 430);
 }
 
 // ---------------------------------------------------------------------------
@@ -322,17 +319,8 @@ async fn auth_rate_limit_trips_after_threshold() {
             .unwrap();
         let resp = read_line(&mut reader).await;
 
-        if i < 2 {
-            assert!(
-                resp.starts_with("281"),
-                "attempt {i}: expected 281, got {resp:?}"
-            );
-        } else {
-            assert!(
-                resp.starts_with("481"),
-                "attempt {i}: expected 481 (rate-limited), got {resp:?}"
-            );
-        }
+        let expected = if i < 2 { 281 } else { 481 };
+        assert_eq!(status(&resp), expected, "attempt {i}");
     }
 }
 
@@ -359,7 +347,7 @@ async fn auth_rate_limit_clones_share_state() {
     let _ = read_line(&mut r).await;
     r.get_mut().write_all(b"AUTHINFO PASS y\r\n").await.unwrap();
     let r1 = read_line(&mut r).await;
-    assert!(r1.starts_with("281"), "server1: {r1:?}");
+    assert_eq!(status(&r1), 281);
 
     // Second attempt against server2 should already be rate-limited
     // because state is shared.
@@ -369,8 +357,5 @@ async fn auth_rate_limit_clones_share_state() {
     let _ = read_line(&mut r).await;
     r.get_mut().write_all(b"AUTHINFO PASS y\r\n").await.unwrap();
     let r2 = read_line(&mut r).await;
-    assert!(
-        r2.starts_with("481"),
-        "server2 should be rate-limited via shared state, got {r2:?}"
-    );
+    assert_eq!(status(&r2), 481);
 }

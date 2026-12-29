@@ -2073,7 +2073,7 @@ mod tests {
         let result = extract_zip_with_password(&archive, &ok, Some("p4ss word"))
             .await
             .unwrap();
-        assert!(result.success, "{}", result.error_output);
+        assert!(result.success, "extraction with the right password failed");
         assert_eq!(fs::read(ok.join("movie.mkv")).unwrap(), b"payload");
         let error = extract_zip_with_password(&archive, &work.path().join("bad"), Some("nope"))
             .await

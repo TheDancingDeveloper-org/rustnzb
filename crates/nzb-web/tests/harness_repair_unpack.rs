@@ -273,7 +273,7 @@ async fn history_status(engine: &TestEngine, id: &str) -> (JobStatus, Option<Job
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("{id}: no history entry");
+    panic!("no history entry for the job");
 }
 
 /// A password failure keeps the download; a retry with the password extracts

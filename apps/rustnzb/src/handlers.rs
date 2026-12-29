@@ -4482,7 +4482,7 @@ fn rss_rule_saved_response(state: &AppState, rule: &RssRule) -> serde_json::Valu
 /// Individual entries must be non-blank after trimming and must not contain
 /// commas (which are used as the storage delimiter).
 fn validate_rule_feed_names(feed_names: Vec<String>) -> Result<Vec<String>, ApiError> {
-    let mut normalized = Vec::with_capacity(feed_names.len());
+    let mut normalized = Vec::new();
     for entry in feed_names {
         let trimmed = entry.trim();
         if trimmed.is_empty() {

@@ -1,5 +1,5 @@
 import { test, expect } from "../helpers/test";
-import { readToken } from "../helpers/auth";
+import { pageToken } from "../helpers/auth";
 
 const BASE_URL = "http://localhost:9190";
 
@@ -112,7 +112,7 @@ test.describe("2. News Server Management", () => {
     ).toBeVisible();
 
     // Cleanup
-    const token = readToken();
+    const token = await pageToken(page);
     await apiDeleteServerByName(token, serverName);
   });
 
@@ -175,7 +175,7 @@ test.describe("2. News Server Management", () => {
 
   test("2.4 delete server with confirm dialog", async ({ page }) => {
     // Add a temp server via API first
-    const token = readToken();
+    const token = await pageToken(page);
     await apiDeleteServerByName(token, "Temp Delete Server");
     await apiAddServer(token, "Temp Delete Server", "temp.delete.test.com");
 
@@ -225,7 +225,7 @@ test.describe("2. News Server Management", () => {
   // One-click Disable/Enable button sits next to Test/Edit/Clone/Remove and
   // flips the `enabled` flag without opening the edit form.
   test("2.6 toggle server enabled state via row button", async ({ page }) => {
-    const token = readToken();
+    const token = await pageToken(page);
     const serverName = "Toggle Target";
     const serverHost = "toggle.test.com";
     await apiAddServer(token, serverName, serverHost);
