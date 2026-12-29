@@ -51,6 +51,7 @@ bzip2.workspace = true
 workspace = true
 
 [dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3.27.0"
 proptest = "1"
