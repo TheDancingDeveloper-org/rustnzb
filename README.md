@@ -20,7 +20,7 @@ in your browser — queue, history, statistics, newsgroup search, RSS rules, the
 media library, settings, all of it. Nothing to install, no Usenet provider
 required, and nothing leaves the page.
 
-More at [rustnzb.dev](https://rustnzb.dev/) · [GitHub Releases](https://github.com/TheDancingDeveloper-org/rustnzb/releases) · [Changelog](CHANGELOG.md) · [Discord](https://discord.gg/pu6chSqpnJ)
+More at [rustnzb.dev](https://rustnzb.dev/) · [GitHub Releases](https://github.com/TheDancingDeveloper-org/rustnzb/releases) · [Changelog](CHANGELOG.md) · [Discord](https://discord.gg/sX56FSeeA3)
 
 ### Screenshots
 
