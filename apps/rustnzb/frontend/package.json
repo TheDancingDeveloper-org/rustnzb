@@ -42,10 +42,11 @@
       "undici": "^6.29.1"
     },
     "brace-expansion": "^5.0.12",
-    "hono": "^4.13.17",
+    "hono": "^4.13.26",
+    "beasties": "^0.5.7",
     "ip-address": "^10.7.4",
     "undici": "^7.30.2",
-    "vite": "^7.3.7",
+    "vite": "^7.3.8",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@vitest/mocker": "^4.1.12",
     "minimatch": "^11.0.8",
