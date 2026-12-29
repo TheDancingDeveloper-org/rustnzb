@@ -1,5 +1,5 @@
 import { test, expect } from '../helpers/test';
-import { readToken } from '../helpers/auth';
+import { pageToken } from '../helpers/auth';
 
 const BASE_URL = 'http://localhost:9190';
 
@@ -62,7 +62,7 @@ test.describe('3. Category Management', () => {
     await expect(page.getByText('Category added', { exact: false })).toBeVisible();
 
     // Cleanup
-    const token = readToken();
+    const token = await pageToken(page);
     await apiDeleteCategory(token, catName);
   });
 
@@ -71,7 +71,7 @@ test.describe('3. Category Management', () => {
 
   test('3.2 edit category output directory', async ({ page }) => {
     const catName = uniqueName('e2e-cat');
-    const token = readToken();
+    const token = await pageToken(page);
     await apiAddCategory(token, catName);
 
     await navigateToCategories(page);
@@ -104,7 +104,7 @@ test.describe('3. Category Management', () => {
 
   test('3.3 delete category with confirm', async ({ page }) => {
     const catName = uniqueName('e2e-del');
-    const token = readToken();
+    const token = await pageToken(page);
     await apiAddCategory(token, catName);
 
     await navigateToCategories(page);

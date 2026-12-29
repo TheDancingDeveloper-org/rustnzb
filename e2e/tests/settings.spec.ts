@@ -1,5 +1,5 @@
 import { test, expect } from '../helpers/test';
-import { readToken } from '../helpers/auth';
+import { pageToken } from '../helpers/auth';
 
 const BASE_URL = 'http://localhost:9190';
 
@@ -48,7 +48,7 @@ test.describe('8. Settings — General', () => {
     await expect(page.locator('body')).toHaveAttribute('data-theme', 'light');
   });
   test('8.1 change global speed limit', async ({ page }) => {
-    const token = readToken();
+    const token = await pageToken(page);
     await navigateToGeneral(page);
 
     const speedInput = page.locator('label:has-text("Global speed limit") + .inline input[type="number"]');
