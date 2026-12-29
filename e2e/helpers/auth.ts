@@ -1,5 +1,6 @@
 import * as path from 'path';
 import * as fs from 'fs';
+import type { Page } from '@playwright/test';
 
 const AUTH_STATE = path.resolve(__dirname, '../auth-state.json');
 
@@ -10,5 +11,16 @@ export function readToken(): string {
     (e: { name: string }) => e.name === 'access_token',
   )?.value;
   if (!token) throw new Error('No access_token found in auth-state.json');
+  return token;
+}
+
+/**
+ * The access token of the page's own session. Use it for API calls made from a
+ * spec, so that no request is built from a file's contents.
+ */
+export async function pageToken(page: Page): Promise<string> {
+  if (page.url() === 'about:blank') await page.goto('/');
+  const token = await page.evaluate(() => localStorage.getItem('access_token'));
+  if (!token) throw new Error('No access_token in localStorage');
   return token;
 }
