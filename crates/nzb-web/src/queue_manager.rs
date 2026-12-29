@@ -901,6 +901,11 @@ struct JobCheckpoint {
     /// the disk guard can lift the hold automatically after a restart.
     #[serde(default)]
     storage_unavailable: bool,
+    /// Why a finished job failed, kept until its history row is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure_code: Option<JobFailureCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -968,6 +973,8 @@ fn checkpoint_for_job(job: &NzbJob, output_dir_claimed: bool) -> JobCheckpoint {
         encryption_checked: false,
         last_progress_at: None,
         storage_unavailable: false,
+        failure_code: None,
+        error_message: None,
     }
 }
 
@@ -1906,7 +1913,13 @@ struct JobState {
     /// Whether the scheduler paused this job to make room for a higher-priority
     /// download (distinct from a user-initiated manual pause).
     preempted: bool,
+    /// The terminal history row, when it could not be written. The job stays
+    /// in the queue and the write is tried again until it succeeds.
+    unwritten_history: Option<Box<HistoryEntry>>,
 }
+
+/// Shown on a finished job while its history row cannot be written.
+const HISTORY_RETRY_MESSAGE: &str = "History could not be written; trying again";
 
 /// Field a manual queue sort orders by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3358,6 +3371,7 @@ impl QueueManager {
                 last_progress_at: None,
                 frozen_pp_level: None,
                 preempted: false,
+                unwritten_history: None,
             };
             self.jobs.lock().insert(job_id.clone(), state);
             if !requested_paused {
@@ -3391,6 +3405,7 @@ impl QueueManager {
             last_progress_at: None,
             frozen_pp_level: None,
             preempted: false,
+            unwritten_history: None,
         };
         self.jobs.lock().insert(job_id.clone(), state);
         self.job_order.lock().push(job_id);
@@ -4372,13 +4387,7 @@ impl QueueManager {
         if queue_drained {
             self.run_queue_complete_action().await;
         }
-        let jid = job_id.to_string();
-        let qm = Arc::clone(self);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(8)).await;
-            qm.jobs.lock().remove(&jid);
-            qm.job_order.lock().retain(|id| id != &jid);
-        });
+        self.remove_finished_later(job_id);
     }
 
     /// Ids of the servers a fetch could use; they fingerprint ledger records.
@@ -4511,13 +4520,7 @@ impl QueueManager {
             if queue_drained {
                 self.run_queue_complete_action().await;
             }
-            let qm = Arc::clone(self);
-            let jid = job_id.to_string();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(8)).await;
-                qm.jobs.lock().remove(&jid);
-                qm.job_order.lock().retain(|id| id != &jid);
-            });
+            self.remove_finished_later(job_id);
             return;
         }
 
@@ -4768,13 +4771,7 @@ impl QueueManager {
         // UI has a chance to show the transition.  Fast downloads can go from
         // Queued → Downloading → PostProcessing → History in under a second,
         // before the UI's poll interval (1-5s) can observe them.
-        let jid = job_id.to_string();
-        let qm = Arc::clone(self);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(8)).await;
-            qm.jobs.lock().remove(&jid);
-            qm.job_order.lock().retain(|id| id != &jid);
-        });
+        self.remove_finished_later(job_id);
     }
 
     async fn run_postproc_script(
@@ -4979,6 +4976,16 @@ impl QueueManager {
             par2_volumes_available: state.par2_volumes.map(|(_, available)| available),
         };
 
+        self.write_history(state, history_entry);
+    }
+
+    /// Write a finished job's history row. On success the queue row goes and
+    /// the job is announced; on failure the job keeps the entry for
+    /// [`Self::retry_unwritten_history`] and nothing of it is removed.
+    fn write_history(&self, state: &mut JobState, history_entry: HistoryEntry) -> bool {
+        let final_status = history_entry.status;
+        let needs_password = final_status == JobStatus::Failed
+            && history_entry.failure_code == Some(JobFailureCode::ArchivePasswordRequired);
         let db = self.db.lock();
         let history_persisted = match db.history_get(&state.job.id) {
             Ok(Some(existing)) => {
@@ -5019,6 +5026,8 @@ impl QueueManager {
         drop(db);
 
         if history_persisted {
+            state.unwritten_history = None;
+            state.job.error_message = history_entry.error_message;
             self.notify_terminal(state, final_status);
             cleanup_terminal_work_dir(
                 &state.job.id,
@@ -5032,7 +5041,72 @@ impl QueueManager {
                 work_dir = %state.job.work_dir.display(),
                 "Retaining terminal work directory because history persistence failed"
             );
+            state.job.error_message = Some(match &history_entry.error_message {
+                Some(reason) => format!("{reason}. {HISTORY_RETRY_MESSAGE}"),
+                None => HISTORY_RETRY_MESSAGE.to_string(),
+            });
+            state.unwritten_history = Some(Box::new(history_entry));
         }
+        history_persisted
+    }
+
+    /// Try again to write the history of finished jobs that could not be
+    /// recorded.
+    fn retry_unwritten_history(self: &Arc<Self>) {
+        let pending: Vec<String> = self
+            .jobs
+            .lock()
+            .iter()
+            .filter(|(_, state)| state.unwritten_history.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for job_id in pending {
+            let written = {
+                let mut jobs = self.jobs.lock();
+                let Some(state) = jobs.get_mut(&job_id) else {
+                    continue;
+                };
+                match state.unwritten_history.take() {
+                    Some(entry) => {
+                        let status = entry.status;
+                        let written = self.write_history(state, *entry);
+                        // A restart records the job from its queue row, so the
+                        // row must at least say that it is finished.
+                        if !written
+                            && let Err(e) = self.db.lock().queue_update_status(&job_id, status)
+                        {
+                            debug!(job_id = %job_id, "Failed to persist status: {e}");
+                        }
+                        written
+                    }
+                    None => false,
+                }
+            };
+            if written {
+                self.remove_finished_later(&job_id);
+            }
+        }
+    }
+
+    /// Keep a finished job visible in the queue briefly, then drop it, unless
+    /// its history is still waiting to be written.
+    fn remove_finished_later(self: &Arc<Self>, job_id: &str) {
+        let qm = Arc::clone(self);
+        let job_id = job_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            {
+                let mut jobs = qm.jobs.lock();
+                if jobs
+                    .get(&job_id)
+                    .is_some_and(|state| state.unwritten_history.is_some())
+                {
+                    return;
+                }
+                jobs.remove(&job_id);
+            }
+            qm.job_order.lock().retain(|id| id != &job_id);
+        });
     }
 
     /// Persist per-job logs and remove the queue row only once the terminal
@@ -5101,6 +5175,13 @@ impl QueueManager {
             checkpoint.last_progress_at = state.last_progress_at;
             checkpoint.storage_unavailable =
                 state.failure_code == Some(JobFailureCode::StorageUnavailable);
+            if state.job.status == JobStatus::Failed {
+                checkpoint.failure_code = state.failure_code;
+                checkpoint.error_message = match &state.unwritten_history {
+                    Some(entry) => entry.error_message.clone(),
+                    None => state.job.error_message.clone(),
+                };
+            }
             (
                 state.persisted_status != Some(state.job.status),
                 state.job.downloaded_bytes,
@@ -5391,6 +5472,9 @@ impl QueueManager {
             let state = jobs
                 .get_mut(id)
                 .ok_or_else(|| crate::nzb_core::NzbError::JobNotFound(id.to_string()))?;
+            if state.unwritten_history.is_some() {
+                return Ok(());
+            }
 
             state.job.status = JobStatus::Paused;
             state.preempted = false;
@@ -5445,6 +5529,9 @@ impl QueueManager {
             let mut jobs = self.jobs.lock();
             if !jobs.contains_key(id) {
                 return Err(crate::nzb_core::NzbError::JobNotFound(id.to_string()));
+            }
+            if jobs[id].unwritten_history.is_some() {
+                return Ok(());
             }
 
             let active = jobs
@@ -5589,6 +5676,25 @@ impl QueueManager {
                     return Ok(());
                 }
                 _ => {}
+            }
+        }
+
+        // A finished job still waiting for its history row leaves the queue
+        // only once it has one: otherwise nothing would ever record it.
+        {
+            let mut jobs = self.jobs.lock();
+            if let Some(state) = jobs.get_mut(id)
+                && let Some(entry) = state.unwritten_history.take()
+            {
+                if !self.write_history(state, *entry) {
+                    return Err(crate::nzb_core::NzbError::Other(
+                        "History could not be written, so the job stays in the queue".to_string(),
+                    ));
+                }
+                jobs.remove(id);
+                drop(jobs);
+                self.job_order.lock().retain(|jid| jid != id);
+                return Ok(());
             }
         }
 
@@ -7444,6 +7550,7 @@ impl QueueManager {
         info!(count = jobs.len(), "Restoring jobs from database");
 
         let mut postproc_recovery = Vec::new();
+        let mut unrecorded = Vec::new();
         for mut job in jobs {
             let job_id = job.id.clone();
 
@@ -7461,6 +7568,12 @@ impl QueueManager {
                 job.status = JobStatus::PostProcessing;
                 postproc_recovery.push((job_id.clone(), job.articles_failed));
             }
+            // A finished job leaves the queue table once its history is
+            // written, so one still here was never recorded.
+            let was_finished = matches!(job.status, JobStatus::Completed | JobStatus::Failed);
+            if was_finished {
+                unrecorded.push(job_id.clone());
+            }
 
             // Only load full NZB data + checkpoints for jobs that were actively
             // downloading. Queued/paused jobs just need metadata — their NZB data
@@ -7475,7 +7588,7 @@ impl QueueManager {
             let mut last_progress_at = None;
             let mut failure_code = None;
 
-            let nzb_data = if was_active {
+            let nzb_data = if was_active || was_finished {
                 let db = self.db.lock();
                 db.queue_get_nzb_data(&job_id).unwrap_or(None)
             } else {
@@ -7531,7 +7644,7 @@ impl QueueManager {
                         }
                     }
                 }
-            } else if was_post_processing {
+            } else if was_post_processing || was_finished {
                 // Interrupted post-processing resumes into the folder it had
                 // already reserved rather than reserving a second one.
                 let checkpoint_data = {
@@ -7546,6 +7659,10 @@ impl QueueManager {
                     (prior_download_secs, carried_bytes) =
                         restore_checkpoint_accounting(&mut job, &checkpoint);
                     last_progress_at = checkpoint.last_progress_at;
+                    if was_finished {
+                        failure_code = checkpoint.failure_code;
+                        job.error_message = checkpoint.error_message.clone();
+                    }
                     // The download already resolved; its checkpoint holds the
                     // final active time. Older checkpoints have none.
                     download_time_secs = (prior_download_secs > 0.0).then_some(prior_download_secs);
@@ -7605,9 +7722,24 @@ impl QueueManager {
                 last_progress_at,
                 frozen_pp_level: None,
                 preempted: false,
+                unwritten_history: None,
             };
             self.jobs.lock().insert(job_id.clone(), state);
             self.job_order.lock().push(job_id);
+        }
+
+        for job_id in unrecorded {
+            let written = {
+                let mut jobs = self.jobs.lock();
+                let Some(state) = jobs.get_mut(&job_id) else {
+                    continue;
+                };
+                self.move_to_history(state, Vec::new());
+                state.unwritten_history.is_none()
+            };
+            if written {
+                self.remove_finished_later(&job_id);
+            }
         }
 
         // Start queued jobs up to the concurrency limit
@@ -7769,6 +7901,10 @@ impl QueueManager {
                 // that have stopped emitting article progress for too
                 // long, including late-stage stalls after partial success.
                 qm.scan_for_no_progress_jobs();
+
+                if tick_count.is_multiple_of(5) {
+                    qm.retry_unwritten_history();
+                }
 
                 // Observability: every 10s, dump the state of every
                 // active download so operators can see at a glance what
@@ -8359,6 +8495,7 @@ mod global_pause_tests {
                 last_progress_at: None,
                 frozen_pp_level: None,
                 preempted: false,
+                unwritten_history: None,
             },
         );
         manager.job_order.lock().push(id);
@@ -11059,6 +11196,139 @@ mod global_pause_tests {
         assert_eq!(s.total_ok, 5);
         assert_eq!(s.total_fail, 1);
         assert_eq!(s.today_fail, 0);
+    }
+
+    /// Make every history insert in the database under `dir` fail, or stop.
+    fn refuse_history(dir: &std::path::Path, refuse: bool) {
+        let db = rusqlite::Connection::open(dir.join("restart").with_extension("db")).unwrap();
+        db.execute_batch(if refuse {
+            "CREATE TRIGGER refused BEFORE INSERT ON history \
+             BEGIN SELECT RAISE(FAIL, 'disk I/O error'); END;"
+        } else {
+            "DROP TRIGGER refused;"
+        })
+        .unwrap();
+    }
+
+    /// A finished job whose history row was refused.
+    fn finish_unrecorded(manager: &Arc<QueueManager>, dir: &std::path::Path, id: &str) {
+        let finished = job(id, JobStatus::PostProcessing, dir);
+        std::fs::create_dir_all(&finished.work_dir).unwrap();
+        std::fs::write(finished.work_dir.join("video.mkv"), b"x").unwrap();
+        insert_job(manager, finished);
+        refuse_history(dir, true);
+        let mut jobs = manager.jobs.lock();
+        manager.move_to_history(jobs.get_mut(id).unwrap(), Vec::new());
+    }
+
+    fn queued(manager: &QueueManager, id: &str) -> bool {
+        let rows = manager.db.lock().queue_list().unwrap();
+        rows.iter().any(|row| row.id == id)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unwritten_history_keeps_the_job_and_is_written_when_it_can_be() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let manager = file_manager(tempdir.path());
+        finish_unrecorded(&manager, tempdir.path(), "late");
+
+        manager.remove_finished_later("late");
+        manager.retry_unwritten_history();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        {
+            let jobs = manager.jobs.lock();
+            let state = jobs.get("late").expect("the job stays visible");
+            assert_eq!(
+                state.job.error_message.as_deref(),
+                Some(HISTORY_RETRY_MESSAGE)
+            );
+        }
+        assert!(queued(&manager, "late"));
+        assert!(manager.db.lock().history_get("late").unwrap().is_none());
+
+        refuse_history(tempdir.path(), false);
+        manager.retry_unwritten_history();
+        let written = manager.db.lock().history_get("late").unwrap().unwrap();
+        assert_eq!(written.status, JobStatus::Completed);
+        assert_eq!(written.error_message, None);
+        assert!(written.output_dir.join("video.mkv").is_file());
+        assert!(!queued(&manager, "late"));
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert!(!manager.jobs.lock().contains_key("late"));
+    }
+
+    #[tokio::test]
+    async fn a_restart_writes_the_history_that_was_never_written() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let first = file_manager(tempdir.path());
+        finish_unrecorded(&first, tempdir.path(), "reboot");
+        first.persist_job_progress("reboot");
+        let claimed = first.jobs.lock()["reboot"].job.output_dir.clone();
+        drop(first);
+        refuse_history(tempdir.path(), false);
+
+        let second = file_manager(tempdir.path());
+        second.restore_from_db().unwrap();
+
+        let written = second.db.lock().history_get("reboot").unwrap().unwrap();
+        assert_eq!(written.status, JobStatus::Completed);
+        assert_eq!(written.output_dir, claimed);
+        assert!(!queued(&second, "reboot"));
+    }
+
+    #[tokio::test]
+    async fn a_restart_keeps_why_an_unrecorded_job_failed() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let first = file_manager(tempdir.path());
+        let mut failed = job("locked", JobStatus::Failed, tempdir.path());
+        failed.error_message = Some("Password required".to_string());
+        std::fs::create_dir_all(&failed.work_dir).unwrap();
+        let work_dir = failed.work_dir.clone();
+        insert_job(&first, failed);
+        refuse_history(tempdir.path(), true);
+        {
+            let mut jobs = first.jobs.lock();
+            let state = jobs.get_mut("locked").unwrap();
+            state.failure_code = Some(JobFailureCode::ArchivePasswordRequired);
+            first.move_to_history(state, Vec::new());
+        }
+        first.persist_job_progress("locked");
+        drop(first);
+        refuse_history(tempdir.path(), false);
+
+        let second = file_manager(tempdir.path());
+        second.restore_from_db().unwrap();
+
+        let written = second.db.lock().history_get("locked").unwrap().unwrap();
+        assert_eq!(
+            written.failure_code,
+            Some(JobFailureCode::ArchivePasswordRequired)
+        );
+        assert_eq!(written.error_message.as_deref(), Some("Password required"));
+        assert!(work_dir.is_dir(), "a retry with the password reuses it");
+    }
+
+    #[tokio::test]
+    async fn removing_an_unrecorded_completion_does_not_record_a_failure() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let manager = file_manager(tempdir.path());
+        finish_unrecorded(&manager, tempdir.path(), "gone");
+        refuse_history(tempdir.path(), false);
+
+        manager.resume_job("gone").unwrap();
+        assert_eq!(manager.jobs.lock()["gone"].job.status, JobStatus::Completed);
+
+        refuse_history(tempdir.path(), true);
+        assert!(manager.remove_job("gone").is_err());
+        assert!(manager.jobs.lock().contains_key("gone"));
+        assert!(queued(&manager, "gone"));
+
+        refuse_history(tempdir.path(), false);
+        manager.remove_job("gone").unwrap();
+
+        let written = manager.db.lock().history_get("gone").unwrap().unwrap();
+        assert_eq!(written.status, JobStatus::Completed);
+        assert!(!queued(&manager, "gone"));
     }
 
     #[tokio::test]
