@@ -5471,6 +5471,61 @@ impl QueueManager {
         Ok(())
     }
 
+    /// Change a job's priority the way SABnzbd does: a *different* priority
+    /// also releases a paused job (`sabnzbd/nzbqueue.py::__set_priority`),
+    /// while setting the current priority again leaves it paused.
+    ///
+    /// A job held for low disk space stays held. During a global pause the job
+    /// stays paused and is released by Resume All. Otherwise it is queued and
+    /// takes a free download slot in priority order.
+    pub(crate) fn set_job_priority_resuming_paused(
+        self: &Arc<Self>,
+        id: &str,
+        priority: Priority,
+    ) -> crate::nzb_core::Result<()> {
+        let _transition = self.pause_transition.lock();
+        let globally_paused = self.globally_paused.load(Ordering::SeqCst);
+        let release_on_resume_all = {
+            let mut jobs = self.jobs.lock();
+            let state = jobs
+                .get_mut(id)
+                .ok_or_else(|| crate::nzb_core::NzbError::JobNotFound(id.to_string()))?;
+            let release = state.job.priority != priority
+                && state.job.status == JobStatus::Paused
+                && state.unwritten_history.is_none()
+                && state.failure_code != Some(JobFailureCode::StorageUnavailable);
+            // Set before the job can be seen as Queued, so no other caller
+            // starts it under its old priority.
+            state.job.priority = priority;
+            if release {
+                state.preempted = false;
+                if !globally_paused {
+                    state.job.status = JobStatus::Queued;
+                    state.job.error_message = None;
+                    state.failure_code = None;
+                    state.persisted_status = Some(JobStatus::Queued);
+                    self.db.lock().queue_update_progress(
+                        id,
+                        JobStatus::Queued,
+                        state.job.downloaded_bytes,
+                        state.job.articles_downloaded,
+                        state.job.articles_failed,
+                        state.job.files_completed,
+                    )?;
+                }
+            }
+            release && globally_paused
+        };
+        if release_on_resume_all {
+            self.globally_paused_jobs.lock().insert(id.to_string());
+            self.persist_globally_paused_jobs();
+        }
+
+        // Persists the priority, reorders and fills free slots. It never
+        // preempts a running download, and starts nothing while paused.
+        self.set_job_priority(id, priority)
+    }
+
     /// Change the priority of a specific job without globally resorting
     /// `job_order`. Used by SABnzbd's ID-based `mode=switch`, which adopts the
     /// target job's priority and relocates only the source job without
@@ -9638,6 +9693,23 @@ mod global_pause_tests {
         assert_ne!(manager.get_job("active").unwrap().status, JobStatus::Paused);
         assert_eq!(manager.get_job("manual").unwrap().status, JobStatus::Paused);
         assert_eq!(manager.pause_reason("manual"), Some(PauseReason::Manual));
+    }
+
+    #[tokio::test]
+    async fn changing_priority_keeps_a_disk_space_hold() {
+        let (manager, tempdir) = manager();
+        insert_job(&manager, job("held", JobStatus::Paused, tempdir.path()));
+        manager.jobs.lock().get_mut("held").unwrap().failure_code =
+            Some(JobFailureCode::StorageUnavailable);
+
+        manager
+            .set_job_priority_resuming_paused("held", Priority::High)
+            .expect("change priority");
+
+        let held = manager.get_job("held").unwrap();
+        assert_eq!(held.priority, Priority::High);
+        assert_eq!(held.status, JobStatus::Paused);
+        assert_eq!(manager.pause_reason("held"), Some(PauseReason::DiskSpace));
     }
 
     #[tokio::test]

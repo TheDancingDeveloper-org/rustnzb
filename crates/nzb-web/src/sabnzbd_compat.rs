@@ -1889,24 +1889,33 @@ fn handle_queue_item_pause(state: &AppState, req: &SabApiRequest) -> Json<serde_
 
 /// Handle mode=queue&name=resume&value=nzo_ID.
 fn handle_queue_item_resume(state: &AppState, req: &SabApiRequest) -> Json<serde_json::Value> {
-    if state.queue_manager.is_paused() {
+    resume_one_job(state, req.value.as_deref().unwrap_or(""))
+}
+
+/// Resume the one job a client named, for both SAB resume routes. An ID that
+/// names no job is an error: it must never report success or resume anything
+/// else.
+fn resume_one_job(state: &AppState, target: &str) -> Json<serde_json::Value> {
+    let qm = &state.queue_manager;
+    if qm.is_paused() {
         return Json(serde_json::json!({
             "status": false,
             "error": "Cannot resume an individual job while downloads are globally paused"
         }));
     }
-    let target = req.value.as_deref().unwrap_or("");
     let search_id = target.trim_prefix("SABnzbd_nzo_");
-    let Some(job) = state
-        .queue_manager
+    let Some(job) = qm
         .get_jobs()
         .into_iter()
         .find(|job| job_id_matches(&job.id, search_id))
     else {
         return Json(serde_json::json!({ "status": false, "error": "Job not found" }));
     };
-    match state.queue_manager.resume_job(&job.id) {
-        Ok(()) => Json(serde_json::json!({ "status": true })),
+    match qm.resume_job(&job.id) {
+        Ok(()) => {
+            tracing::info!(id = %job.id, "Job resumed via arr API");
+            Json(serde_json::json!({ "status": true }))
+        }
         Err(error) => Json(serde_json::json!({ "status": false, "error": error.to_string() })),
     }
 }
@@ -1938,7 +1947,8 @@ fn handle_queue_priority(state: &AppState, req: &SabApiRequest) -> Json<serde_js
             && if pause {
                 qm.pause_job(&job.id).is_ok()
             } else {
-                qm.set_job_priority(&job.id, priority_value).is_ok()
+                qm.set_job_priority_resuming_paused(&job.id, priority_value)
+                    .is_ok()
             }
         {
             applied = true;
@@ -2739,29 +2749,13 @@ fn handle_pause(state: &AppState, req: &SabApiRequest) -> Json<serde_json::Value
 fn handle_resume(state: &AppState, req: &SabApiRequest) -> Json<serde_json::Value> {
     let qm = &state.queue_manager;
 
-    let target_id = req.name.as_deref().or(req.value.as_deref());
+    let target_id = [req.name.as_deref(), req.value.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|id| !id.is_empty());
 
-    if let Some(nzo_id) = target_id
-        && !nzo_id.is_empty()
-    {
-        if qm.is_paused() {
-            return Json(serde_json::json!({
-                "status": false,
-                "error": "Cannot resume an individual job while downloads are globally paused"
-            }));
-        }
-        let search_id = nzo_id.trim_prefix("SABnzbd_nzo_");
-
-        let jobs = qm.get_jobs();
-        for job in &jobs {
-            if job_id_matches(&job.id, search_id) {
-                let _ = qm.resume_job(&job.id);
-                tracing::info!(id = %job.id, "Job resumed via arr API");
-                break;
-            }
-        }
-
-        return Json(serde_json::json!({ "status": true }));
+    if let Some(nzo_id) = target_id {
+        return resume_one_job(state, nzo_id);
     }
 
     // Resume all
@@ -3010,7 +3004,7 @@ fn handle_priority(state: &AppState, req: &SabApiRequest) -> Json<serde_json::Va
     let result = if sab_priority_is_paused(priority) {
         qm.pause_job(&job.id)
     } else {
-        qm.set_job_priority(&job.id, sab_priority_to_priority(priority))
+        qm.set_job_priority_resuming_paused(&job.id, sab_priority_to_priority(priority))
     };
     match result {
         Ok(()) => Json(serde_json::json!({ "status": true })),
@@ -4796,6 +4790,178 @@ mod tests {
         // queue manager at all?), not the value mapping itself -- that's
         // covered separately by sab_priority_to_priority's own tests.
         assert_eq!(job.priority, sab_priority_to_priority("1"));
+    }
+
+    fn job_status(test_state: &TestState, id: &str) -> JobStatus {
+        test_state
+            .state
+            .queue_manager
+            .get_job(id)
+            .expect("job still queued")
+            .status
+    }
+
+    fn resume_request(route: &str, id: &str) -> (&'static str, SabApiRequest) {
+        if route == "queue" {
+            let req = SabApiRequest {
+                name: Some("resume".into()),
+                value: Some(id.into()),
+                ..SabApiRequest::default()
+            };
+            ("queue", req)
+        } else {
+            let req = SabApiRequest {
+                value: Some(id.into()),
+                ..SabApiRequest::default()
+            };
+            ("resume", req)
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_an_unknown_job_id_and_changes_nothing() {
+        for route in ["resume", "queue"] {
+            let test_state = test_state();
+            let id = "aaaaaaaa-1111-0000-0000-000000000001";
+            add_live_job(&test_state, id);
+            test_state.state.queue_manager.pause_job(id).unwrap();
+
+            let (mode, req) = resume_request(route, "SABnzbd_nzo_doesnotexist");
+            let response = dispatch_mode(&test_state.state, mode, &req).0;
+            assert_eq!(response["status"], serde_json::json!(false), "{route}");
+            assert_eq!(response["error"], "Job not found", "{route}");
+            assert_eq!(job_status(&test_state, id), JobStatus::Paused, "{route}");
+
+            let (mode, req) = resume_request(route, "SABnzbd_nzo_aaaaaaaa-111");
+            let response = dispatch_mode(&test_state.state, mode, &req).0;
+            assert_eq!(response["status"], serde_json::json!(true), "{route}");
+            assert_eq!(
+                job_status(&test_state, id),
+                JobStatus::Downloading,
+                "{route}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_without_an_id_resumes_everything() {
+        let test_state = test_state();
+        add_live_job(&test_state, "resume-all-job");
+        test_state.state.queue_manager.pause_all();
+
+        let response = dispatch_mode(&test_state.state, "resume", &SabApiRequest::default()).0;
+        assert_eq!(response["status"], serde_json::json!(true));
+        assert!(!test_state.state.queue_manager.is_paused());
+        assert_eq!(
+            job_status(&test_state, "resume-all-job"),
+            JobStatus::Downloading
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_of_one_job_fails_during_a_global_pause() {
+        for route in ["resume", "queue"] {
+            let test_state = test_state();
+            add_live_job(&test_state, "held-job");
+            test_state.state.queue_manager.pause_all();
+
+            let (mode, req) = resume_request(route, "held-job");
+            let response = dispatch_mode(&test_state.state, mode, &req).0;
+            assert_eq!(response["status"], serde_json::json!(false), "{route}");
+            assert_eq!(job_status(&test_state, "held-job"), JobStatus::Paused);
+            assert!(test_state.state.queue_manager.is_paused());
+        }
+    }
+
+    /// Set a priority through one of the two SAB routes and expect success.
+    fn set_priority_via(test_state: &TestState, route: &str, id: &str, priority: &str) {
+        let req = SabApiRequest {
+            name: (route == "queue").then(|| "priority".into()),
+            value: Some(id.into()),
+            value2: Some(priority.into()),
+            ..SabApiRequest::default()
+        };
+        let response = dispatch_mode(&test_state.state, route, &req).0;
+        assert_eq!(response["status"], serde_json::json!(true), "{response:?}");
+    }
+
+    #[tokio::test]
+    async fn changing_priority_resumes_a_paused_job() {
+        for route in ["priority", "queue"] {
+            let test_state = test_state();
+            add_live_job(&test_state, "paused-job");
+            set_priority_via(&test_state, route, "paused-job", "-2");
+            assert_eq!(job_status(&test_state, "paused-job"), JobStatus::Paused);
+
+            set_priority_via(&test_state, route, "paused-job", "1");
+            assert_eq!(
+                job_status(&test_state, "paused-job"),
+                JobStatus::Downloading,
+                "{route}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn setting_the_same_priority_leaves_a_job_paused() {
+        for route in ["priority", "queue"] {
+            let test_state = test_state();
+            add_live_job(&test_state, "paused-job");
+            set_priority_via(&test_state, route, "paused-job", "-2");
+
+            set_priority_via(&test_state, route, "paused-job", "0");
+            assert_eq!(
+                job_status(&test_state, "paused-job"),
+                JobStatus::Paused,
+                "{route}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_priority_at_the_download_limit_queues_the_job() {
+        for route in ["priority", "queue"] {
+            let test_state = test_state();
+            add_live_job(&test_state, "running-job");
+            add_live_job(&test_state, "paused-job");
+            set_priority_via(&test_state, route, "paused-job", "-2");
+
+            set_priority_via(&test_state, route, "paused-job", "1");
+            assert_eq!(
+                job_status(&test_state, "paused-job"),
+                JobStatus::Queued,
+                "{route}"
+            );
+            assert_eq!(
+                job_status(&test_state, "running-job"),
+                JobStatus::Downloading,
+                "{route}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_priority_during_a_global_pause_waits_for_resume_all() {
+        for route in ["priority", "queue"] {
+            let test_state = test_state();
+            add_live_job(&test_state, "paused-job");
+            set_priority_via(&test_state, route, "paused-job", "-2");
+            test_state.state.queue_manager.pause_all();
+
+            set_priority_via(&test_state, route, "paused-job", "1");
+            assert_eq!(
+                job_status(&test_state, "paused-job"),
+                JobStatus::Paused,
+                "{route}"
+            );
+
+            test_state.state.queue_manager.resume_all();
+            assert_eq!(
+                job_status(&test_state, "paused-job"),
+                JobStatus::Downloading,
+                "{route}"
+            );
+        }
     }
 
     /// Queue slots expose a truncated `SABnzbd_nzo_<12 chars>` id; `switch`
