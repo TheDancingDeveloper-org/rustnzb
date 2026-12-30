@@ -3110,8 +3110,12 @@ pub async fn h_server_update(
             .position(|s| s.id == id)
             .ok_or_else(|| ApiError::from(NzbError::ServerNotFound(id.clone())))?;
 
-        let stored = config.servers[idx].clone();
+        let mut stored = config.servers[idx].clone();
+        // Trim both sides first, so padding cannot turn a blank or masked
+        // value into a new secret, and so the masked proxy URLs compare equal.
+        sanitize_server_config(&mut stored);
         let mut server = merge_server_update(&stored, patch)?;
+        sanitize_server_config(&mut server);
         if clears_password {
             server.password = None;
         } else {
@@ -3123,7 +3127,6 @@ pub async fn h_server_update(
         if server.id.is_empty() {
             server.id = id.clone();
         }
-        sanitize_server_config(&mut server);
         config.servers[idx] = server;
         Ok::<_, ApiError>(())
     })?;
@@ -3261,8 +3264,12 @@ pub async fn h_server_test_inline(
     State(state): State<Arc<AppState>>,
     Json(mut server): Json<ServerConfig>,
 ) -> Result<Json<ServerTestResponse>, ApiError> {
+    // Before the mask comparisons, as in update.
+    sanitize_server_config(&mut server);
     if let Some(existing) = state.config().servers.iter().find(|s| s.id == server.id) {
-        keep_unchanged_password(&mut server, existing);
+        let mut existing = existing.clone();
+        sanitize_server_config(&mut existing);
+        keep_unchanged_password(&mut server, &existing);
         if proxy_url_unchanged(server.proxy_url.as_deref(), existing.proxy_url.as_deref()) {
             server.proxy_url = existing.proxy_url.clone();
         }
