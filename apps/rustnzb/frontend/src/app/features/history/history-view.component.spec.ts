@@ -300,15 +300,39 @@ describe('HistoryViewComponent', () => {
     expect(component.statCards()).toMatchObject({ completed: 0, failed: 0, failReasons: 'none' });
   });
 
-  it('exports every matching entry, not just the visible page', async () => {
-    const all = Array.from({ length: 450 }, (_, i) => entry({ id: `e${i}`, name: `Release.${i}` }));
+  /** Serves `rows` the way `GET /history` does: newest first, id breaking ties. */
+  function serveHistory(rows: () => HistoryEntry[], afterPage: (page: HistoryEntry[]) => void = () => {}) {
     api.get.mockImplementation((path: string, params?: Record<string, string>) => {
+      if (path !== '/history') return of({});
+      // A stalled cursor would otherwise page forever.
+      if (historyCalls().length > 10) return throwError(() => new Error('export did not finish'));
+      const before = params?.['before'];
+      const beforeId = params?.['before_id'];
+      const matching = [...rows()]
+        .sort((a, b) => b.completed_at.localeCompare(a.completed_at) || b.id.localeCompare(a.id))
+        .filter((e) => !before
+          || e.completed_at < before
+          || (e.completed_at === before && (!beforeId || e.id < beforeId)));
       const offset = Number(params?.['offset'] ?? 0);
-      const limit = Number(params?.['limit'] ?? 50);
-      return of(path === '/history'
-        ? { entries: all.slice(offset, offset + limit), total: all.length }
-        : {});
+      const entries = matching.slice(offset, offset + Number(params?.['limit'] ?? 50));
+      const total = matching.length;
+      afterPage(entries);
+      return of({ entries, total });
     });
+  }
+
+  /** 450 entries, newest first, one second apart. */
+  function manyEntries(): HistoryEntry[] {
+    const newest = Date.parse('2026-07-09T12:00:00Z');
+    return Array.from({ length: 450 }, (_, i) => entry({
+      id: `e${String(999 - i)}`,
+      completed_at: new Date(newest - i * 1000).toISOString(),
+    }));
+  }
+
+  it('exports every matching entry, not just the visible page', async () => {
+    const all = manyEntries();
+    serveHistory(() => all);
     component.filterStatus = 'completed';
     const exported = await firstValueFrom(component.fetchAllMatching());
     expect(exported).toHaveLength(450);
@@ -326,33 +350,41 @@ describe('HistoryViewComponent', () => {
     expect(component.unfilteredTotal()).toBe(42);
   });
 
-  it('pins subsequent CSV export pages with before and deduplicates entries by id', async () => {
-    const page0 = [
-      entry({ id: 'e0', completed_at: '2026-07-09T12:00:00Z' }),
-      entry({ id: 'e1', completed_at: '2026-07-09T11:00:00Z' }),
-    ];
-    const page1 = [
-      // Duplicate of e1 (e.g. shifted offset) plus new e2
-      entry({ id: 'e1', completed_at: '2026-07-09T11:00:00Z' }),
-      entry({ id: 'e2', completed_at: '2026-07-09T10:00:00Z' }),
-    ];
-    api.get.mockImplementation((path: string, params?: Record<string, string>) => {
-      if (path !== '/history') return of({});
-      return of(
-        params?.['offset'] === '0'
-          ? { entries: page0, total: 3 }
-          : { entries: page1, total: 3 },
-      );
+  it('resumes each CSV export page after the last row of the one before', async () => {
+    const all = manyEntries();
+    serveHistory(() => all);
+
+    const exported = await firstValueFrom(component.fetchAllMatching());
+
+    expect(exported.map((e) => e.id)).toEqual(all.map((e) => e.id));
+    expect(historyCalls()).toHaveLength(3);
+    expect(historyCalls()[0][1]).not.toHaveProperty('before');
+    expect(historyCalls()[1][1]).toMatchObject({
+      before: all[199].completed_at,
+      before_id: all[199].id,
+    });
+    expect(historyCalls()[1][1]).not.toHaveProperty('offset');
+  });
+
+  it('exports every remaining entry when an exported one is deleted mid-export', async () => {
+    const all = manyEntries();
+    let rows = all;
+    serveHistory(() => rows, (page) => {
+      if (rows === all) rows = all.filter((e) => e.id !== page[0].id);
     });
 
     const exported = await firstValueFrom(component.fetchAllMatching());
 
-    expect(exported.map((e) => e.id)).toEqual(['e0', 'e1', 'e2']);
-    expect(historyCalls()[0][1]).not.toHaveProperty('before');
-    expect(historyCalls()[1][1]).toMatchObject({
-      offset: '2',
-      before: '2026-07-09T12:00:00Z',
-    });
+    expect(exported.map((e) => e.id)).toEqual(all.map((e) => e.id));
+  });
+
+  it('exports all entries sharing one completion time across page boundaries', async () => {
+    const all = manyEntries().map((e) => ({ ...e, completed_at: '2026-07-09T12:00:00Z' }));
+    serveHistory(() => all);
+
+    const exported = await firstValueFrom(component.fetchAllMatching());
+
+    expect(exported.map((e) => e.id)).toEqual(all.map((e) => e.id));
   });
 
   it('retries, removes, and queues media through the expected routes', () => {

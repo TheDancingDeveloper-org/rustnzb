@@ -1402,6 +1402,10 @@ impl Database {
     /// One page of history matching `filter`, most recent first, plus the
     /// total number of matching rows. Filtering, ordering and paging all run
     /// in SQL, and the stored NZB and retry blobs are never read.
+    ///
+    /// Rows with equal completion times are ordered by id, descending, so the
+    /// order is total and a (`completed_before`, `before_id`) cursor can
+    /// resume after any row.
     pub fn history_page(
         &self,
         filter: &HistoryFilter,
@@ -2241,7 +2245,7 @@ fn history_page_sql(where_sql: &str, arg_count: usize) -> String {
     // request can never see a row that is inside its undo window.
     format!(
         "SELECT {HISTORY_LIST_COLUMNS} FROM {HISTORY_LIST_FROM}{}
-         ORDER BY h.completed_at DESC LIMIT ?{} OFFSET ?{}",
+         ORDER BY h.completed_at DESC, h.id DESC LIMIT ?{} OFFSET ?{}",
         with_condition(where_sql, "COALESCE(m.trash, 0) = 0"),
         arg_count + 1,
         arg_count + 2
@@ -2330,6 +2334,10 @@ pub struct HistoryFilter {
     pub completed_since: Option<chrono::DateTime<Utc>>,
     /// Only rows completed at or before this instant.
     pub completed_before: Option<chrono::DateTime<Utc>>,
+    /// Keyset cursor tie-breaker, used with `completed_before`: of the rows
+    /// completed exactly at that instant, keep only those whose id sorts
+    /// before this one. Ignored when `completed_before` is unset.
+    pub before_id: Option<String>,
     /// Exact status, compared case-insensitively.
     pub status: Option<JobStatus>,
     /// Exact category.
@@ -2349,6 +2357,12 @@ impl HistoryFilter {
         if let Some(before) = self.completed_before {
             args.push(Box::new(before.to_rfc3339()));
             clauses.push(format!("completed_at <= ?{}", args.len()));
+            if let Some(id) = &self.before_id {
+                let at = args.len();
+                args.push(Box::new(id.clone()));
+                // The `<=` above stays a plain range the index can seek on.
+                clauses.push(format!("(completed_at < ?{at} OR h.id < ?{})", args.len()));
+            }
         }
         if let Some(status) = self.status {
             args.push(Box::new(status.to_string()));
@@ -3855,6 +3869,77 @@ mod tests {
         }
         let all = db.history_list(usize::MAX).unwrap();
         (db, all)
+    }
+
+    /// `count` entries named `t00`.. that all completed at the same instant,
+    /// inserted out of id order, plus one newer and one older entry.
+    fn tied_history_db(count: u32) -> Database {
+        let db = Database::open_memory().unwrap();
+        let tied = Utc::now() - chrono::Duration::hours(1);
+        let mut rows: Vec<(String, chrono::DateTime<Utc>)> = (0..count)
+            .map(|i| (format!("t{:02}", (i * 7) % count), tied))
+            .collect();
+        rows.push(("newer".into(), tied + chrono::Duration::seconds(1)));
+        rows.push(("older".into(), tied - chrono::Duration::seconds(1)));
+        for (id, completed_at) in rows {
+            let mut entry = make_history(&id, &id);
+            entry.completed_at = completed_at;
+            db.history_insert(&entry).unwrap();
+        }
+        db
+    }
+
+    fn tied_history_ids() -> Vec<String> {
+        let mut ids = vec!["newer".to_string()];
+        ids.extend((0..10).rev().map(|i| format!("t{i:02}")));
+        ids.push("older".into());
+        ids
+    }
+
+    /// Page through the whole history by cursor, three rows at a time,
+    /// calling `between` after each page with the ids it returned.
+    fn page_by_cursor(db: &Database, mut between: impl FnMut(&[String])) -> Vec<String> {
+        let mut filter = HistoryFilter::default();
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            let (page, _) = db.history_page(&filter, 0, 3).unwrap();
+            let ids: Vec<String> = page.iter().map(|e| e.id.clone()).collect();
+            between(&ids);
+            seen.extend(ids);
+            let Some(last) = page.last() else { break };
+            filter.completed_before = Some(last.completed_at);
+            filter.before_id = Some(last.id.clone());
+        }
+        seen
+    }
+
+    #[test]
+    fn history_cursor_pages_through_tied_timestamps_in_order() {
+        let db = tied_history_db(10);
+        assert_eq!(page_by_cursor(&db, |_| {}), tied_history_ids());
+        // Offset paging uses the same total order.
+        let by_offset: Vec<String> = (0..4)
+            .flat_map(|page| {
+                db.history_page(&HistoryFilter::default(), page * 3, 3)
+                    .unwrap()
+                    .0
+            })
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(by_offset, tied_history_ids());
+    }
+
+    #[test]
+    fn history_cursor_skips_nothing_when_an_exported_row_is_deleted() {
+        let db = tied_history_db(10);
+        let mut deleted = false;
+        let seen = page_by_cursor(&db, |ids| {
+            if !deleted {
+                db.history_remove(&ids[1]).unwrap();
+                deleted = true;
+            }
+        });
+        assert_eq!(seen, tied_history_ids());
     }
 
     #[test]

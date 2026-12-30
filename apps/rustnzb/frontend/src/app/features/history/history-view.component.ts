@@ -968,43 +968,30 @@ export class HistoryViewComponent implements OnInit, OnDestroy {
     this.toast.info(e.output_dir || '(no output path recorded)', 5000);
   }
 
-  /** Every entry matching the current filters, fetched page by page against a stable upper bound. */
+  /**
+   * Every entry matching the current filters, fetched page by page. Each page
+   * resumes after the last row of the one before (`completed_at`, then `id`),
+   * so deleting an entry during the export cannot shift rows past it.
+   */
   fetchAllMatching(): Observable<HistoryEntry[]> {
     const filters = this.filterParams();
-    const fallbackBefore = new Date().toISOString();
-    const page = (offset: number, before?: string) => {
+    const page = (last?: HistoryEntry) => {
       const params: Record<string, string> = {
-        offset: String(offset),
         limit: String(EXPORT_PAGE_SIZE),
         ...filters,
       };
-      if (before) params['before'] = before;
-      return this.api.get<HistoryPage>('/history', params).pipe(
-        map((r) => {
-          const entries = r.entries || [];
-          const snapshotBefore = before ?? entries[0]?.completed_at ?? fallbackBefore;
-          return { offset, entries, total: r.total ?? 0, before: snapshotBefore };
-        }),
-      );
+      if (last) {
+        params['before'] = last.completed_at;
+        params['before_id'] = last.id;
+      }
+      return this.api.get<HistoryPage>('/history', params).pipe(map((r) => r.entries || []));
     };
-    return page(0).pipe(
-      expand((p) => {
-        const next = p.offset + p.entries.length;
-        return p.entries.length > 0 && next < p.total ? page(next, p.before) : EMPTY;
-      }),
-      reduce(
-        (acc, p) => {
-          for (const e of p.entries) {
-            if (!acc.seen.has(e.id)) {
-              acc.seen.add(e.id);
-              acc.entries.push(e);
-            }
-          }
-          return acc;
-        },
-        { seen: new Set<string>(), entries: [] as HistoryEntry[] },
+    return page().pipe(
+      // `total` shrinks when entries are deleted, so only a short page ends it.
+      expand((entries) =>
+        entries.length < EXPORT_PAGE_SIZE ? EMPTY : page(entries[entries.length - 1]),
       ),
-      map((acc) => acc.entries),
+      reduce((acc, entries) => acc.concat(entries), [] as HistoryEntry[]),
     );
   }
 

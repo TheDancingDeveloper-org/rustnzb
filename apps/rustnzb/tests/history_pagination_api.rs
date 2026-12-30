@@ -134,6 +134,30 @@ async fn total_counts_all_entries_and_offset_pages() {
 }
 
 #[tokio::test]
+async fn cursor_returns_the_rows_after_the_last_one_received() {
+    let (state, _dir) = state_with_history();
+
+    let first = list(&state, "limit=3").await;
+    let last = &first["entries"][2];
+    let query = format!(
+        "limit=3&before={}&before_id={}",
+        last["completed_at"].as_str().unwrap(),
+        last["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        ids(&list(&state, &query).await),
+        vec!["h003", "h004", "h005"]
+    );
+
+    let uri: axum::http::Uri = "/api/history?before_id=h002".parse().expect("uri");
+    let q: Query<HistoryQuery> = Query::try_from_uri(&uri).expect("query");
+    match h_history_list(State(state), q).await {
+        Err(err) => assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST),
+        Ok(_) => panic!("before_id without before must be rejected"),
+    }
+}
+
+#[tokio::test]
 async fn filters_apply_before_paging() {
     let (state, _dir) = state_with_history();
 
