@@ -81,6 +81,13 @@ fn is_retained_work_dir(work_dir: &std::path::Path) -> bool {
     }
 }
 
+/// Whether `work_dir` holds files but no [`RETAINED_OUTPUT_MARKER`]. A
+/// directory that cannot be read counts as holding files.
+fn needs_retention_marker(work_dir: &std::path::Path) -> bool {
+    let is_empty = std::fs::read_dir(work_dir).is_ok_and(|mut entries| entries.next().is_none());
+    !is_empty && !is_retained_work_dir(work_dir)
+}
+
 fn cleanup_terminal_work_dir(
     job_id: &str,
     work_dir: &std::path::Path,
@@ -5895,8 +5902,14 @@ impl QueueManager {
             self.job_order.lock().retain(|jid| jid != id);
 
             // Try to clean up work directory. Once a terminal job's history
-            // row exists, that row's cleanup owns the directory.
-            if !history_already_persisted && state.job.work_dir.exists() {
+            // row exists, that row's cleanup owns the directory. A finished job
+            // stays listed briefly, so its row can be deleted before it is: the
+            // output a completed job retained must survive that too.
+            if !history_already_persisted
+                && state.job.status != JobStatus::Completed
+                && !is_retained_work_dir(&state.job.work_dir)
+                && state.job.work_dir.exists()
+            {
                 let _ = std::fs::remove_dir_all(&state.job.work_dir);
             }
 
@@ -7293,7 +7306,8 @@ impl QueueManager {
     /// `incomplete/<id>` and the directory its retry checkpoint names (a retry
     /// reuses an earlier attempt's directory). None for a completed row: its
     /// directory exists only when the output could not be moved, and may hold
-    /// the only copy.
+    /// the only copy. If marking it failed earlier, this tries again, because
+    /// the row is about to stop protecting it.
     fn history_work_dirs(
         &self,
         db: &Database,
@@ -7301,6 +7315,12 @@ impl QueueManager {
         status: JobStatus,
     ) -> Vec<std::path::PathBuf> {
         if status == JobStatus::Completed {
+            if let Ok(root) = std::fs::canonicalize(self.incomplete_dir())
+                && let Some(work_dir) = incomplete_child_dir(&root, &root.join(id))
+                && needs_retention_marker(&work_dir)
+            {
+                mark_retained_work_dir_or_log(&work_dir);
+            }
             return Vec::new();
         }
         let mut dirs = vec![self.incomplete_dir().join(id)];
@@ -7417,9 +7437,7 @@ impl QueueManager {
             let Some(work_dir) = incomplete_child_dir(root, &entry?.path()) else {
                 continue;
             };
-            let is_empty =
-                std::fs::read_dir(&work_dir).is_ok_and(|mut entries| entries.next().is_none());
-            if !is_empty && !is_retained_work_dir(&work_dir) {
+            if needs_retention_marker(&work_dir) {
                 unmarked.insert(work_dir);
             }
         }
@@ -11913,7 +11931,8 @@ mod global_pause_tests {
     const RETRIED_ID: &str = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f";
 
     /// Finish a job in `work_dir` whose output cannot be moved: a regular file
-    /// stands where the complete root belongs.
+    /// stands where the complete root belongs. The job stays in the queue view,
+    /// as every finished job does for a few seconds.
     fn finish_with_failed_move(
         manager: &QueueManager,
         dir: &std::path::Path,
@@ -11927,7 +11946,6 @@ mod global_pause_tests {
         std::fs::write(dir.join("complete"), b"not a directory").unwrap();
         insert_job(manager, completed);
         manager.move_to_history(manager.jobs.lock().get_mut(id).unwrap(), Vec::new());
-        manager.jobs.lock().remove(id);
         std::fs::remove_file(dir.join("complete")).unwrap();
     }
 
@@ -12002,6 +12020,46 @@ mod global_pause_tests {
             manager.move_to_history(manager.jobs.lock().get_mut("newer").unwrap(), Vec::new());
             manager.jobs.lock().remove("newer");
         });
+    }
+
+    /// A finished job stays listed after its history row is written. Removing
+    /// it once that row is deleted must not take the retained output with it.
+    #[tokio::test]
+    async fn retained_output_survives_removing_the_finished_job_after_its_history_row() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let dir = tempdir.path();
+        let work_dir = dir.join("incomplete").join(RETAINED_ID);
+        let manager = file_manager(dir);
+        finish_with_failed_move(&manager, dir, RETAINED_ID, &work_dir);
+        assert!(work_dir.join(RETAINED_OUTPUT_MARKER).exists());
+
+        manager.history_remove(RETAINED_ID).unwrap();
+        assert!(manager.get_job(RETAINED_ID).is_some());
+        manager.remove_job(RETAINED_ID).unwrap();
+
+        assert!(manager.get_job(RETAINED_ID).is_none());
+        assert!(
+            work_dir.join("video.mkv").exists(),
+            "removing the finished job removed the only copy"
+        );
+        restart(manager, dir);
+        assert!(work_dir.join("video.mkv").exists());
+    }
+
+    /// Deleting the row retries a marker that could not be written earlier.
+    #[tokio::test]
+    async fn deleting_a_completed_row_marks_its_unmarked_retained_output() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let dir = tempdir.path();
+        let work_dir = dir.join("incomplete").join(RETAINED_ID);
+        let manager = file_manager(dir);
+        finish_with_failed_move(&manager, dir, RETAINED_ID, &work_dir);
+        std::fs::remove_file(work_dir.join(RETAINED_OUTPUT_MARKER)).unwrap();
+
+        manager.history_remove(RETAINED_ID).unwrap();
+        restart(manager, dir);
+
+        assert!(work_dir.join("video.mkv").exists());
     }
 
     /// A retry reuses the failed attempt's directory. When it completes but
