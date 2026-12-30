@@ -1197,6 +1197,23 @@ fn placement_unproven(job: &NzbJob, stored: Option<&JobCheckpoint>) -> bool {
     })
 }
 
+/// Content articles a finished download did not get, for a job whose live
+/// tracker is gone. `articles_failed` also counts PAR2 articles, whose loss
+/// leaves the content intact, so it is only an upper bound; it is the answer
+/// itself when the job's articles could not be loaded.
+fn missing_content_articles(job: &NzbJob, articles_failed: usize) -> usize {
+    if job.files.is_empty() {
+        return articles_failed;
+    }
+    job.files
+        .iter()
+        .filter(|file| !file.is_par2)
+        .flat_map(|file| &file.articles)
+        .filter(|article| !article.downloaded)
+        .count()
+        .min(articles_failed)
+}
+
 // ---------------------------------------------------------------------------
 // Speed tracker (simple rolling window)
 // ---------------------------------------------------------------------------
@@ -1442,6 +1459,24 @@ impl HopelessTracker {
         self.last_progress_at = Instant::now();
         if !is_par2 {
             self.content_articles_checked += 1;
+        }
+    }
+
+    /// Account for articles an earlier run of the job resolved, so a restart
+    /// neither forgets damage nor skews the failure rate towards it.
+    ///
+    /// The kind of an earlier failure is not persisted. `DecodeError` counts
+    /// as failed without claiming that every server refused the article,
+    /// which only `NotFound` may assert to the parity tier.
+    fn replay_prior_progress(&mut self, prior: &nzb_dispatch::PriorProgress) {
+        self.content_articles_checked += prior.completed_content_articles;
+        for article in &prior.failed {
+            self.record_file_failure(
+                Some(&article.file_id),
+                article.is_par2,
+                article.bytes,
+                nzb_dispatch::ArticleFailureKind::DecodeError,
+            );
         }
     }
 
@@ -3871,7 +3906,35 @@ impl QueueManager {
             }
         }
 
-        self.dispatch.submit_job(&job, progress_tx);
+        let prior = self.dispatch.submit_job(&job, progress_tx);
+
+        // Set up the trackers before the progress handler starts: updates wait
+        // in the channel until then, so none can miss the tracker or be
+        // counted ahead of the earlier runs' articles.
+        {
+            let mut jobs = self.jobs.lock();
+            if let Some(state) = jobs.get_mut(job_id) {
+                state.speed = Arc::clone(&job_speed);
+                // An earlier failure that is fetched again gets counted when
+                // it resolves, so only the skipped ones carry over.
+                state.job.articles_failed = prior.failed.len();
+                let mut tracker = HopelessTracker::new(&state.job);
+                tracker.replay_prior_progress(&prior);
+                info!(
+                    job_id = %job_id,
+                    par2_recovery_volumes = tracker.recovery_capacity_by_set.len(),
+                    par2_recovery_blocks = tracker.recovery_blocks_total,
+                    par2_recovery_bytes = tracker.recovery_capacity_bytes,
+                    content_bytes = tracker.content_bytes,
+                    prior_failed_articles = prior.failed.len(),
+                    prior_failed_content_articles = tracker.content_articles_failed,
+                    prior_content_articles = prior.completed_content_articles,
+                    prior_content_bytes = prior.completed_content_bytes,
+                    "PAR2 recovery capacity initialized"
+                );
+                state.hopeless_tracker = Some(tracker);
+            }
+        }
 
         // Spawn the per-job progress handler and record its handle.
         let qm = Arc::clone(self);
@@ -3881,23 +3944,8 @@ impl QueueManager {
             qm.handle_progress(jid, progress_rx, speed_for_task).await;
         });
 
-        // Update the existing map entry with the handle and trackers.
-        {
-            let mut jobs = self.jobs.lock();
-            if let Some(state) = jobs.get_mut(job_id) {
-                state.progress_handle = Some(progress_handle);
-                state.speed = Arc::clone(&job_speed);
-                let tracker = HopelessTracker::new(&state.job);
-                info!(
-                    job_id = %job_id,
-                    par2_recovery_volumes = tracker.recovery_capacity_by_set.len(),
-                    par2_recovery_blocks = tracker.recovery_blocks_total,
-                    par2_recovery_bytes = tracker.recovery_capacity_bytes,
-                    content_bytes = tracker.content_bytes,
-                    "PAR2 recovery capacity initialized"
-                );
-                state.hopeless_tracker = Some(tracker);
-            }
+        if let Some(state) = self.jobs.lock().get_mut(job_id) {
+            state.progress_handle = Some(progress_handle);
         }
     }
 
@@ -4821,10 +4869,11 @@ impl QueueManager {
             Self::claim_output_dir(state);
             let du = state.direct_unpacker.take();
             let pw = state.job.password.clone();
-            let content_failed = state
-                .hopeless_tracker
-                .as_ref()
-                .map_or(articles_failed, |tracker| tracker.content_articles_failed);
+            // Post-processing resumed after a restart has no live tracker.
+            let content_failed = state.hopeless_tracker.as_ref().map_or_else(
+                || missing_content_articles(&state.job, articles_failed),
+                |tracker| tracker.content_articles_failed,
+            );
             (
                 state.job.work_dir.clone(),
                 state.job.output_dir.clone(),
@@ -8264,14 +8313,17 @@ impl QueueManager {
             let mut last_progress_at = None;
             let mut failure_code = None;
 
-            let nzb_data = if was_active || was_finished {
+            let nzb_data = if was_active || was_post_processing || was_finished {
                 let db = self.db.lock();
                 db.queue_get_nzb_data(&job_id).unwrap_or(None)
             } else {
                 None
             };
 
-            if was_active {
+            // Interrupted post-processing needs the articles too: they tell
+            // missing content from missing PAR2 data, and the checkpoint saved
+            // next would otherwise drop them.
+            if was_active || was_post_processing {
                 // Re-parse NZB to populate files and articles
                 if let Some(ref data) = nzb_data {
                     match nzb_parser::parse_nzb(&job.name, data) {
@@ -8283,7 +8335,9 @@ impl QueueManager {
                         }
                     }
                 }
+            }
 
+            if was_active {
                 // Load and apply checkpoint to mark downloaded articles
                 let checkpoint_data = {
                     let db = self.db.lock();
@@ -8331,6 +8385,9 @@ impl QueueManager {
                     .as_deref()
                     .and_then(|data| serde_json::from_slice::<JobCheckpoint>(data).ok())
                 {
+                    if was_post_processing {
+                        apply_checkpoint(&mut job, &checkpoint);
+                    }
                     output_dir_claimed = restore_claimed_output_dir(&mut job, &checkpoint);
                     (prior_download_secs, carried_bytes) =
                         restore_checkpoint_accounting(&mut job, &checkpoint);
@@ -13195,6 +13252,65 @@ mod hopeless_tests {
 
     fn fail(t: &mut HopelessTracker, file: &str, kind: nzb_dispatch::ArticleFailureKind) {
         t.record_file_failure(Some(file), false, 750_000, kind);
+    }
+
+    fn skipped(file_id: &str, segment_number: u32, is_par2: bool) -> nzb_dispatch::SkippedArticle {
+        nzb_dispatch::SkippedArticle {
+            file_id: file_id.into(),
+            segment_number,
+            bytes: 750_000,
+            is_par2,
+        }
+    }
+
+    #[test]
+    fn replayed_failures_count_without_being_confirmed_missing() {
+        let mut t = make_tracker(20, 4);
+        t.replay_prior_progress(&nzb_dispatch::PriorProgress {
+            failed: vec![skipped("content", 3, false), skipped("volume", 1, true)],
+            completed_content_articles: 7,
+            ..Default::default()
+        });
+        assert_eq!(t.content_articles_checked, 8);
+        assert_eq!(t.content_articles_failed, 1);
+        assert_eq!(t.content_bytes_missing, 750_000);
+        assert_eq!(t.recovery_bytes_unavailable, 750_000);
+        assert_eq!(t.recovery_blocks_unavailable, 1);
+        assert_eq!(t.damaged_slices_lower_bound(), 0);
+    }
+
+    #[test]
+    fn replayed_par2_failures_leave_content_intact() {
+        let mut t = make_tracker(20, 4);
+        t.replay_prior_progress(&nzb_dispatch::PriorProgress {
+            failed: vec![skipped("volume", 1, true), skipped("volume", 2, true)],
+            ..Default::default()
+        });
+        assert_eq!(t.content_articles_failed, 0);
+        assert_eq!(t.content_bytes_missing, 0);
+        assert_eq!(t.recovery_bytes_unavailable, 1_500_000);
+    }
+
+    /// 90 articles downloaded and 5 failed before the restart; then the next
+    /// 5 fail. That is 10 failures in 100, not 10 in 10.
+    #[test]
+    fn replayed_successes_prevent_a_false_early_abort() {
+        let resume = |completed_content_articles| {
+            let mut t = make_tracker(200, 0);
+            t.replay_prior_progress(&nzb_dispatch::PriorProgress {
+                failed: (1..=5).map(|n| skipped("content", n, false)).collect(),
+                completed_content_articles,
+                ..Default::default()
+            });
+            for _ in 0..5 {
+                t.record_failure(false, 750_000, nzb_dispatch::ArticleFailureKind::NotFound);
+            }
+            t.check(true, true, 90.0)
+        };
+        let healthy = resume(90);
+        assert!(healthy.is_none(), "{:?}", healthy.map(|a| a.reason));
+        // Without the earlier successes the same failures look fatal.
+        assert_eq!(resume(0).expect("10 of 10 failed").tier, "early_failure");
     }
 
     /// rustnzb#302 case 1: 142 content articles of 722,391 bytes, 11

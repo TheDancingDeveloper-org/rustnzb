@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::bandwidth::BandwidthLimiter;
 use crate::download_engine::{
-    ConnectionTracker, ProgressUpdate, ServerHealthSnapshot, WorkerPool, build_job_submission,
+    ConnectionTracker, PriorProgress, ProgressUpdate, ServerHealthSnapshot, WorkerPool, build_job_submission,
 };
 use nzb_core::config::ServerConfig;
 use nzb_core::models::NzbJob;
@@ -39,7 +39,11 @@ pub trait DispatchEngine: Send + Sync {
     /// Register a new job and begin dispatching its unfinished articles.
     /// Progress is streamed to `progress_tx` as `ProgressUpdate`s; the
     /// channel is closed when the job reaches a terminal state.
-    fn submit_job(&self, job: &NzbJob, progress_tx: mpsc::Sender<ProgressUpdate>);
+    ///
+    /// Returns the articles earlier runs of the job already resolved. They
+    /// produce no `ProgressUpdate`, so account for them before reading the
+    /// channel.
+    fn submit_job(&self, job: &NzbJob, progress_tx: mpsc::Sender<ProgressUpdate>) -> PriorProgress;
 
     /// Pause dispatch for `job_id`. In-flight articles finish; no new work
     /// is popped for this job until [`resume_job`](Self::resume_job).
@@ -205,7 +209,7 @@ impl DispatchEngine for DispatchHandle {
         self.0.start();
     }
 
-    fn submit_job(&self, job: &NzbJob, progress_tx: mpsc::Sender<ProgressUpdate>) {
+    fn submit_job(&self, job: &NzbJob, progress_tx: mpsc::Sender<ProgressUpdate>) -> PriorProgress {
         let enabled_server_ids = self
             .0
             .servers
@@ -214,8 +218,9 @@ impl DispatchEngine for DispatchHandle {
             .filter(|server| server.enabled)
             .map(|server| server.id.clone())
             .collect::<Vec<_>>();
-        let (ctx, items) = build_job_submission(job, progress_tx, &enabled_server_ids);
+        let (ctx, items, prior) = build_job_submission(job, progress_tx, &enabled_server_ids);
         self.0.submit_job(ctx, items);
+        prior
     }
 
     fn pause_job(&self, job_id: &str) {
