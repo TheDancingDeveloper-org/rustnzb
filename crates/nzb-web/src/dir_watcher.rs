@@ -1,21 +1,33 @@
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
-use notify::{Event, EventKind, RecursiveMode, Watcher};
-use tokio::sync::mpsc;
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use parking_lot::Mutex;
+use tokio::sync::Notify;
+use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use crate::nzb_archive::extract_nzbs;
+use crate::nzb_core::models::NzbJob;
 use crate::queue_manager::QueueManager;
 
 const MAX_WATCHED_NZB_BYTES: usize = 100 * 1024 * 1024;
-/// Interval between the size checks that decide a dropped file is complete.
-const SETTLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
-/// Give up waiting for a file that never stops changing and process it anyway.
-const MAX_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_mins(10);
+/// How long a file must stay unchanged before it is read, and the interval
+/// between checks of the pending files.
+const SETTLE_INTERVAL: Duration = Duration::from_millis(500);
+/// How long a file that is not a complete NZB must stay unchanged before it is
+/// moved to failed/. Until then its writer may only have paused.
+const QUIET_PERIOD: Duration = Duration::from_mins(1);
+/// Log a warning each time a file has kept changing for this long.
+const MAX_SETTLE_WAIT: Duration = Duration::from_mins(10);
+/// How often the folder is listed when changes to it cannot be watched, or
+/// when the last listing failed.
+const FALLBACK_RESCAN_INTERVAL: Duration = Duration::from_secs(30);
 /// File name endings the watcher imports.
 const WATCHED_SUFFIXES: [&str; 4] = [".nzb", ".nzb.gz", ".nzb.bz2", ".zip"];
 /// Subdirectory of the watch folder that holds claimed files, each in a
@@ -28,9 +40,113 @@ const LEGACY_CLAIM_SUFFIX: &str = ".processing";
 /// Longest file name, in bytes, that common filesystems accept.
 const MAX_FILE_NAME_BYTES: usize = 255;
 
+/// Size and modification time of a file; a change means it is being written.
+type Snapshot = (u64, Option<SystemTime>);
+
+/// A job parsed from a watched file, with the NZB it came from.
+type ParsedNzb = (NzbJob, Vec<u8>);
+
+/// The files seen in the watch folder and not imported yet, by name.
+type PendingFiles = BTreeMap<OsString, PendingFile>;
+
+struct PendingFile {
+    snapshot: Snapshot,
+    /// When `snapshot` was first seen.
+    unchanged_since: Instant,
+    /// The file was read in its current state and could not be imported.
+    rejected: bool,
+    /// When to warn that the file is still changing.
+    warn_at: Instant,
+}
+
+impl PendingFile {
+    fn new(snapshot: Snapshot) -> Self {
+        let now = Instant::now();
+        Self {
+            snapshot,
+            unchanged_since: now,
+            rejected: false,
+            warn_at: now + MAX_SETTLE_WAIT,
+        }
+    }
+}
+
+/// What the filesystem watcher reported since the last look. Its size is
+/// bounded by the number of distinct names, however many events arrive, so the
+/// watcher's callback never waits for the import loop.
+#[derive(Default)]
+struct Changes {
+    reported: Mutex<Reported>,
+    wake: Notify,
+}
+
+#[derive(Default)]
+struct Reported {
+    names: HashSet<OsString>,
+    /// Events may have been lost: list the whole folder again.
+    rescan: bool,
+}
+
+impl Changes {
+    fn record(&self, event: notify::Result<Event>) {
+        match event {
+            Ok(event) if event.need_rescan() || event.kind.is_other() => self.request_rescan(),
+            Ok(Event {
+                kind: EventKind::Any | EventKind::Create(_) | EventKind::Modify(_),
+                paths,
+                ..
+            }) => {
+                // The watch is not recursive, so the name identifies the file.
+                // The path may not: some platforms report a resolved one.
+                let mut names = paths
+                    .iter()
+                    .filter(|path| DirWatcher::is_nzb_file(path))
+                    .filter_map(|path| path.file_name())
+                    .map(OsStr::to_os_string)
+                    .peekable();
+                if names.peek().is_some() {
+                    self.reported.lock().names.extend(names);
+                    self.wake.notify_one();
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(error = %e, "Watch folder event error; listing the folder again");
+                self.request_rescan();
+            }
+        }
+    }
+
+    fn request_rescan(&self) {
+        self.reported.lock().rescan = true;
+        self.wake.notify_one();
+    }
+
+    fn take(&self) -> Reported {
+        std::mem::take(&mut *self.reported.lock())
+    }
+}
+
+#[cfg(test)]
+type Hook = Box<dyn Fn(&Path) + Send + Sync>;
+
+/// Points at which a test can act in the middle of the watcher's work.
+#[cfg(test)]
+#[derive(Default)]
+struct Hooks {
+    /// Called with the watch folder.
+    after_listing: Option<Hook>,
+    /// Called with the file that was read.
+    after_read: Option<Hook>,
+}
+
 pub struct DirWatcher {
     watch_dir: PathBuf,
     queue_manager: Arc<QueueManager>,
+    settle_interval: Duration,
+    quiet_period: Duration,
+    #[cfg(test)]
+    hooks: Hooks,
 }
 
 impl DirWatcher {
@@ -38,6 +154,10 @@ impl DirWatcher {
         Self {
             watch_dir,
             queue_manager,
+            settle_interval: SETTLE_INTERVAL,
+            quiet_period: QUIET_PERIOD,
+            #[cfg(test)]
+            hooks: Hooks::default(),
         }
     }
 
@@ -50,41 +170,192 @@ impl DirWatcher {
             return;
         }
 
-        // Process any existing .nzb files first
-        self.process_existing_files().await;
-
-        // Set up file watcher
-        let (tx, mut rx) = mpsc::channel(100);
-
-        let _watcher = {
-            let tx = tx.clone();
-            let mut watcher =
-                notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
-                    if let Ok(event) = res {
-                        let _ = tx.blocking_send(event);
-                    }
-                })
-                .expect("Failed to create file watcher");
-
-            watcher
-                .watch(&self.watch_dir, RecursiveMode::NonRecursive)
-                .expect("Failed to watch directory");
-            watcher // keep alive
+        // Watch before the first listing, so that a file which arrives during
+        // or after it is reported.
+        let changes = Arc::new(Changes::default());
+        let watcher = match self.watch(&changes) {
+            Ok(watcher) => Some(watcher), // keep alive
+            Err(e) => {
+                error!(
+                    error = %e,
+                    dir = %self.watch_dir.display(),
+                    "Failed to watch the watch folder for changes; listing it every {} seconds instead",
+                    FALLBACK_RESCAN_INTERVAL.as_secs()
+                );
+                None
+            }
         };
 
-        // Process events
-        while let Some(event) = rx.recv().await {
-            match event.kind {
-                EventKind::Create(_) | EventKind::Modify(_) => {
-                    for path in &event.paths {
-                        if Self::is_nzb_file(path) {
-                            self.process_file(path).await;
-                        }
-                    }
+        // Before anything is claimed, so that only leftovers are reported.
+        self.warn_about_leftover_claims();
+
+        self.import_changes(&changes, watcher.is_some()).await;
+    }
+
+    fn watch(&self, changes: &Arc<Changes>) -> notify::Result<RecommendedWatcher> {
+        let changes = Arc::clone(changes);
+        let mut watcher = notify::recommended_watcher(move |event| changes.record(event))?;
+        watcher.watch(&self.watch_dir, RecursiveMode::NonRecursive)?;
+        Ok(watcher)
+    }
+
+    /// List the folder once, then import files as they are reported and
+    /// settle. `watching` tells whether anything reports to `changes`.
+    async fn import_changes(&self, changes: &Changes, watching: bool) {
+        let mut pending = PendingFiles::new();
+        let mut rescan_at = None;
+        changes.request_rescan();
+        loop {
+            if rescan_at.is_some_and(|at| Instant::now() >= at) {
+                changes.request_rescan();
+            }
+            if let Some(listed) = self.collect(changes, &mut pending) {
+                rescan_at =
+                    (!listed || !watching).then(|| Instant::now() + FALLBACK_RESCAN_INTERVAL);
+            }
+            self.check_pending(&mut pending).await;
+
+            if !pending.is_empty() {
+                tokio::time::sleep(self.settle_interval).await;
+            } else if let Some(at) = rescan_at {
+                tokio::select! {
+                    () = tokio::time::sleep_until(at) => {}
+                    () = changes.wake.notified() => {}
                 }
-                _ => {}
+            } else {
+                changes.wake.notified().await;
             }
         }
+    }
+
+    /// Add the reported files to `pending`, and every file in the folder if a
+    /// rescan is due. Returns whether that rescan succeeded, if there was one.
+    fn collect(&self, changes: &Changes, pending: &mut PendingFiles) -> Option<bool> {
+        // Taken before the listing: what is reported during it stays for the
+        // next round.
+        let Reported { mut names, rescan } = changes.take();
+        let listed = rescan.then(|| match self.watched_names() {
+            Ok(found) => {
+                names.extend(found);
+                true
+            }
+            Err(e) => {
+                warn!(error = %e, "Failed to read watch directory");
+                false
+            }
+        });
+        for name in names {
+            // A file that is already pending is looked at anyway, and one that
+            // is gone was imported or removed since it was reported.
+            if !pending.contains_key(&name)
+                && let Some(snapshot) = Self::snapshot(&self.watch_dir.join(&name))
+            {
+                pending.insert(name, PendingFile::new(snapshot));
+            }
+        }
+        listed
+    }
+
+    fn watched_names(&self) -> std::io::Result<Vec<OsString>> {
+        let names = std::fs::read_dir(&self.watch_dir)?
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| Self::is_nzb_file(Path::new(name)))
+            .collect();
+        #[cfg(test)]
+        if let Some(hook) = &self.hooks.after_listing {
+            hook(&self.watch_dir);
+        }
+        Ok(names)
+    }
+
+    fn snapshot(path: &Path) -> Option<Snapshot> {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()))
+    }
+
+    /// Look at each pending file once and import those that are complete. No
+    /// file waits for another to settle; files are read one at a time, which
+    /// bounds the memory used.
+    async fn check_pending(&self, pending: &mut PendingFiles) {
+        let names: Vec<OsString> = pending.keys().cloned().collect();
+        for name in names {
+            if let Some(file) = pending.get_mut(&name)
+                && self.check_file(&name, file).await
+            {
+                pending.remove(&name);
+            }
+        }
+    }
+
+    /// Import `name` if it has settled and is complete. Returns `true` once
+    /// there is nothing left to wait for.
+    async fn check_file(&self, name: &OsStr, file: &mut PendingFile) -> bool {
+        let path = self.watch_dir.join(name);
+        let now = Instant::now();
+        let Some(snapshot) = Self::snapshot(&path) else {
+            debug!(file = %path.display(), "Watched file vanished before it was imported");
+            return true;
+        };
+        if snapshot != file.snapshot {
+            file.snapshot = snapshot;
+            file.unchanged_since = now;
+            file.rejected = false;
+            if now >= file.warn_at {
+                warn!(file = %path.display(), "Watched file is still changing; it is imported once it is complete");
+                file.warn_at = now + MAX_SETTLE_WAIT;
+            }
+            return false;
+        }
+        let unchanged_for = now - file.unchanged_since;
+        // A rejected file is read once more before it is given up on.
+        let wait = if file.rejected {
+            self.quiet_period
+        } else {
+            self.settle_interval
+        };
+        if unchanged_for < wait {
+            return false;
+        }
+
+        let parsed = {
+            let (path, name) = (path.clone(), name.to_os_string());
+            tokio::task::spawn_blocking(move || Self::read_nzbs(&path, &name))
+                .await
+                .unwrap_or_else(|e| Err(format!("reading it was interrupted: {e}")))
+        };
+        #[cfg(test)]
+        if let Some(hook) = &self.hooks.after_read {
+            hook(&path);
+        }
+        if Self::snapshot(&path) != Some(snapshot) {
+            // It changed while it was read; the next check starts over.
+            debug!(file = %path.display(), "Watched file changed while it was read");
+            return false;
+        }
+        if let Err(e) = &parsed
+            && unchanged_for < self.quiet_period
+        {
+            info!(
+                reason = %e,
+                file = %path.display(),
+                "Watched file is not a complete NZB yet; it is moved to failed/ if it stays unchanged for {} seconds",
+                self.quiet_period.as_secs()
+            );
+            file.rejected = true;
+            return false;
+        }
+        if let Err(e) = self.import(&path, name, parsed) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return true;
+            }
+            warn!(error = %e, file = %path.display(), "Failed to claim watched NZB; trying again later");
+            file.unchanged_since = Instant::now();
+            file.rejected = true;
+            return false;
+        }
+        true
     }
 
     /// Watched names: `.nzb`, plus `.nzb.gz`, `.nzb.bz2`, and `.zip` archives
@@ -95,26 +366,6 @@ impl DirWatcher {
             let name = name.to_string_lossy();
             WATCHED_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
         })
-    }
-
-    async fn process_existing_files(&self) {
-        // Before anything is claimed, so that only leftovers are reported.
-        self.warn_about_leftover_claims();
-
-        let entries = match std::fs::read_dir(&self.watch_dir) {
-            Ok(e) => e,
-            Err(e) => {
-                warn!(error = %e, "Failed to read watch directory");
-                return;
-            }
-        };
-
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if Self::is_nzb_file(&path) {
-                self.process_file(&path).await;
-            }
-        }
     }
 
     /// Log a warning for each file that an interrupted run, or a failed final
@@ -168,35 +419,6 @@ impl DirWatcher {
         }
 
         leftovers
-    }
-
-    /// Wait until `path` stops changing: its size and modification time
-    /// must be identical across two checks `interval` apart. Returns `false`
-    /// if the file disappeared.
-    async fn wait_until_stable(path: &Path, interval: std::time::Duration) -> bool {
-        let snapshot = |path: &Path| {
-            std::fs::symlink_metadata(path)
-                .ok()
-                .map(|m| (m.len(), m.modified().ok()))
-        };
-        let started = tokio::time::Instant::now();
-        let Some(mut previous) = snapshot(path) else {
-            return false;
-        };
-        loop {
-            tokio::time::sleep(interval).await;
-            let Some(current) = snapshot(path) else {
-                return false;
-            };
-            if current == previous {
-                return true;
-            }
-            if started.elapsed() >= MAX_SETTLE_WAIT {
-                warn!(file = %path.display(), "Watched file is still changing; processing it anyway");
-                return true;
-            }
-            previous = current;
-        }
     }
 
     /// Move `path` into a fresh directory under `processing/`, keeping its
@@ -273,38 +495,27 @@ impl DirWatcher {
         std::fs::remove_file(from)
     }
 
-    async fn process_file(&self, path: &Path) {
-        // Several events can fire for one file while it is being written; a
-        // later one finds it already claimed and gone.
-        if !Self::wait_until_stable(path, SETTLE_INTERVAL).await {
-            debug!(file = %path.display(), "Watched file vanished before it settled");
-            return;
-        }
-        let Some(file_name) = path.file_name().map(|name| name.to_os_string()) else {
-            return;
-        };
-
+    /// Claim `path`, enqueue what was parsed from it, and move it to processed/
+    /// or failed/. Fails only if the file could not be claimed.
+    fn import(
+        &self,
+        path: &Path,
+        file_name: &OsStr,
+        parsed: Result<Vec<ParsedNzb>, String>,
+    ) -> std::io::Result<()> {
         // Claim the file before enqueueing so that, whatever happens next,
         // it is never imported a second time.
-        let claimed = match self.claim(path, &file_name) {
-            Ok(claimed) => claimed,
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    warn!(error = %e, file = %path.display(), "Failed to claim watched NZB");
-                }
-                return;
-            }
-        };
+        let claimed = self.claim(path, file_name)?;
 
         info!(file = %path.display(), "Processing NZB from watch directory");
-        let destination = match self.enqueue_claimed(&claimed, &file_name).await {
+        let destination = match parsed.and_then(|nzbs| self.enqueue(nzbs)) {
             Ok(()) => "processed",
             Err(e) => {
                 warn!(error = %e, file = %path.display(), "Failed to import NZB from watch dir; moving it to failed/");
                 "failed"
             }
         };
-        if let Err(e) = self.move_into(&claimed, destination, &file_name) {
+        if let Err(e) = self.move_into(&claimed, destination, file_name) {
             warn!(
                 error = %e,
                 file = %claimed.display(),
@@ -315,36 +526,51 @@ impl DirWatcher {
         {
             debug!(error = %e, dir = %claim_dir.display(), "Failed to remove an empty claim directory");
         }
+        Ok(())
     }
 
-    /// Read, unpack and enqueue the claimed copy. One watched file can hold
-    /// several NZBs (a zip of them), so every member is enqueued and any
-    /// failure moves the whole file to failed/.
-    async fn enqueue_claimed(&self, claimed: &Path, file_name: &OsStr) -> Result<(), String> {
-        let raw_data = Self::read_limited(claimed).map_err(|e| format!("read failed: {e}"))?;
+    /// Read, unpack and parse a watched file. One file can hold several NZBs
+    /// (a zip of them); if any of them is unusable, so is the whole file.
+    fn read_nzbs(path: &Path, file_name: &OsStr) -> Result<Vec<ParsedNzb>, String> {
+        let raw_data = Self::read_limited(path).map_err(|e| format!("read failed: {e}"))?;
         // Lossy keeps the ASCII suffix, which selects the archive format.
         let nzbs = extract_nzbs(&file_name.to_string_lossy(), &raw_data)
             .map_err(|e| format!("unpack failed: {e}"))?;
         if nzbs.is_empty() {
             return Err("archive contains no NZBs".into());
         }
-        for (nzb_name, data) in nzbs {
-            // Archive entries may carry directories; the job is named after
-            // the NZB itself, without its extension.
-            let base = nzb_name.rsplit(['/', '\\']).next().unwrap_or(&nzb_name);
-            // SABnzbd's `name{{password}}` convention: split the password
-            // off before parse_nzb sanitizes the name.
-            let (base, password) = match crate::nzb_core::path::split_job_password(base) {
-                Some((name, password)) => (name, Some(password).filter(|pw| !pw.is_empty())),
-                None => (base.to_string(), None),
-            };
-            let name = strip_nzb_suffix(&base);
-            let name = if name.is_empty() { "unknown" } else { name };
-            let mut job = crate::nzb_core::nzb_parser::parse_nzb(name, &data)
-                .map_err(|e| format!("parse failed for {nzb_name}: {e}"))?;
-            if password.is_some() {
-                job.password = password;
-            }
+        nzbs.into_iter()
+            .map(|(nzb_name, data)| Self::parse(&nzb_name, &data).map(|job| (job, data)))
+            .collect()
+    }
+
+    fn parse(nzb_name: &str, data: &[u8]) -> Result<NzbJob, String> {
+        // Archive entries may carry directories; the job is named after
+        // the NZB itself, without its extension.
+        let base = nzb_name.rsplit(['/', '\\']).next().unwrap_or(nzb_name);
+        // SABnzbd's `name{{password}}` convention: split the password
+        // off before parse_nzb sanitizes the name.
+        let (base, password) = match crate::nzb_core::path::split_job_password(base) {
+            Some((name, password)) => (name, Some(password).filter(|pw| !pw.is_empty())),
+            None => (base.to_string(), None),
+        };
+        let name = strip_nzb_suffix(&base);
+        let name = if name.is_empty() { "unknown" } else { name };
+        let mut job = crate::nzb_core::nzb_parser::parse_nzb(name, data)
+            .map_err(|e| format!("parse failed for {nzb_name}: {e}"))?;
+        if !xml_elements_are_closed(data) {
+            return Err(format!(
+                "parse failed for {nzb_name}: it ends before its XML does"
+            ));
+        }
+        if password.is_some() {
+            job.password = password;
+        }
+        Ok(job)
+    }
+
+    fn enqueue(&self, nzbs: Vec<ParsedNzb>) -> Result<(), String> {
+        for (mut job, data) in nzbs {
             job.work_dir = self.queue_manager.incomplete_dir().join(&job.id);
             job.output_dir = self.queue_manager.complete_dir().join(&job.name);
             std::fs::create_dir_all(&job.work_dir)
@@ -363,6 +589,13 @@ impl DirWatcher {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "watched NZB symlinks are not supported",
+            ));
+        }
+        // Opening a named pipe would wait for a writer.
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
             ));
         }
         if metadata.len() > MAX_WATCHED_NZB_BYTES as u64 {
@@ -384,6 +617,78 @@ impl DirWatcher {
         }
         Ok(data)
     }
+}
+
+/// Whether every element opened in `data` is closed again. `parse_nzb` accepts
+/// an NZB that ends between two elements, which is what a paused writer leaves
+/// behind. `data` must have passed `parse_nzb`, which checks that the tags are
+/// well-formed and match.
+fn xml_elements_are_closed(data: &[u8]) -> bool {
+    /// Length of `rest` up to and including the first `end` after `from`.
+    fn through(rest: &[u8], from: usize, end: &[u8]) -> Option<usize> {
+        let at = rest
+            .get(from..)?
+            .windows(end.len())
+            .position(|window| window == end)?;
+        Some(from + at + end.len())
+    }
+
+    /// Length of a tag. A quoted attribute value may contain `>`.
+    fn tag_len(rest: &[u8]) -> Option<usize> {
+        let mut quote = None;
+        let end = rest.iter().position(|&byte| {
+            match (quote, byte) {
+                (None, b'>') => return true,
+                (None, b'"' | b'\'') => quote = Some(byte),
+                (Some(open), _) if open == byte => quote = None,
+                _ => {}
+            }
+            false
+        })?;
+        Some(end + 1)
+    }
+
+    /// Length of a `<!DOCTYPE>`, which may contain further declarations.
+    fn declaration_len(rest: &[u8]) -> Option<usize> {
+        let mut open = 0usize;
+        let end = rest.iter().position(|&byte| {
+            match byte {
+                b'<' => open += 1,
+                b'>' => open -= 1,
+                _ => {}
+            }
+            open == 0
+        })?;
+        Some(end + 1)
+    }
+
+    let mut depth = 0usize;
+    let mut rest = data;
+    while let Some(start) = rest.iter().position(|&byte| byte == b'<') {
+        rest = &rest[start..];
+        let len = if rest.starts_with(b"<!--") {
+            through(rest, 4, b"-->")
+        } else if rest.starts_with(b"<![CDATA[") {
+            through(rest, 9, b"]]>")
+        } else if rest.starts_with(b"<?") {
+            through(rest, 2, b"?>")
+        } else if rest.starts_with(b"<!") {
+            declaration_len(rest)
+        } else {
+            let len = tag_len(rest);
+            if rest.starts_with(b"</") {
+                depth = depth.saturating_sub(1);
+            } else if len.is_some_and(|len| !rest[..len].ends_with(b"/>")) {
+                depth += 1;
+            }
+            len
+        };
+        let Some(len) = len else {
+            return false;
+        };
+        rest = &rest[len..];
+    }
+    depth == 0
 }
 
 /// Remove one trailing `.nzb`, in any letter case: zip members are accepted
@@ -437,37 +742,6 @@ mod tests {
         assert!(!DirWatcher::is_nzb_file(Path::new("release.gz")));
         assert!(!DirWatcher::is_nzb_file(Path::new("release.NZB")));
         assert!(!DirWatcher::is_nzb_file(Path::new("release.txt")));
-    }
-
-    #[tokio::test]
-    async fn waits_until_a_growing_file_stops_changing() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("growing.nzb");
-        std::fs::write(&path, b"a").unwrap();
-
-        let writer_path = path.clone();
-        let writer = tokio::spawn(async move {
-            for _ in 0..8 {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                let mut file = std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&writer_path)
-                    .unwrap();
-                std::io::Write::write_all(&mut file, b"a").unwrap();
-            }
-        });
-
-        let interval = std::time::Duration::from_millis(150);
-        assert!(DirWatcher::wait_until_stable(&path, interval).await);
-        writer.await.unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 9);
-    }
-
-    #[tokio::test]
-    async fn settle_wait_reports_a_vanished_file() {
-        let temp = tempfile::tempdir().unwrap();
-        let interval = std::time::Duration::from_millis(10);
-        assert!(!DirWatcher::wait_until_stable(&temp.path().join("gone.nzb"), interval).await);
     }
 
     #[test]
@@ -534,11 +808,31 @@ mod tests {
             path
         }
 
+        fn watcher(&self) -> DirWatcher {
+            DirWatcher::new(self.watch_dir.clone(), self.queue.clone())
+        }
+
+        /// A watcher that does not take long to decide.
+        fn quick_watcher(&self) -> DirWatcher {
+            DirWatcher {
+                settle_interval: Duration::from_millis(10),
+                quiet_period: Duration::from_millis(40),
+                ..self.watcher()
+            }
+        }
+
         /// What a start of the watcher does with the files already there.
         async fn scan(&self) {
-            DirWatcher::new(self.watch_dir.clone(), self.queue.clone())
-                .process_existing_files()
-                .await;
+            let watcher = self.quick_watcher();
+            watcher.warn_about_leftover_claims();
+            let changes = Changes::default();
+            changes.request_rescan();
+            let mut pending = PendingFiles::new();
+            watcher.collect(&changes, &mut pending);
+            while !pending.is_empty() {
+                watcher.check_pending(&mut pending).await;
+                tokio::time::sleep(watcher.settle_interval).await;
+            }
         }
 
         fn names_in(&self, subdir: &str) -> Vec<OsString> {
@@ -564,12 +858,21 @@ mod tests {
     }
 
     fn zip_of(members: &[&str]) -> Vec<u8> {
+        let members: Vec<_> = members
+            .iter()
+            .enumerate()
+            .map(|(index, member)| (*member, nzb(&format!("member{index}"))))
+            .collect();
+        zip_with(&members)
+    }
+
+    fn zip_with(members: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        for (index, member) in members.iter().enumerate() {
+        for (name, data) in members {
             writer
-                .start_file(*member, zip::write::SimpleFileOptions::default())
+                .start_file(*name, zip::write::SimpleFileOptions::default())
                 .unwrap();
-            std::io::Write::write_all(&mut writer, &nzb(&format!("member{index}"))).unwrap();
+            std::io::Write::write_all(&mut writer, data).unwrap();
         }
         writer.finish().unwrap().into_inner()
     }
@@ -733,9 +1036,8 @@ mod tests {
 
         // The returned paths, not captured logs: tracing caches per process
         // whether a callsite is enabled, so parallel tests would interfere.
-        let watcher = DirWatcher::new(fixture.watch_dir.clone(), fixture.queue.clone());
         assert_eq!(
-            watcher.warn_about_leftover_claims(),
+            fixture.watcher().warn_about_leftover_claims(),
             [current.clone(), legacy.clone()]
         );
 
@@ -800,5 +1102,362 @@ mod tests {
                 assert_eq!(std::fs::read(dir.join(&numbered)).unwrap(), data);
             }
         }
+    }
+
+    /// Drives a watcher step by step on Tokio's paused clock, with its
+    /// production timing: nothing here depends on how fast the test runs.
+    struct Driver {
+        watcher: DirWatcher,
+        changes: Changes,
+        pending: PendingFiles,
+    }
+
+    impl Driver {
+        fn new(watcher: DirWatcher) -> Self {
+            Self {
+                watcher,
+                changes: Changes::default(),
+                pending: PendingFiles::new(),
+            }
+        }
+
+        fn report(&mut self, kind: EventKind, name: &str) {
+            let path = self.watcher.watch_dir.join(name);
+            self.changes.record(Ok(Event::new(kind).add_path(path)));
+        }
+
+        /// One round of the watcher's loop, after the clock moved by `time`.
+        async fn step(&mut self, time: Duration) {
+            tokio::time::advance(time).await;
+            self.watcher.collect(&self.changes, &mut self.pending);
+            self.watcher.check_pending(&mut self.pending).await;
+        }
+
+        /// The rounds the watcher does in `time`.
+        async fn steps(&mut self, time: Duration) {
+            let end = Instant::now() + time;
+            while Instant::now() < end {
+                self.step(SETTLE_INTERVAL).await;
+            }
+        }
+    }
+
+    const CREATED: EventKind = EventKind::Create(notify::event::CreateKind::File);
+    const MODIFIED: EventKind = EventKind::Modify(notify::event::ModifyKind::Any);
+
+    fn append(path: &Path, data: &[u8]) {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        std::io::Write::write_all(&mut file, data).unwrap();
+    }
+
+    fn nzb_of_two_files() -> String {
+        let file = |name: &str| {
+            format!(
+                r#"<file subject="{name}" date="0" poster="test@test"><groups><group>alt.test</group></groups><segments><segment number="1" bytes="5">{name}-1@test</segment></segments></file>"#
+            )
+        };
+        format!(
+            r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">{}{}</nzb>"#,
+            file("one.bin"),
+            file("two.bin")
+        )
+    }
+
+    /// #417: a writer that pauses, even right after a complete `</file>`,
+    /// neither loses its NZB to failed/ nor has a part of it queued.
+    #[tokio::test(start_paused = true)]
+    async fn paused_writer_gets_one_complete_job() {
+        let body = nzb_of_two_files();
+        let after_file = body.find("</file>").unwrap() + "</file>".len();
+        for (cut, place) in [
+            (after_file - 3, "inside a tag"),
+            (after_file, "after </file>"),
+            (body.len() - "</nzb>".len(), "before </nzb>"),
+        ] {
+            let fixture = Fixture::new();
+            let mut driver = Driver::new(fixture.watcher());
+            let input = fixture.put("", "slow.nzb", &body.as_bytes()[..cut]);
+            driver.report(CREATED, "slow.nzb");
+            driver.steps(QUIET_PERIOD / 2).await;
+            assert!(input.exists(), "{place}: taken before it was complete");
+            assert_eq!(fixture.queue.queue_size(), 0, "{place}");
+
+            append(&input, &body.as_bytes()[cut..]);
+            driver.report(MODIFIED, "slow.nzb");
+            driver.steps(SETTLE_INTERVAL * 3).await;
+            let jobs = fixture.queue.get_jobs();
+            assert_eq!(jobs.len(), 1, "{place}");
+            assert_eq!(jobs[0].file_count, 2, "{place}");
+            assert_eq!(fixture.names_in("processed"), ["slow.nzb"], "{place}");
+            assert!(fixture.names_in("failed").is_empty(), "{place}");
+            assert!(driver.pending.is_empty(), "{place}");
+        }
+    }
+
+    /// #417: input that stays broken is moved to failed/, but only after the
+    /// quiet period, which starts again with every change.
+    #[tokio::test(start_paused = true)]
+    async fn broken_file_is_moved_to_failed_after_the_quiet_period() {
+        let body = nzb_of_two_files();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, body.as_bytes()).unwrap();
+        let gz = gz.finish().unwrap();
+        for (name, data) in [
+            ("text.nzb", &b"this is not xml"[..]),
+            ("unclosed.nzb", &body.as_bytes()[..body.len() - 6]),
+            ("cut.nzb.gz", &gz[..gz.len() / 2]),
+        ] {
+            let fixture = Fixture::new();
+            let mut driver = Driver::new(fixture.watcher());
+            let input = fixture.put("", name, data);
+            driver.report(CREATED, name);
+            driver.steps(QUIET_PERIOD / 2).await;
+            append(&input, b" ");
+            driver.steps(QUIET_PERIOD - SETTLE_INTERVAL).await;
+            assert!(input.exists(), "{name}: given up on too early");
+
+            driver.steps(SETTLE_INTERVAL * 3).await;
+            assert_eq!(fixture.names_in("failed"), [name]);
+            assert!(!input.exists());
+            assert!(fixture.names_in(CLAIM_DIR).is_empty());
+            assert_eq!(fixture.queue.queue_size(), 0);
+        }
+    }
+
+    /// #417: every NZB of a zip is parsed before the first one is enqueued.
+    #[tokio::test]
+    async fn zip_with_a_corrupt_member_enqueues_nothing() {
+        let unclosed = nzb_of_two_files().replace("</nzb>", "").into_bytes();
+        for corrupt in [b"this is not xml".to_vec(), unclosed] {
+            let fixture = Fixture::new();
+            let zip = zip_with(&[("first.nzb", nzb("first")), ("second.nzb", corrupt)]);
+            fixture.put("", "bundle.zip", &zip);
+            fixture.scan().await;
+            assert_eq!(fixture.queue.queue_size(), 0);
+            assert_eq!(fixture.names_in("failed"), ["bundle.zip"]);
+        }
+    }
+
+    /// #417: a file that changes while it is read is not claimed on the
+    /// strength of what was read.
+    #[tokio::test(start_paused = true)]
+    async fn file_that_changes_while_it_is_read_settles_again() {
+        let fixture = Fixture::new();
+        let input = fixture.put("", "x.nzb", &nzb("old"));
+        let replaced = std::sync::atomic::AtomicBool::new(false);
+        let mut watcher = fixture.watcher();
+        watcher.hooks.after_read = Some(Box::new(move |path| {
+            if !replaced.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                std::fs::write(path, nzb_of_two_files()).unwrap();
+            }
+        }));
+        let mut driver = Driver::new(watcher);
+        driver.report(CREATED, "x.nzb");
+        driver.steps(SETTLE_INTERVAL * 2).await;
+        assert!(input.exists(), "claimed although it had changed");
+        assert_eq!(fixture.queue.queue_size(), 0);
+
+        driver.steps(SETTLE_INTERVAL * 3).await;
+        let jobs = fixture.queue.get_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].file_count, 2);
+        assert_eq!(fixture.names_in("processed"), ["x.nzb"]);
+    }
+
+    /// #418: a file that keeps growing does not hold up the one next to it,
+    /// and is never taken before it is complete.
+    #[tokio::test(start_paused = true)]
+    async fn growing_file_does_not_hold_up_its_neighbour() {
+        let fixture = Fixture::new();
+        let mut driver = Driver::new(fixture.watcher());
+        // Sorts first, so it is also looked at first.
+        let growing = fixture.put("", "a-growing.nzb", b"<?xml version=\"1.0\"?><nzb>");
+        fixture.put("", "b-finished.nzb", &nzb("finished"));
+        driver.report(CREATED, "a-growing.nzb");
+        driver.report(CREATED, "b-finished.nzb");
+        for _ in 0..3 {
+            append(&growing, b" ");
+            driver.step(SETTLE_INTERVAL).await;
+        }
+        assert_eq!(fixture.job_names(), ["b-finished"]);
+        assert_eq!(fixture.names_in("processed"), ["b-finished.nzb"]);
+
+        // Well past the time after which a warning is logged.
+        for _ in 0..30 {
+            append(&growing, b" ");
+            driver.step(MAX_SETTLE_WAIT / 10).await;
+        }
+        assert!(growing.exists());
+        assert!(fixture.names_in("failed").is_empty());
+
+        let body = nzb_of_two_files();
+        append(&growing, &body.as_bytes()[body.find("<file").unwrap()..]);
+        driver.steps(SETTLE_INTERVAL * 3).await;
+        assert_eq!(
+            fixture.names_in("processed"),
+            ["a-growing.nzb", "b-finished.nzb"]
+        );
+        assert!(fixture.job_names().contains(&"a-growing".to_string()));
+    }
+
+    /// #418: when events may have been lost, the whole folder is listed.
+    #[tokio::test(start_paused = true)]
+    async fn lost_events_lead_to_a_rescan() {
+        type Report = fn() -> notify::Result<Event>;
+        let reports: [(&str, Report); 3] = [
+            ("rescan flag", || {
+                Ok(Event::new(EventKind::Any).set_flag(notify::event::Flag::Rescan))
+            }),
+            ("other", || Ok(Event::new(EventKind::Other))),
+            ("error", || Err(notify::Error::generic("queue overflow"))),
+        ];
+        for (what, report) in reports {
+            let fixture = Fixture::new();
+            let mut driver = Driver::new(fixture.watcher());
+            fixture.put("", "unseen.nzb", &nzb("unseen"));
+            driver.steps(SETTLE_INTERVAL * 3).await;
+            assert_eq!(fixture.queue.queue_size(), 0, "{what}");
+
+            driver.changes.record(report());
+            driver.steps(SETTLE_INTERVAL * 3).await;
+            assert_eq!(fixture.job_names(), ["unseen"], "{what}");
+            assert_eq!(fixture.names_in("processed"), ["unseen.nzb"], "{what}");
+        }
+    }
+
+    /// #418: any number of events for one file is one import, and reporting
+    /// them never waits for the import loop.
+    #[tokio::test(start_paused = true)]
+    async fn burst_of_events_for_one_file_is_one_import() {
+        let fixture = Fixture::new();
+        let mut driver = Driver::new(fixture.watcher());
+        fixture.put("", "burst.nzb", &nzb("burst"));
+        for _ in 0..6 {
+            for _ in 0..1000 {
+                driver.report(MODIFIED, "burst.nzb");
+            }
+            assert_eq!(driver.changes.reported.lock().names.len(), 1);
+            driver.step(SETTLE_INTERVAL).await;
+        }
+        assert_eq!(fixture.job_names(), ["burst"]);
+        assert_eq!(fixture.names_in("processed"), ["burst.nzb"]);
+        assert!(driver.pending.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vanished_file_is_forgotten() {
+        let fixture = Fixture::new();
+        let mut driver = Driver::new(fixture.watcher());
+        let input = fixture.put("", "gone.nzb", &nzb("gone"));
+        driver.report(CREATED, "gone.nzb");
+        driver.step(Duration::ZERO).await;
+        assert_eq!(driver.pending.len(), 1);
+        std::fs::remove_file(input).unwrap();
+        driver.step(SETTLE_INTERVAL).await;
+        assert!(driver.pending.is_empty());
+        assert_eq!(fixture.queue.queue_size(), 0);
+    }
+
+    /// Wait for real filesystem events; the limit only ends a failed test.
+    async fn eventually(mut done: impl FnMut() -> bool) -> bool {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// #420: a file that arrives after the startup listing, but before the
+    /// files it found are imported, is imported as well.
+    #[tokio::test]
+    async fn file_dropped_during_the_startup_scan_is_imported_once() {
+        let fixture = Fixture::new();
+        for name in ["a", "b", "c"] {
+            fixture.put("", format!("{name}.nzb"), &nzb(name));
+        }
+        let mut watcher = fixture.quick_watcher();
+        watcher.hooks.after_listing = Some(Box::new(|watch_dir| {
+            std::fs::write(watch_dir.join("late.nzb"), nzb("late")).unwrap();
+        }));
+        let task = tokio::spawn(watcher.run());
+        let imported = eventually(|| fixture.names_in("processed").len() == 4).await;
+        task.abort();
+        assert!(
+            imported,
+            "imported only {:?}",
+            fixture.names_in("processed")
+        );
+        assert_eq!(fixture.job_names(), ["a", "b", "c", "late"]);
+        assert!(fixture.names_in("failed").is_empty());
+    }
+
+    /// #418: a folder that cannot be watched is an error, not a panic, and
+    /// files are then found by listing it from time to time.
+    #[tokio::test(start_paused = true)]
+    async fn unwatchable_folder_is_listed_periodically() {
+        let fixture = Fixture::new();
+        let missing = DirWatcher::new(fixture.temp.path().join("missing"), fixture.queue.clone());
+        assert!(missing.watch(&Arc::new(Changes::default())).is_err());
+
+        let watcher = fixture.watcher();
+        let task = tokio::spawn(async move {
+            watcher.import_changes(&Changes::default(), false).await;
+        });
+        tokio::time::sleep(SETTLE_INTERVAL).await;
+        fixture.put("", "later.nzb", &nzb("later"));
+        tokio::time::sleep(FALLBACK_RESCAN_INTERVAL + SETTLE_INTERVAL * 4).await;
+        task.abort();
+        assert_eq!(fixture.names_in("processed"), ["later.nzb"]);
+    }
+
+    /// Opening a pipe would block until something writes to it.
+    #[cfg(unix)]
+    #[test]
+    fn named_pipe_is_not_opened() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("pipe.nzb");
+        let status = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(status.unwrap().success());
+        let error = DirWatcher::read_limited(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn xml_is_complete_only_when_every_element_is_closed() {
+        for complete in [
+            "<nzb></nzb>",
+            "<nzb/>",
+            "\u{feff}<?xml version='1.0'?>\n<nzb><file subject='a > b' x=\"</nzb\"/></nzb>\n",
+            "<!DOCTYPE nzb PUBLIC \"-//newzBin//DTD NZB 1.1//EN\" \"http://x/nzb.dtd\"><nzb></nzb>",
+            "<!DOCTYPE nzb [<!ELEMENT nzb (file+)>]><nzb></nzb >",
+            "<nzb><!-- <file> > --><![CDATA[<file>]]></nzb><!-- by x -->",
+        ] {
+            assert!(xml_elements_are_closed(complete.as_bytes()), "{complete}");
+        }
+        for incomplete in [
+            "<nzb>",
+            "<nzb><file></file>",
+            "<nzb><file></file></nzb",
+            "<nzb><file/>",
+            "<nzb></nzb><!-- cut",
+            "<nzb><!-- </nzb> -->",
+            "<nzb><![CDATA[</nzb>]]>",
+            "<nzb a='/>",
+        ] {
+            assert!(
+                !xml_elements_are_closed(incomplete.as_bytes()),
+                "{incomplete}"
+            );
+        }
+    }
+
+    /// Only the watch folder insists on complete XML; uploads do not.
+    #[test]
+    fn unclosed_nzb_is_refused_by_the_watch_folder_only() {
+        let unclosed = nzb_of_two_files().replace("</nzb>", "").into_bytes();
+        assert!(crate::nzb_core::nzb_parser::parse_nzb("x", &unclosed).is_ok());
+        assert!(DirWatcher::parse("x.nzb", &unclosed).is_err());
     }
 }

@@ -177,7 +177,9 @@ async fn existing_bzip2_nzb_is_imported_and_moved_to_processed() {
     assert!(!input.exists());
 }
 
-#[tokio::test]
+/// The watcher gives a broken file a minute of quiet before giving up on it.
+/// On the paused clock that minute passes as soon as the watcher waits for it.
+#[tokio::test(start_paused = true)]
 async fn unparseable_nzb_is_moved_to_failed() {
     let temp = tempfile::tempdir().unwrap();
     let watch_dir = temp.path().join("watch");
@@ -187,7 +189,7 @@ async fn unparseable_nzb_is_moved_to_failed() {
 
     let queue = watch_queue(temp.path());
     let watcher_task = tokio::spawn(DirWatcher::new(watch_dir.clone(), queue.clone()).run());
-    let moved = wait_until(Duration::from_secs(5), || {
+    let moved = wait_until(Duration::from_mins(5), || {
         watch_dir.join("failed/broken.nzb").exists()
     })
     .await;
