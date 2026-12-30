@@ -1989,6 +1989,38 @@ impl WorkerPool {
         }
     }
 
+    /// Resolve queued items that belong to cancelled jobs.
+    ///
+    /// `abort_job` drains the queue once, but an item that was in flight at
+    /// that moment is queued again when its fetch fails. Workers resolve such
+    /// items when they pop them, and no worker pops anything while every
+    /// server is down, so without this the job's `JobAborted` would wait for
+    /// a server to recover. A paused job that was cancelled counts too.
+    fn resolve_items_of_cancelled_jobs(&self) {
+        let mut cancelled: HashMap<String, Arc<JobContext>> = HashMap::new();
+        let taken = {
+            // Held across the take, so a job resubmitted under the same ID
+            // cannot lose its new items to the cancelled context. The queue
+            // lock always nests inside this one, never the other way round.
+            let contexts = self.job_contexts.lock();
+            for (job_id, ctx) in contexts.iter() {
+                if ctx.cancelled.load(Ordering::Relaxed) {
+                    cancelled.insert(job_id.clone(), Arc::clone(ctx));
+                }
+            }
+            if cancelled.is_empty() {
+                return;
+            }
+            self.work_queue
+                .take_where(|item| cancelled.contains_key(&item.job_id))
+        };
+        for item in taken {
+            if let Some(ctx) = cancelled.get(&item.job_id) {
+                ctx.resolve_one();
+            }
+        }
+    }
+
     /// Fail queued articles that every required provider has already
     /// answered definitively.
     ///
@@ -1997,7 +2029,12 @@ impl WorkerPool {
     /// servers have answered, the item is left in the queue waiting for that
     /// server, whose workers no longer pull work. Since the optional server is
     /// no longer required, resolve such items here.
+    ///
+    /// Queued items of cancelled jobs are resolved first, whatever the state
+    /// of the servers.
     fn resolve_items_not_waiting_on_required_providers(&self) {
+        self.resolve_items_of_cancelled_jobs();
+
         // Nothing can become resolvable unless an optional server is down:
         // with every enabled server required, an item resolves only when a
         // worker records the last server's outcome. Skip the queue walk.
@@ -2634,7 +2671,8 @@ async fn run_worker_serial(
             NextWork::Release => return WorkerExit::Idle,
         };
 
-        let result = {
+        // `None` when the fetch hit the stall timeout.
+        let fetched = {
             let _activity = conn_slot.activity();
             let fetch_fut = fetch_article_with_retry(
                 conn,
@@ -2645,35 +2683,59 @@ async fn run_worker_serial(
                 primary_server,
                 worker_id,
             );
-            if let Some(timeout) = pool.stall_timeout {
-                match tokio::time::timeout(timeout, fetch_fut).await {
-                    Ok(r) => r,
-                    Err(_) => {
-                        warn!(
-                            worker = %worker_id,
-                            server = %primary_server.name,
-                            article = %item.message_id,
-                            "Connection stalled — no response within {}s, reconnecting",
-                            timeout.as_secs()
-                        );
-                        send_outcome(&ctx, &item, transport(primary_server));
-                        if retry_or_fail_over(
-                            item,
-                            primary_server,
-                            pool,
-                            &ctx,
-                            worker_id,
-                            crate::article_failure::ArticleFailureKind::Timeout,
-                            "connection stalled",
-                        ) {
-                            last_progress.store(pool.elapsed_ms(), Ordering::Relaxed);
-                        }
-                        return WorkerExit::Reconnect;
-                    }
-                }
-            } else {
-                fetch_fut.await
+            match pool.stall_timeout {
+                Some(timeout) => tokio::time::timeout(timeout, fetch_fut).await.ok(),
+                None => Some(fetch_fut.await),
             }
+        };
+        if fetched.is_none() {
+            warn!(
+                worker = %worker_id,
+                server = %primary_server.name,
+                article = %item.message_id,
+                "Connection stalled — no response within {}s, reconnecting",
+                pool.stall_timeout.unwrap_or_default().as_secs()
+            );
+        }
+
+        // The job may have been cancelled during the fetch or the decode. Its
+        // article then resolves without being reported or queued again, but
+        // what the failure says about the server and the connection holds.
+        if ctx.cancelled.load(Ordering::Relaxed) && !matches!(fetched, Some(Ok(_))) {
+            let reconnect = match &fetched {
+                None => true,
+                Some(Err(ArticleError::ConnectionLost(_))) => {
+                    increment_counter("nntp.transient_reconnects");
+                    true
+                }
+                Some(Err(ArticleError::ProviderUnavailable { kind, message })) => {
+                    increment_counter("nntp.transient_reconnects");
+                    record_provider_unavailable(pool, primary_server, *kind, message);
+                    true
+                }
+                Some(_) => conn.state != ConnectionState::Ready,
+            };
+            ctx.resolve_one();
+            if reconnect {
+                return WorkerExit::Reconnect;
+            }
+            continue;
+        }
+
+        let Some(result) = fetched else {
+            send_outcome(&ctx, &item, transport(primary_server));
+            if retry_or_fail_over(
+                item,
+                primary_server,
+                pool,
+                &ctx,
+                worker_id,
+                crate::article_failure::ArticleFailureKind::Timeout,
+                "connection stalled",
+            ) {
+                last_progress.store(pool.elapsed_ms(), Ordering::Relaxed);
+            }
+            return WorkerExit::Reconnect;
         };
 
         match result {
@@ -2764,11 +2826,6 @@ async fn run_worker_serial(
             Err(ArticleError::ProviderUnavailable { kind, message }) => {
                 send_outcome(&ctx, &item, transport(primary_server));
                 increment_counter("nntp.transient_reconnects");
-                let is_auth = matches!(
-                    kind,
-                    crate::article_failure::ArticleFailureKind::AuthFailed
-                        | crate::article_failure::ArticleFailureKind::PermissionDenied
-                );
                 warn!(
                     job_id = %item.job_id,
                     file_id = %item.file_id,
@@ -2779,12 +2836,7 @@ async fn run_worker_serial(
                     original_failure_kind = kind.as_str(),
                     "Provider unavailable during article fetch: {message}"
                 );
-                pool.server_health
-                    .lock()
-                    .entry(primary_server.id.clone())
-                    .or_default()
-                    .record_failure(is_auth, &message);
-                pool.report_provider_outage();
+                record_provider_unavailable(pool, primary_server, kind, &message);
                 pool.work_queue.push_front(item);
                 return WorkerExit::Reconnect;
             }
@@ -2816,8 +2868,7 @@ async fn run_worker_serial(
                 }
             }
             Err(ArticleError::Cancelled) => {
-                // Mirror the pipelined path: an aborted job's in-flight
-                // article resolves without being written or reported.
+                // Normally settled by the cancelled check above.
                 ctx.resolve_one();
             }
             Err(ArticleError::IncompleteNzb(msg)) => {
@@ -3078,6 +3129,12 @@ async fn run_worker_pipelined(
                         // next article's fetch reuses it instead of
                         // allocating fresh.
                         conn.release_body_buffer(raw_data);
+                        // Cancelled during the decode: a failure is no longer
+                        // worth reporting or retrying.
+                        if decode_result.is_err() && ctx.cancelled.load(Ordering::Relaxed) {
+                            ctx.resolve_one();
+                            continue;
+                        }
                         match decode_result {
                             Ok(process_result) => {
                                 perf_decode_us += process_result.decode_us;
@@ -3488,6 +3545,27 @@ async fn connect_with_retry(
 // ---------------------------------------------------------------------------
 // Helpers: re-queue, not-available routing, par2 sort key
 // ---------------------------------------------------------------------------
+
+/// Record a server-wide failure (502, 480, 403) seen during an article fetch
+/// against the server's circuit breaker.
+fn record_provider_unavailable(
+    pool: &WorkerPool,
+    server: &ServerConfig,
+    kind: crate::article_failure::ArticleFailureKind,
+    message: &str,
+) {
+    let is_auth = matches!(
+        kind,
+        crate::article_failure::ArticleFailureKind::AuthFailed
+            | crate::article_failure::ArticleFailureKind::PermissionDenied
+    );
+    pool.server_health
+        .lock()
+        .entry(server.id.clone())
+        .or_default()
+        .record_failure(is_auth, message);
+    pool.report_provider_outage();
+}
 
 /// Fail an article that could not be placed because the NZB leaves segments
 /// out of its file (WI-3467). The server served the body, and every server
@@ -6430,6 +6508,386 @@ mod tests {
                 assert!(download_time_secs >= 0.0);
             }
             other => panic!("unexpected terminal event: {other:?}"),
+        }
+    }
+
+    /// Poll `done` until it holds; the deadline only bounds a broken test.
+    async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// Everything a job reported must be one `JobAborted`, with no article
+    /// failure and the failed count left at `failed`.
+    fn assert_aborted_once(
+        ctx: &JobContext,
+        progress_rx: &mut mpsc::Receiver<ProgressUpdate>,
+        failed: usize,
+    ) {
+        let updates: Vec<_> = std::iter::from_fn(|| progress_rx.try_recv().ok()).collect();
+        assert!(
+            !updates
+                .iter()
+                .any(|update| matches!(update, ProgressUpdate::ArticleFailed { .. })),
+            "a cancelled job reported a failed article: {updates:?}"
+        );
+        let aborted: Vec<_> = updates
+            .iter()
+            .filter_map(|update| match update {
+                ProgressUpdate::JobAborted {
+                    articles_failed, ..
+                } => Some(*articles_failed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(aborted, [failed], "{updates:?}");
+        assert_eq!(ctx.articles_failed.load(Ordering::Relaxed), failed);
+        // A second resolution would wrap this around.
+        assert_eq!(ctx.articles_remaining.load(Ordering::Relaxed), 0);
+    }
+
+    /// One worker loop on one mock server, run without `pool_worker` around
+    /// it so a test sees how the loop exits.
+    struct WorkerRig {
+        pool: Arc<WorkerPool>,
+        mock: nzb_nntp::testutil::MockNntpServer,
+        shutdown: Arc<AtomicBool>,
+        worker: JoinHandle<WorkerExit>,
+    }
+
+    impl WorkerRig {
+        async fn start(
+            mock: nzb_nntp::testutil::MockConfig,
+            pipelining: u8,
+            stall_timeout: Option<Duration>,
+        ) -> Self {
+            let mock = nzb_nntp::testutil::MockNntpServer::start(mock).await;
+            let mut server = nzb_nntp::testutil::test_config(mock.port());
+            server.connections = 1;
+            server.pipelining = pipelining;
+            let mut pool = pool_with(vec![server.clone()]);
+            Arc::get_mut(&mut pool).unwrap().stall_timeout = stall_timeout;
+
+            let mut slot = pool.conn_tracker.acquire(&server.id).await.unwrap();
+            let mut conn = NntpConnection::new("w0".into());
+            conn.connect(&server).await.unwrap();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let worker = tokio::spawn({
+                let pool = Arc::clone(&pool);
+                let shutdown = Arc::clone(&shutdown);
+                async move {
+                    let progress = Arc::new(AtomicU64::new(0));
+                    if pipelining <= 1 {
+                        run_worker_serial(
+                            &pool, &server, "w0", &shutdown, &mut conn, &mut slot, &progress,
+                        )
+                        .await
+                    } else {
+                        run_worker_pipelined(
+                            &pool, &server, "w0", pipelining, &shutdown, &mut conn, &mut slot,
+                            &progress,
+                        )
+                        .await
+                    }
+                }
+            });
+            Self {
+                pool,
+                mock,
+                shutdown,
+                worker,
+            }
+        }
+
+        /// How the loop exits by itself.
+        async fn exit(&mut self) -> WorkerExit {
+            tokio::time::timeout(Duration::from_secs(30), &mut self.worker)
+                .await
+                .expect("worker loop did not exit")
+                .unwrap()
+        }
+
+        async fn stop(&mut self) {
+            self.shutdown.store(true, Ordering::Relaxed);
+            assert!(matches!(self.exit().await, WorkerExit::Exit));
+        }
+    }
+
+    /// A serial worker whose fetch of `held@test` is waiting for the server
+    /// when the job is aborted.
+    struct AbortedFetch {
+        rig: WorkerRig,
+        ctx: Arc<JobContext>,
+        progress_rx: mpsc::Receiver<ProgressUpdate>,
+        /// Send `true` to let the server answer; drop it to close the socket.
+        gate: tokio::sync::watch::Sender<bool>,
+        _temp: tempfile::TempDir,
+    }
+
+    impl AbortedFetch {
+        /// `response` is the server's code for the held article, and `spend`
+        /// uses up the item's retries so that the next failure is its last.
+        async fn start(
+            response: u16,
+            stall_timeout: Option<Duration>,
+            spend: impl FnOnce(&mut WorkItem),
+        ) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let (gate, held) = tokio::sync::watch::channel(false);
+            let (good, _) = yenc_simd::encode_article(b"payload", "out.bin", 1, 1, 0, 7);
+            let rig = WorkerRig::start(
+                nzb_nntp::testutil::MockConfig {
+                    articles: HashMap::from([("good@test".to_string(), good)]),
+                    article_response_overrides: HashMap::from([(
+                        "held@test".to_string(),
+                        response,
+                    )]),
+                    article_holds: HashMap::from([("held@test".to_string(), held)]),
+                    ..Default::default()
+                },
+                1,
+                stall_timeout,
+            )
+            .await;
+
+            let (ctx, progress_rx) = register_sweep_job(&rig.pool, "aborted", temp.path(), 1);
+            ctx.articles_failed.store(2, Ordering::Relaxed);
+            let mut item = make_item("aborted", "held@test", "out.bin");
+            spend(&mut item);
+            rig.pool.work_queue.submit_items(vec![item]);
+            // The server takes its own receiver while it holds the article.
+            wait_until("the held fetch", || gate.receiver_count() == 2).await;
+            assert!(rig.pool.abort_job("aborted", "test abort".into()));
+            assert!(!ctx.finished.load(Ordering::Relaxed));
+            Self {
+                rig,
+                ctx,
+                progress_rx,
+                gate,
+                _temp: temp,
+            }
+        }
+
+        /// The loop must ask for a new connection, with the article already
+        /// resolved instead of back in the queue.
+        async fn assert_resolved_and_reconnects(mut self) {
+            assert!(matches!(self.rig.exit().await, WorkerExit::Reconnect));
+            assert_eq!(self.rig.pool.work_queue.len(), 0);
+            assert_aborted_once(&self.ctx, &mut self.progress_rx, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn serial_abort_during_last_not_found_reports_no_failure_and_keeps_connection() {
+        let mut fetch = AbortedFetch::start(430, None, |item| {
+            item.confirm_rounds = CONFIRM_ASKS_PER_SERVER;
+        })
+        .await;
+        fetch.gate.send(true).unwrap();
+        wait_until("the abort", || fetch.ctx.finished.load(Ordering::Relaxed)).await;
+
+        // The same loop, on the same connection, serves the next job.
+        let temp = tempfile::tempdir().unwrap();
+        let (next, _next_rx) = register_sweep_job(&fetch.rig.pool, "next", temp.path(), 1);
+        next.assembler
+            .register_file("next", "f1", temp.path().join("out.bin"), 1)
+            .unwrap();
+        fetch
+            .rig
+            .pool
+            .work_queue
+            .submit_items(vec![make_item("next", "good@test", "out.bin")]);
+        wait_until("the next job", || next.finished.load(Ordering::Relaxed)).await;
+        fetch.rig.stop().await;
+
+        assert_eq!(next.assembler.get_file_progress("next", "f1"), (1, 1));
+        assert_eq!(fetch.rig.mock.accepted_connections(), 1);
+        assert_eq!(fetch.rig.pool.work_queue.len(), 0);
+        assert_aborted_once(&fetch.ctx, &mut fetch.progress_rx, 2);
+    }
+
+    #[tokio::test]
+    async fn serial_abort_during_last_protocol_error_reports_no_failure() {
+        let fetch = AbortedFetch::start(451, None, |item| {
+            item.tries_on_current = MAX_TRIES_PER_SERVER - 1;
+        })
+        .await;
+        fetch.gate.send(true).unwrap();
+        fetch.assert_resolved_and_reconnects().await;
+    }
+
+    #[tokio::test]
+    async fn serial_abort_during_stalled_fetch_reports_no_failure_and_reconnects() {
+        // Shorter than the connection's own read timeout, which would report
+        // a lost connection instead.
+        let stall = Duration::from_secs(10);
+        let fetch = AbortedFetch::start(430, Some(stall), |item| {
+            item.tries_on_current = MAX_TRIES_PER_SERVER - 1;
+        })
+        .await;
+        // The gate stays shut: only the stall timeout can end the fetch.
+        tokio::time::pause();
+        tokio::time::advance(stall + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        fetch.assert_resolved_and_reconnects().await;
+    }
+
+    #[tokio::test]
+    async fn serial_abort_during_dropped_connection_resolves_and_reconnects() {
+        let mut fetch = AbortedFetch::start(430, None, |_| {}).await;
+        // Replacing the sender drops it, and the server closes the socket.
+        fetch.gate = tokio::sync::watch::channel(false).0;
+        fetch.assert_resolved_and_reconnects().await;
+    }
+
+    #[tokio::test]
+    async fn serial_abort_during_provider_outage_still_records_server_health() {
+        let fetch = AbortedFetch::start(502, None, |_| {}).await;
+        fetch.gate.send(true).unwrap();
+        let pool = Arc::clone(&fetch.rig.pool);
+        fetch.assert_resolved_and_reconnects().await;
+        assert_eq!(
+            pool.server_health.lock()["test-server"].consecutive_failures,
+            1
+        );
+    }
+
+    /// Abort `item`'s job while `raw` is being decoded, then let the decode
+    /// fail. The decode is parked on the job's yEnc size record, which every
+    /// decode locks; `first_size` seeds that record.
+    async fn abort_during_failing_decode(
+        pipelining: u8,
+        ctx: Arc<JobContext>,
+        mut progress_rx: mpsc::Receiver<ProgressUpdate>,
+        item: WorkItem,
+        raw: Vec<u8>,
+        first_size: Option<u64>,
+    ) {
+        let mut rig = WorkerRig::start(
+            nzb_nntp::testutil::MockConfig {
+                articles: HashMap::from([(item.message_id.clone(), raw)]),
+                ..Default::default()
+            },
+            pipelining,
+            None,
+        )
+        .await;
+        ctx.articles_remaining.store(1, Ordering::Relaxed);
+        rig.pool
+            .job_contexts
+            .lock()
+            .insert(ctx.job_id.clone(), Arc::clone(&ctx));
+        {
+            let mut sizes = ctx.pinned_file_sizes.lock();
+            if let Some(size) = first_size {
+                sizes.insert(item.file_id.clone(), (size, size, size, false));
+            }
+            rig.pool.work_queue.submit_items(vec![item]);
+            // The decode task owns a second handle to the record, so the
+            // worker is past its check for a job cancelled during the fetch.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while Arc::strong_count(&ctx.pinned_file_sizes) < 2 {
+                assert!(std::time::Instant::now() < deadline, "decode never started");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(rig.pool.abort_job(&ctx.job_id, "test abort".into()));
+        }
+        wait_until("the abort", || ctx.finished.load(Ordering::Relaxed)).await;
+        rig.stop().await;
+        assert_eq!(rig.pool.work_queue.len(), 0);
+        assert_aborted_once(&ctx, &mut progress_rx, 0);
+    }
+
+    fn decode_abort_ctx(job: &NzbJob) -> (Arc<JobContext>, mpsc::Receiver<ProgressUpdate>) {
+        let (progress_tx, progress_rx) = mpsc::channel(8);
+        let assembler = Arc::new(FileAssembler::new());
+        (
+            Arc::new(JobContext::new(job, assembler, progress_tx, 1)),
+            progress_rx,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abort_during_decode_error_reports_no_failure() {
+        for pipelining in [1, 2] {
+            let temp = tempfile::tempdir().unwrap();
+            let (ctx, progress_rx) = decode_abort_ctx(&test_job("j1", temp.path()));
+            ctx.assembler
+                .register_file("j1", "f1", temp.path().join("out.bin"), 2)
+                .unwrap();
+            // Segment 2 lands past the 4-byte size recorded for the file.
+            let (raw, _) = yenc_simd::encode_article(b"BBBB", "out.bin", 2, 2, 8, 12);
+            let item = decode_test_item("j1", 2);
+            abort_during_failing_decode(pipelining, ctx, progress_rx, item, raw, Some(4)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abort_during_assembly_error_reports_no_failure() {
+        for pipelining in [1, 2] {
+            let temp = tempfile::tempdir().unwrap();
+            // The file is never registered, so the write fails.
+            let (ctx, progress_rx) = decode_abort_ctx(&test_job("j1", temp.path()));
+            let (raw, _) = yenc_simd::encode_article(b"payload", "out.bin", 1, 1, 0, 7);
+            let item = decode_test_item("j1", 1);
+            abort_during_failing_decode(pipelining, ctx, progress_rx, item, raw, None).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abort_during_incomplete_nzb_error_reports_no_failure() {
+        for pipelining in [1, 2] {
+            let temp = tempfile::tempdir().unwrap();
+            let job = gap_nzb_job(temp.path());
+            let (progress_tx, progress_rx) = mpsc::channel(8);
+            let (ctx, _items) = build_job_submission(&job, progress_tx, &["srv1".into()]);
+            // Just past the 17-byte cap of the gap file.
+            let (raw, _) = yenc_simd::encode_article(b"DDDD", "out.bin", 4, 4, 16, 20);
+            let item = gap_item(&job, 4);
+            abort_during_failing_decode(pipelining, ctx, progress_rx, item, raw, None).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn supervisor_sweep_finishes_an_abort_while_every_server_is_down() {
+        for paused in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let pool = pool_with(vec![server("main", 0)]);
+            let (ctx, mut progress_rx) = register_sweep_job(&pool, "aborted", temp.path(), 2);
+            let (other, mut other_rx) = register_sweep_job(&pool, "other", temp.path(), 1);
+            pool.work_queue.submit_items(vec![
+                make_item("aborted", "in-flight", "file.rar"),
+                make_item("aborted", "queued", "file.rar"),
+            ]);
+            let in_flight = pool.work_queue.pop_workable("main", &[]).unwrap();
+            pool.work_queue
+                .push_back(make_item("other", "other", "file.rar"));
+            if paused {
+                pool.pause_job("aborted");
+            }
+
+            assert!(pool.abort_job("aborted", "test abort".into()));
+            // The fetch fails after the abort drained the queue, and its
+            // server goes down with it.
+            pool.work_queue.push_front(in_flight);
+            let mut down = ServerHealth::new();
+            down.record_failure(true, "502 on connect");
+            pool.server_health.lock().insert("main".into(), down);
+            assert!(progress_rx.try_recv().is_err());
+
+            pool.resolve_items_not_waiting_on_required_providers();
+            pool.resolve_items_not_waiting_on_required_providers();
+
+            assert_eq!(queued_ids(&pool.work_queue), ["other"]);
+            assert_aborted_once(&ctx, &mut progress_rx, 0);
+            assert_eq!(other.articles_remaining.load(Ordering::Relaxed), 1);
+            assert!(other_rx.try_recv().is_err());
         }
     }
 
