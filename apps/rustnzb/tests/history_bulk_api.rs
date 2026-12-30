@@ -188,6 +188,81 @@ async fn retry_enqueues_each_retryable_entry_and_fails_the_rest() {
     );
 }
 
+/// A stored NZB that no longer parses is the server's fault: the single retry
+/// is a 500 and queues nothing, while a malformed upload stays a 400.
+#[tokio::test]
+async fn retry_of_a_damaged_stored_nzb_is_a_500_and_queues_nothing() {
+    let app = start_test_server(Vec::new()).await;
+    let client = reqwest::Client::new();
+    let access = setup_auth(&client, &app.base_url).await;
+    let mut damaged = entry("damaged", JobStatus::Failed, false);
+    damaged.nzb_data = Some(b"not an nzb".to_vec());
+    seed(&app, &[damaged]);
+
+    let response = client
+        .post(format!("{}/api/history/damaged/retry", app.base_url))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["error_kind"], "internal_error", "{body}");
+    assert!(
+        body["human_readable"]
+            .as_str()
+            .unwrap()
+            .contains("stored NZB is damaged"),
+        "{body}"
+    );
+    assert!(app.state.queue_manager.get_jobs().is_empty());
+
+    let part = reqwest::multipart::Part::bytes(b"not an nzb".to_vec()).file_name("broken.nzb");
+    let response = client
+        .post(format!("{}/api/queue/add", app.base_url))
+        .bearer_auth(&access)
+        .multipart(reqwest::multipart::Form::new().part("file", part))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(app.state.queue_manager.get_jobs().is_empty());
+}
+
+#[tokio::test]
+async fn bulk_retry_reports_a_damaged_entry_and_retries_the_rest() {
+    let app = start_test_server(Vec::new()).await;
+    let client = reqwest::Client::new();
+    let access = setup_auth(&client, &app.base_url).await;
+    client
+        .post(format!("{}/api/queue/pause", app.base_url))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut damaged = entry("damaged", JobStatus::Failed, false);
+    damaged.nzb_data = Some(b"not an nzb".to_vec());
+    seed(&app, &[damaged, entry("good", JobStatus::Failed, true)]);
+
+    // The damaged entry goes first, so the good one proves the batch went on.
+    let response = client
+        .post(format!("{}/api/history/bulk", app.base_url))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({"action": "retry", "ids": ["damaged", "good"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["succeeded"], 1, "{body}");
+    assert_eq!(body["failed"], 1, "{body}");
+    assert_eq!(body["failures"][0]["id"], "damaged", "{body}");
+    assert_eq!(body["failures"][0]["error"]["status"], 500, "{body}");
+    assert_eq!(app.state.queue_manager.get_jobs().len(), 1);
+}
+
 #[tokio::test]
 async fn invalid_bulk_requests_are_400s_and_change_nothing() {
     let app = start_test_server(Vec::new()).await;
