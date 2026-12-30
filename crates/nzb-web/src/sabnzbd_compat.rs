@@ -4,6 +4,7 @@
 //! addfile, addurl, queue, history, config, fullstatus, version,
 //! pause, resume, delete, retry.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Json;
@@ -2219,14 +2220,17 @@ fn sab_query_bool(value: &str) -> bool {
 
 /// Handle mode=history&name=delete&value=nzo_ID (SABnzbd history delete)
 /// `value` may be a comma-separated list of nzo_ids, matching SABnzbd's
-/// `_api_history_delete`. `del_files=1` additionally removes the entry's
-/// completed output directory from disk, matching real SABnzbd -- RustNZB
-/// otherwise never frees that space on history delete.
+/// `_api_history_delete`, or `all`, `failed` or `completed`, which `search`
+/// narrows by job name. `search` is ignored when `value` names ids.
+///
+/// `del_files=1` additionally removes the output directories of the *failed*
+/// entries it matched. As in SABnzbd 5.0.4, a completed download's files are
+/// never deleted here, whether it was selected in bulk or by id.
 ///
 /// With `general.keep_history_on_arr_delete` (the default) the History row
 /// is kept, marked as removed by the calling client, and drops out of the
-/// SABnzbd history the *arrs poll. An *arr's "Remove Completed" is a disk
-/// cleanup; it should not erase rustnzb's own record of the download.
+/// SABnzbd history the *arrs poll. An *arr's "Remove Completed" should not
+/// erase rustnzb's own record of the download.
 fn handle_history_delete(state: &AppState, req: &SabApiRequest) -> Json<serde_json::Value> {
     let target = req.value.as_deref().unwrap_or("");
     if target.is_empty() {
@@ -2236,14 +2240,15 @@ fn handle_history_delete(state: &AppState, req: &SabApiRequest) -> Json<serde_js
     let qm = &state.queue_manager;
     let del_files = req.del_files.as_deref().is_some_and(sab_query_bool);
     let keep_rows = state.config().general.keep_history_on_arr_delete;
+    let all_entries = history_summaries(qm);
     let entries = if keep_rows {
-        arr_history_summaries(qm)
+        without_client_removed(qm, all_entries.clone())
     } else {
-        history_summaries(qm)
+        all_entries.clone()
     };
 
-    // `value=all` clears everything; `value=failed` / `value=completed` clear
-    // every entry with that status (SABnzbd `_api_history_delete`).
+    // `value=all` selects everything; `value=failed` / `value=completed`
+    // select every entry with that status (SABnzbd `_api_history_delete`).
     let status_filter = if target.eq_ignore_ascii_case("failed") {
         Some(JobStatus::Failed)
     } else if target.eq_ignore_ascii_case("completed") {
@@ -2251,12 +2256,12 @@ fn handle_history_delete(state: &AppState, req: &SabApiRequest) -> Json<serde_js
     } else {
         None
     };
-    let removed: Vec<HistorySummary> = if target.eq_ignore_ascii_case("all") {
-        entries.clone()
-    } else if let Some(status) = status_filter {
+    let bulk = status_filter.is_some() || target.eq_ignore_ascii_case("all");
+    let removed: Vec<HistorySummary> = if bulk {
         entries
             .iter()
-            .filter(|entry| entry.status == status)
+            .filter(|entry| status_filter.is_none_or(|status| entry.status == status))
+            .filter(|entry| history_name_matches(&entry.name, req.search.as_deref()))
             .cloned()
             .collect()
     } else {
@@ -2273,31 +2278,40 @@ fn handle_history_delete(state: &AppState, req: &SabApiRequest) -> Json<serde_js
         }
         matched
     };
-    let bulk = status_filter.is_some() || target.eq_ignore_ascii_case("all");
 
     let mut removed_ok: Vec<HistorySummary> = Vec::new();
     let mut error = None;
     if keep_rows {
-        let ids: Vec<String> = removed.iter().map(|entry| entry.id.clone()).collect();
         let removed_by = req.client.as_deref().unwrap_or("SABnzbd API client");
-        match qm.history_mark_client_removed(&ids, removed_by, del_files) {
-            Ok(_) => {
-                tracing::info!(
-                    count = ids.len(),
-                    client = removed_by,
-                    del_files,
-                    "History entries removed via arr API (mode=history); rows kept"
-                );
-                removed_ok = removed.clone();
+        // Only failed entries lose their files, so only they are marked so.
+        let (failed, others): (Vec<_>, Vec<_>) = removed
+            .iter()
+            .cloned()
+            .partition(|entry| entry.status == JobStatus::Failed);
+        for (group, files_deleted) in [(failed, del_files), (others, false)] {
+            if group.is_empty() {
+                continue;
             }
-            Err(e) => error = Some(e),
-        }
-    } else if target.eq_ignore_ascii_case("all") {
-        match qm.history_clear() {
-            Ok(()) => removed_ok = removed.clone(),
-            Err(e) => error = Some(e),
+            let ids: Vec<String> = group.iter().map(|entry| entry.id.clone()).collect();
+            match qm.history_mark_client_removed(&ids, removed_by, files_deleted) {
+                Ok(_) => {
+                    tracing::info!(
+                        count = ids.len(),
+                        client = removed_by,
+                        files_deleted,
+                        "History entries removed via arr API (mode=history); rows kept"
+                    );
+                    removed_ok.extend(group);
+                }
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
         }
     } else {
+        // Remove exactly the selected ids, even for `all`: clearing the whole
+        // table would ignore `search` and drop jobs that finished meanwhile.
         for entry in &removed {
             match qm.history_remove(&entry.id) {
                 Ok(()) => {
@@ -2316,12 +2330,24 @@ fn handle_history_delete(state: &AppState, req: &SabApiRequest) -> Json<serde_js
     }
 
     if del_files {
-        let kept: Vec<_> = entries
+        // Completed entries keep their files even when their row was just
+        // removed, or was hidden from the *arrs by an earlier delete, so a
+        // directory they share with a failed entry must survive too.
+        let visible: HashSet<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        let gone: HashSet<&str> = removed_ok.iter().map(|entry| entry.id.as_str()).collect();
+        let kept: Vec<_> = all_entries
+            .into_iter()
+            .filter(|entry| {
+                let id = entry.id.as_str();
+                entry.status != JobStatus::Failed || (visible.contains(id) && !gone.contains(id))
+            })
+            .collect();
+        let failed: Vec<_> = removed_ok
             .iter()
-            .filter(|entry| !removed.iter().any(|gone| gone.id == entry.id))
+            .filter(|entry| entry.status == JobStatus::Failed)
             .cloned()
             .collect();
-        delete_history_files(qm, &removed_ok, &kept);
+        delete_history_files(qm, &failed, &kept);
     }
 
     match error {
@@ -2337,15 +2363,31 @@ fn handle_history_delete(state: &AppState, req: &SabApiRequest) -> Json<serde_js
 /// The history rows the *arrs see: every row but those an *arr already
 /// removed and rustnzb kept. Empty on a DB error, like [`history_summaries`].
 fn arr_history_summaries(qm: &crate::queue_manager::QueueManager) -> Vec<HistorySummary> {
+    without_client_removed(qm, history_summaries(qm))
+}
+
+/// `summaries` less the rows an *arr already removed and rustnzb kept.
+fn without_client_removed(
+    qm: &crate::queue_manager::QueueManager,
+    mut summaries: Vec<HistorySummary>,
+) -> Vec<HistorySummary> {
     let removed = qm.history_client_removed_ids().unwrap_or_default();
-    let mut summaries = history_summaries(qm);
     summaries.retain(|entry| !removed.contains(&entry.id));
     summaries
 }
 
-/// Remove the output directories of `removed`, but never a directory that a
-/// surviving history entry or a queued job still uses, and never a path that
-/// is not strictly inside the complete directory or a category directory.
+/// Whether a bulk history delete with this `search` selects a job named
+/// `name`: a case-insensitive substring match, and no search selects all.
+///
+/// Unlike the listing filter in [`history_slot_matches`] this ignores the NZB
+/// name, which is always `<name>.nzb`: `search=nzb` would match every entry.
+fn history_name_matches(name: &str, search: Option<&str>) -> bool {
+    search.is_none_or(|search| name.to_lowercase().contains(&search.to_lowercase()))
+}
+
+/// Remove the output directories of `removed`, but never a directory that an
+/// entry in `kept` or a queued job still uses, and never a path that is not
+/// strictly inside the complete directory or a category directory.
 fn delete_history_files(
     qm: &crate::queue_manager::QueueManager,
     removed: &[HistorySummary],
@@ -6294,11 +6336,10 @@ mod tests {
         });
     }
 
-    /// Real SABnzbd's `_api_history_delete` removes the completed output
-    /// directory from disk when `del_files=1` is set; RustNZB previously
-    /// never freed that space regardless of the flag.
+    /// SABnzbd 5.0.4 deletes files only for failed jobs, so `del_files=1` on a
+    /// completed entry's id leaves the finished download alone.
     #[tokio::test]
-    async fn history_delete_with_del_files_removes_output_directory() {
+    async fn history_delete_with_del_files_keeps_completed_output_directory() {
         let test_state = test_state();
         let output_dir = test_state
             .state
@@ -6318,7 +6359,10 @@ mod tests {
         };
         let response = handle_history_delete(&test_state.state, &req).0;
         assert_eq!(response["status"], serde_json::json!(true));
-        assert!(!output_dir.exists());
+        assert!(
+            output_dir.join("file.mkv").is_file(),
+            "completed output survives"
+        );
     }
 
     /// A partial download left in `incomplete/` by an older version must be
@@ -6415,6 +6459,256 @@ mod tests {
             "completed payload survives"
         );
         assert_eq!(history_ids(&test_state), vec!["job-done".to_string()]);
+    }
+
+    /// Insert a history row whose output directory holds one file, and return
+    /// that file. Entries given the same `dir` share the directory.
+    fn insert_history_with_payload(
+        test_state: &TestState,
+        id: &str,
+        name: &str,
+        status: JobStatus,
+        dir: &str,
+    ) -> std::path::PathBuf {
+        let mut entry = history_entry(id, name, "tv", status, 1);
+        entry.output_dir = test_state
+            .state
+            .config()
+            .general
+            .complete_dir
+            .join("tv")
+            .join(dir);
+        std::fs::create_dir_all(&entry.output_dir).expect("create output dir");
+        let payload = entry.output_dir.join("file.mkv");
+        std::fs::write(&payload, b"payload").expect("write payload");
+        test_state
+            .state
+            .queue_manager
+            .with_db(|database| database.history_insert(&entry).expect("insert history"));
+        payload
+    }
+
+    fn delete_history_with_files(
+        test_state: &TestState,
+        value: &str,
+        search: Option<&str>,
+    ) -> serde_json::Value {
+        let req = SabApiRequest {
+            name: Some("delete".into()),
+            value: Some(value.into()),
+            search: search.map(Into::into),
+            del_files: Some("1".into()),
+            ..SabApiRequest::default()
+        };
+        dispatch_mode(&test_state.state, "history", &req).0
+    }
+
+    /// Whether the entry was removed for the *arrs: its row is gone, or with
+    /// `keep_rows` it is still there and marked. The mark's `files_deleted`
+    /// comes with it.
+    fn history_removal(test_state: &TestState, id: &str, keep_rows: bool) -> (bool, Option<bool>) {
+        let row = test_state
+            .state
+            .queue_manager
+            .history_get(id)
+            .expect("read history");
+        if !keep_rows {
+            return (row.is_none(), None);
+        }
+        let removal = row.expect("the row is kept").client_removal;
+        (
+            removal.is_some(),
+            removal.map(|removal| removal.files_deleted),
+        )
+    }
+
+    /// `del_files=1` on a bulk clear deletes the files of failed jobs only,
+    /// and each kept row says whether its own files went.
+    #[tokio::test]
+    async fn bulk_history_delete_with_del_files_keeps_completed_output() {
+        for keep_rows in [true, false] {
+            for (value, failed_removed, completed_removed) in [
+                ("all", true, true),
+                ("completed", false, true),
+                ("failed", true, false),
+            ] {
+                let case = format!("value={value} keep_rows={keep_rows}");
+                let test_state = test_state();
+                set_keep_history_on_arr_delete(&test_state, keep_rows);
+                let done = insert_history_with_payload(
+                    &test_state,
+                    "job-done",
+                    "done",
+                    JobStatus::Completed,
+                    "done",
+                );
+                let failed = insert_history_with_payload(
+                    &test_state,
+                    "job-failed",
+                    "failed",
+                    JobStatus::Failed,
+                    "failed",
+                );
+
+                let response = delete_history_with_files(&test_state, value, None);
+                assert_eq!(response["status"], serde_json::json!(true), "{case}");
+                assert!(done.is_file(), "{case}: completed output survives");
+                assert_eq!(failed.exists(), !failed_removed, "{case}: failed output");
+                assert_eq!(
+                    history_removal(&test_state, "job-done", keep_rows),
+                    (
+                        completed_removed,
+                        (keep_rows && completed_removed).then_some(false)
+                    ),
+                    "{case}: completed row"
+                );
+                assert_eq!(
+                    history_removal(&test_state, "job-failed", keep_rows),
+                    (
+                        failed_removed,
+                        (keep_rows && failed_removed).then_some(true)
+                    ),
+                    "{case}: failed row"
+                );
+            }
+        }
+    }
+
+    /// A failed and a completed entry share one directory. Whichever way the
+    /// failed one is deleted, even with the completed one, the payload stays.
+    #[tokio::test]
+    async fn history_delete_keeps_directory_shared_with_a_removed_completed_entry() {
+        for keep_rows in [true, false] {
+            for value in ["all", "failed", "job-failed", "job-failed,job-done"] {
+                let case = format!("value={value} keep_rows={keep_rows}");
+                let test_state = test_state();
+                set_keep_history_on_arr_delete(&test_state, keep_rows);
+                insert_history_with_payload(
+                    &test_state,
+                    "job-failed",
+                    "same-release",
+                    JobStatus::Failed,
+                    "same-release",
+                );
+                let payload = insert_history_with_payload(
+                    &test_state,
+                    "job-done",
+                    "same-release",
+                    JobStatus::Completed,
+                    "same-release",
+                );
+
+                let response = delete_history_with_files(&test_state, value, None);
+                assert_eq!(response["status"], serde_json::json!(true), "{case}");
+                assert!(payload.is_file(), "{case}: completed payload survives");
+                assert!(
+                    history_removal(&test_state, "job-failed", keep_rows).0,
+                    "{case}: failed row"
+                );
+            }
+        }
+    }
+
+    /// A completed row an *arr removed earlier is hidden from later deletes
+    /// but kept, files and all, so it still protects a shared directory.
+    #[tokio::test]
+    async fn history_delete_keeps_directory_shared_with_a_hidden_completed_entry() {
+        let test_state = test_state();
+        insert_history_with_payload(
+            &test_state,
+            "job-failed",
+            "same-release",
+            JobStatus::Failed,
+            "same-release",
+        );
+        let payload = insert_history_with_payload(
+            &test_state,
+            "job-done",
+            "same-release",
+            JobStatus::Completed,
+            "same-release",
+        );
+
+        for value in ["job-done", "job-failed"] {
+            let response = delete_history_with_files(&test_state, value, None);
+            assert_eq!(response["status"], serde_json::json!(true), "value={value}");
+            assert!(payload.is_file(), "value={value}: completed payload");
+        }
+    }
+
+    /// `search` narrows every bulk value by job name, for rows and files
+    /// alike; without a match nothing is touched. `all` with `keep_rows` off
+    /// must not clear the whole table.
+    #[tokio::test]
+    async fn bulk_history_delete_respects_search() {
+        let jobs = [
+            ("show-done", "Show.One", JobStatus::Completed),
+            ("show-failed", "Show.Two", JobStatus::Failed),
+            ("film-done", "Film.One", JobStatus::Completed),
+            ("film-failed", "Film.Two", JobStatus::Failed),
+        ];
+        let everything = ["show-done", "show-failed", "film-done", "film-failed"];
+        for keep_rows in [true, false] {
+            for (value, search, expected) in [
+                ("all", "show", &["show-done", "show-failed"][..]),
+                ("failed", "show", &["show-failed"][..]),
+                ("completed", "SHOW", &["show-done"][..]),
+                ("all", "missing", &[][..]),
+                ("failed", "missing", &[][..]),
+                ("completed", "missing", &[][..]),
+                // Every NZB name ends in `.nzb`; only the job name counts.
+                ("all", "nzb", &[][..]),
+                ("failed", "nzb", &[][..]),
+                ("completed", "nzb", &[][..]),
+                // An empty search is no search.
+                ("all", "", &everything[..]),
+                ("failed", "", &["show-failed", "film-failed"][..]),
+                ("completed", "", &["show-done", "film-done"][..]),
+            ] {
+                let case = format!("value={value} search={search:?} keep_rows={keep_rows}");
+                let test_state = test_state();
+                set_keep_history_on_arr_delete(&test_state, keep_rows);
+                let payloads: Vec<_> = jobs
+                    .iter()
+                    .map(|(id, name, status)| {
+                        insert_history_with_payload(&test_state, id, name, *status, id)
+                    })
+                    .collect();
+
+                let response = delete_history_with_files(&test_state, value, Some(search));
+                assert_eq!(response["status"], serde_json::json!(true), "{case}");
+                for ((id, _, status), payload) in jobs.iter().zip(&payloads) {
+                    let selected = expected.contains(id);
+                    let deleted = selected && *status == JobStatus::Failed;
+                    assert_eq!(
+                        history_removal(&test_state, id, keep_rows),
+                        (selected, (keep_rows && selected).then_some(deleted)),
+                        "{case}: row {id}"
+                    );
+                    assert_eq!(payload.exists(), !deleted, "{case}: files of {id}");
+                }
+            }
+        }
+    }
+
+    /// SABnzbd ignores `search` when `value` names ids.
+    #[tokio::test]
+    async fn history_delete_by_id_ignores_search() {
+        for keep_rows in [true, false] {
+            let test_state = test_state();
+            set_keep_history_on_arr_delete(&test_state, keep_rows);
+            let failed = insert_history_with_payload(
+                &test_state,
+                "job-failed",
+                "failed",
+                JobStatus::Failed,
+                "failed",
+            );
+            let response = delete_history_with_files(&test_state, "job-failed", Some("missing"));
+            assert_eq!(response["status"], serde_json::json!(true));
+            assert!(history_removal(&test_state, "job-failed", keep_rows).0);
+            assert!(!failed.exists());
+        }
     }
 
     /// `mode=config&name=set_pause` with a value past chrono's range must clamp
@@ -6670,11 +6964,11 @@ mod tests {
             .collect()
     }
 
-    /// An *arr's "Remove Completed" (`del_files=1`) deletes the files but,
-    /// by default, keeps rustnzb's History row, marked with the client, and
-    /// hides it from the SABnzbd history the *arrs poll.
+    /// An *arr's "Remove Completed" (`del_files=1`) keeps the finished
+    /// download and, by default, rustnzb's History row, marked with the
+    /// client and hidden from the SABnzbd history the *arrs poll.
     #[tokio::test]
-    async fn arr_history_delete_keeps_the_row_and_removes_the_files() {
+    async fn arr_history_delete_keeps_the_row_and_the_completed_files() {
         let test_state = test_state();
         let complete = test_state.state.config().general.complete_dir.clone();
         let output_dir = complete.join("tv").join("arr-removed");
@@ -6696,7 +6990,10 @@ mod tests {
         };
         let response = handle_history_delete(&test_state.state, &req).0;
         assert_eq!(response["status"], serde_json::json!(true));
-        assert!(!output_dir.exists(), "files are deleted as asked");
+        assert!(
+            output_dir.join("file.mkv").is_file(),
+            "completed output survives"
+        );
 
         let entry = test_state
             .state
@@ -6706,7 +7003,7 @@ mod tests {
             .expect("the History row is kept");
         let removal = entry.client_removal.expect("row is marked");
         assert_eq!(removal.removed_by, "Sonarr");
-        assert!(removal.files_deleted);
+        assert!(!removal.files_deleted, "no files were deleted");
         assert!(
             history_ids(&test_state).contains(&"arr-removed".to_string()),
             "rustnzb's own history still lists the row"
@@ -6749,7 +7046,7 @@ mod tests {
     /// With the setting off, an *arr delete drops the row too, as SABnzbd
     /// does.
     #[tokio::test]
-    async fn arr_history_delete_with_keep_off_removes_row_and_files() {
+    async fn arr_history_delete_with_keep_off_removes_row_and_keeps_completed_files() {
         let test_state = test_state();
         set_keep_history_on_arr_delete(&test_state, false);
         let output_dir = test_state
@@ -6770,7 +7067,7 @@ mod tests {
         };
         let response = handle_history_delete(&test_state.state, &req).0;
         assert_eq!(response["status"], serde_json::json!(true));
-        assert!(!output_dir.exists());
+        assert!(output_dir.exists(), "completed output survives");
         assert!(history_ids(&test_state).is_empty());
     }
 
