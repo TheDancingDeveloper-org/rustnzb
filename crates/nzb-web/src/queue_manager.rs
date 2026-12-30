@@ -32,11 +32,15 @@ use nzb_postproc::{
 
 use crate::damage_recorder::LedgerRecorder;
 use crate::direct_unpack::DirectUnpacker;
+use crate::disk_space::{SpaceCheck, check_disk_space, disk_space_available, get_disk_free};
 use crate::log_buffer::LogBuffer;
 use crate::notifications::{NotificationEvent, NotificationKind, Notifier};
 use nzb_dispatch::{
     BandwidthConfig, BandwidthLimiter, DispatchEngine, DispatchHandle, ProgressUpdate,
 };
+
+#[cfg(test)]
+mod disk_guard_tests;
 
 /// Marks a work directory that may hold the only copy of a completed download.
 /// The marker outlives the history row, so neither history cleanup nor the
@@ -405,55 +409,6 @@ pub fn job_id_matches(id: &str, requested: &str) -> bool {
     !requested.is_empty()
         && (id == requested
             || (requested.len() >= MIN_JOB_ID_PREFIX_LEN && id.starts_with(requested)))
-}
-
-/// Get free disk space for a path (returns 0 on error).
-fn get_disk_free(path: &std::path::Path) -> u64 {
-    disk_space(path).0
-}
-
-/// Free and total bytes of the filesystem holding `path` (or its nearest
-/// existing ancestor). Returns `(0, 0)` on error.
-pub(crate) fn disk_space(path: &std::path::Path) -> (u64, u64) {
-    let mut candidate = path.to_path_buf();
-    while !candidate.exists() {
-        if !candidate.pop() {
-            return (0, 0);
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::mem::MaybeUninit;
-        let c_path = match CString::new(candidate.to_string_lossy().as_bytes()) {
-            Ok(p) => p,
-            Err(_) => return (0, 0),
-        };
-        unsafe {
-            let mut stat = MaybeUninit::<libc::statvfs>::uninit();
-            if libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) == 0 {
-                let stat = stat.assume_init();
-                #[expect(
-                    clippy::unnecessary_cast,
-                    reason = "statvfs fields are u32 on macOS and u64 on Linux, so widening to u64 is load-bearing on one platform and a no-op clippy flags on the other"
-                )]
-                return (
-                    stat.f_bavail as u64 * stat.f_frsize as u64,
-                    stat.f_blocks as u64 * stat.f_frsize as u64,
-                );
-            }
-        }
-        (0, 0)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = candidate;
-        (0, 0)
-    }
-}
-
-fn disk_space_available(threshold: u64, paths: &[&std::path::Path]) -> bool {
-    threshold == 0 || paths.iter().all(|path| get_disk_free(path) >= threshold)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -6664,12 +6619,17 @@ impl QueueManager {
 
     /// Run the disk-space guard once: pause all downloads when a configured
     /// storage volume is below `min_free_space`, and lift the guard's own
-    /// holds once every volume has room again. User pauses are never lifted.
+    /// holds once every volume has room again. While a volume cannot be queried
+    /// its holds stay as they are. User pauses are never lifted.
     pub fn enforce_disk_guard(self: &Arc<Self>) {
         let threshold = self.min_free_space();
         let paths = self.disk_guard_paths();
         let path_refs: Vec<_> = paths.iter().map(std::path::PathBuf::as_path).collect();
-        if !disk_space_available(threshold, &path_refs) {
+        let check = check_disk_space(threshold, &path_refs);
+        if check == SpaceCheck::Unknown {
+            return;
+        }
+        if check == SpaceCheck::Low {
             if self.disk_space_hold_since().is_none() {
                 warn!(
                     free_bytes = paths.first().map_or_default(|path| get_disk_free(path)),

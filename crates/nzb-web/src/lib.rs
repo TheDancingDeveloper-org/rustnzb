@@ -9,6 +9,7 @@ pub mod auth_class;
 mod damage_recorder;
 pub mod dir_watcher;
 pub mod direct_unpack;
+pub mod disk_space;
 pub mod error;
 pub mod fetch_guard;
 pub mod log_buffer;

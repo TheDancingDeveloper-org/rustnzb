@@ -101,6 +101,21 @@ async fn status_json(state: Arc<AppState>) -> serde_json::Value {
     serde_json::to_value(status.ok().unwrap().0).unwrap()
 }
 
+/// The status endpoint reports the volume a not yet created completed folder
+/// will be on, instead of zeros.
+#[tokio::test]
+async fn status_reports_disk_space_for_a_missing_complete_dir() {
+    let (state, tempdir) = test_state();
+    let mut config = (*state.config()).clone();
+    config.general.complete_dir = tempdir.path().join("not/created/yet");
+    state.config.store(Arc::new(config));
+
+    let status = status_json(state).await;
+    let free = status["disk_space_free"].as_u64().unwrap();
+    let total = status["disk_space_total"].as_u64().unwrap();
+    assert!(0 < free && free <= total, "free {free}, total {total}");
+}
+
 #[tokio::test]
 async fn native_queue_and_status_report_disk_space_pause_reason() {
     let (state, _tempdir) = test_state();
