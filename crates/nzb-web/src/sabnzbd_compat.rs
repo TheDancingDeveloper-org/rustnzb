@@ -42,6 +42,9 @@ pub struct SabApiRequest {
     /// Archive password for `mode=queue&name=rename`.
     pub value3: Option<String>,
     pub apikey: Option<String>,
+    /// The key `mode=auth` checks. It is only a probe and never authorizes a
+    /// request: every other mode needs `apikey` or `X-Api-Key`.
+    pub key: Option<String>,
     pub output: Option<String>,
     pub cat: Option<String>,
     pub category: Option<String>,
@@ -126,10 +129,15 @@ fn api_key_from_headers(headers: &HeaderMap) -> Option<String> {
 /// Answer the modes SABnzbd serves without an API key. Clients probe
 /// `version` and `auth` before they have been given a key, so real SABnzbd
 /// exempts both from the key check (`sabnzbd/interface.py`, `api.py::_api_auth`).
+///
+/// `mode=auth` reports on the `key` parameter and, like SABnzbd, ignores
+/// `apikey`. Without a `key` it reports on the `X-Api-Key` header, which is a
+/// RustNZB extension.
 fn keyless_response(
     state: &AppState,
     mode: &str,
-    provided: Option<&str>,
+    key: Option<&str>,
+    header_key: Option<&str>,
 ) -> Option<Json<serde_json::Value>> {
     match mode {
         "version" => Some(Json(serde_json::json!({
@@ -137,17 +145,17 @@ fn keyless_response(
         }))),
         "auth" => {
             let config = state.config();
-            let auth = match config.general.api_key.as_deref() {
-                None => "None",
-                Some(configured) => match provided.filter(|key| !key.is_empty()) {
-                    None => "apikey",
-                    Some(key)
-                        if crate::auth::constant_time_eq(key.as_bytes(), configured.as_bytes()) =>
-                    {
-                        "apikey"
-                    }
-                    Some(_) => "badkey",
-                },
+            let provided = key.filter(|key| !key.is_empty()).or(header_key);
+            let auth = match (config.general.api_key.as_deref(), provided) {
+                (Some(configured), Some(provided))
+                    if !crate::auth::constant_time_eq(
+                        provided.as_bytes(),
+                        configured.as_bytes(),
+                    ) =>
+                {
+                    "badkey"
+                }
+                _ => "apikey",
             };
             Some(Json(serde_json::json!({ "auth": auth })))
         }
@@ -161,16 +169,18 @@ pub async fn h_sabnzbd_api_get(
     Query(mut req): Query<SabApiRequest>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    if let Some(key) = api_key_from_headers(&headers) {
-        req.apikey = Some(key);
-    }
+    let header_key = api_key_from_headers(&headers);
     req.client = client_name_from_headers(&headers);
     if let Some(resp) = keyless_response(
         &state,
         req.mode.as_deref().unwrap_or(""),
-        req.apikey.as_deref(),
+        req.key.as_deref(),
+        header_key.as_deref(),
     ) {
         return Ok(resp);
+    }
+    if header_key.is_some() {
+        req.apikey = header_key;
     }
     if let Err(resp) = validate_api_key(&state, req.apikey.as_deref()) {
         return Ok(resp);
@@ -586,6 +596,84 @@ fn classify_post_body(request: &Request) -> SabPostBody {
     }
 }
 
+/// The parameters of a POST request: the query string is the baseline and
+/// every body field overrides the query parameter of the same name.
+struct SabPostParams {
+    req: SabApiRequest,
+    /// File name and content of an uploaded NZB (multipart only).
+    nzb_data: Option<(String, Vec<u8>)>,
+    /// The body's `value` or `url`, which `addurl` prefers over `name`.
+    nzb_url: Option<String>,
+}
+
+impl SabPostParams {
+    /// Apply one text field of the body. Both body encodings go through here,
+    /// so they accept the same fields. Unknown fields are ignored.
+    fn set_field(&mut self, name: &str, value: String) -> Result<(), ApiError> {
+        let req = &mut self.req;
+        let slot = match name {
+            // An empty `mode` or `password` counts as not sent.
+            "mode" | "password" if value.is_empty() => return Ok(()),
+            "mode" => &mut req.mode,
+            "password" => &mut req.password,
+            "start" => return set_number_field(&mut req.start, name, &value),
+            "limit" => return set_number_field(&mut req.limit, name, &value),
+            "last_history_update" => {
+                return set_number_field(&mut req.last_history_update, name, &value);
+            }
+            "value" => {
+                self.nzb_url = Some(value.clone());
+                &mut req.value
+            }
+            "url" => &mut self.nzb_url,
+            "name" => &mut req.name,
+            "value2" => &mut req.value2,
+            "value3" => &mut req.value3,
+            "apikey" => &mut req.apikey,
+            "key" => &mut req.key,
+            "output" => &mut req.output,
+            "cat" => &mut req.cat,
+            "category" => &mut req.category,
+            "priority" => &mut req.priority,
+            "status" => &mut req.status,
+            "search" => &mut req.search,
+            "nzo_ids" => &mut req.nzo_ids,
+            "failed_only" => &mut req.failed_only,
+            "archive" => &mut req.archive,
+            "del_files" => &mut req.del_files,
+            "section" => &mut req.section,
+            "keyword" => &mut req.keyword,
+            "nzbname" => &mut req.nzbname,
+            "pp" => &mut req.pp,
+            "sort" => &mut req.sort,
+            "dir" => &mut req.dir,
+            _ => return Ok(()),
+        };
+        *slot = Some(value);
+        Ok(())
+    }
+}
+
+/// Apply a numeric body field. An empty value counts as not sent; anything
+/// else that is not a number is a client error, as in the query string.
+fn set_number_field<T: std::str::FromStr>(
+    slot: &mut Option<T>,
+    name: &str,
+    value: &str,
+) -> Result<(), ApiError> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    let number = value.parse().map_err(|_| {
+        ApiError::from((
+            StatusCode::BAD_REQUEST,
+            format!("Form error: {name} is not a valid number"),
+        ))
+    })?;
+    *slot = Some(number);
+    Ok(())
+}
+
 /// POST /sabnzbd/api -- Handle POST requests.
 ///
 /// The body is optional. `mode=addfile` needs a `multipart/form-data` upload,
@@ -597,250 +685,98 @@ fn classify_post_body(request: &Request) -> SabPostBody {
 /// request actually says it is one.
 pub async fn h_sabnzbd_api_post(
     State(state): State<Arc<AppState>>,
-    Query(mut query_req): Query<SabApiRequest>,
+    Query(query_req): Query<SabApiRequest>,
     request: Request,
 ) -> Result<impl IntoResponse, ApiError> {
-    // Query-string parameters are the baseline; body fields override them.
-    let mut mode = query_req.mode.clone().unwrap_or_default();
-    let mut apikey = query_req.apikey.clone();
     // An explicit `X-Api-Key` header outranks a key carried in the URL or the
     // body: it is the channel that keeps the secret out of access logs.
-    let header_apikey = api_key_from_headers(request.headers());
-    query_req.client = client_name_from_headers(request.headers());
-    let mut cat = query_req.cat.clone();
-    let mut priority = query_req.priority.clone();
-    let mut name = query_req.name.clone();
-    let mut nzb_data: Option<(String, Vec<u8>)> = None;
-    let mut nzb_url: Option<String> = None;
-    let mut password: Option<String> = query_req.password.clone();
+    let header_key = api_key_from_headers(request.headers());
+    let client = client_name_from_headers(request.headers());
+    let mut params = SabPostParams {
+        req: query_req,
+        nzb_data: None,
+        nzb_url: None,
+    };
 
     match classify_post_body(&request) {
         SabPostBody::None => {}
         SabPostBody::Form => {
-            let Form(form) = Form::<SabApiRequest>::from_request(request, &())
+            let Form(fields) = Form::<Vec<(String, String)>>::from_request(request, &())
                 .await
                 .map_err(|e| {
                     ApiError::from((StatusCode::BAD_REQUEST, format!("Form error: {e}")))
                 })?;
-            if let Some(m) = form.mode.filter(|m| !m.is_empty()) {
-                mode = m;
-            }
-            if form.apikey.is_some() {
-                apikey = form.apikey;
-            }
-            if form.cat.is_some() {
-                cat = form.cat;
-            }
-            if form.priority.is_some() {
-                priority = form.priority;
-            }
-            if form.name.is_some() {
-                name = form.name;
-            }
-            if form.value.is_some() {
-                nzb_url = form.value;
-            }
-            if let Some(pw) = form.password.filter(|pw| !pw.is_empty()) {
-                password = Some(pw);
-            }
-            if form.nzbname.is_some() {
-                query_req.nzbname = form.nzbname;
-            }
-            if form.pp.is_some() {
-                query_req.pp = form.pp;
-            }
-            if form.sort.is_some() {
-                query_req.sort = form.sort;
-            }
-            if form.dir.is_some() {
-                query_req.dir = form.dir;
+            for (name, value) in fields {
+                params.set_field(&name, value)?;
             }
         }
         SabPostBody::Multipart => {
             let mut multipart = Multipart::from_request(request, &()).await.map_err(|e| {
                 ApiError::from((StatusCode::BAD_REQUEST, format!("Multipart error: {e}")))
             })?;
-            read_multipart_fields(
-                &mut multipart,
-                &mut mode,
-                &mut apikey,
-                &mut cat,
-                &mut priority,
-                &mut name,
-                &mut nzb_data,
-                &mut nzb_url,
-                &mut password,
-                &mut query_req.nzbname,
-                &mut query_req.pp,
-            )
-            .await?;
+            read_multipart_fields(&mut multipart, &mut params).await?;
         }
     }
 
-    if let Some(key) = header_apikey {
-        apikey = Some(key);
-    }
+    let SabPostParams {
+        mut req,
+        nzb_data,
+        nzb_url,
+    } = params;
+    req.client = client;
+    let mode = req.mode.clone().unwrap_or_default();
 
-    if let Some(resp) = keyless_response(&state, &mode, apikey.as_deref()) {
+    if let Some(resp) = keyless_response(&state, &mode, req.key.as_deref(), header_key.as_deref()) {
         return Ok(resp);
     }
 
     // Validate API key
-    if let Err(resp) = validate_api_key(&state, apikey.as_deref()) {
+    if header_key.is_some() {
+        req.apikey = header_key;
+    }
+    if let Err(resp) = validate_api_key(&state, req.apikey.as_deref()) {
         return Ok(resp);
     }
 
     if matches!(mode.as_str(), "addfile" | "addurl" | "addlocalfile") {
+        let name = req.name.take();
+        let cat = req.cat.take();
+        let priority = req.priority.take();
+        let password = req.password.take();
         return dispatch_post(
-            &state, mode, name, cat, priority, nzb_data, nzb_url, password, query_req,
+            &state, mode, name, cat, priority, nzb_data, nzb_url, password, req,
         )
         .await;
     }
 
-    let req = post_mode_request(mode, name, cat, priority, password, query_req);
-    let result = tokio::task::spawn_blocking(move || {
-        let mode = req.mode.as_deref().unwrap_or("");
-        dispatch_mode(&state, mode, &req)
-    })
-    .await
-    .map_err(|e| ApiError::from(anyhow::anyhow!("SABnzbd API task failed: {e}")))?;
+    let result = tokio::task::spawn_blocking(move || dispatch_mode(&state, &mode, &req))
+        .await
+        .map_err(|e| ApiError::from(anyhow::anyhow!("SABnzbd API task failed: {e}")))?;
     Ok(result)
 }
 
-fn post_mode_request(
-    mode: String,
-    name: Option<String>,
-    cat: Option<String>,
-    priority: Option<String>,
-    password: Option<String>,
-    query_req: SabApiRequest,
-) -> SabApiRequest {
-    SabApiRequest {
-        mode: Some(mode),
-        name,
-        // Sub-commands like queue/history delete, priority, and rename take
-        // `value`/`value2` as plain query-string parameters even on POST --
-        // these were previously dropped here, silently breaking those actions
-        // over POST.
-        value: query_req.value,
-        value2: query_req.value2,
-        value3: query_req.value3,
-        apikey: None, // already validated by the caller
-        output: None,
-        cat,
-        category: query_req.category,
-        priority,
-        status: query_req.status,
-        search: query_req.search,
-        nzo_ids: query_req.nzo_ids,
-        start: query_req.start,
-        limit: query_req.limit,
-        failed_only: query_req.failed_only,
-        archive: query_req.archive,
-        last_history_update: query_req.last_history_update,
-        password,
-        del_files: query_req.del_files,
-        nzbname: query_req.nzbname,
-        pp: query_req.pp,
-        sort: query_req.sort,
-        dir: query_req.dir,
-        client: query_req.client,
-        section: None,
-        keyword: None,
-    }
-}
-
 /// Fold the fields of a multipart body into the request parameters.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each SABnzbd parameter in the multipart body has a destination out-parameter; a struct would only rename the same fields the form defines"
-)]
 async fn read_multipart_fields(
     multipart: &mut Multipart,
-    mode: &mut String,
-    apikey: &mut Option<String>,
-    cat: &mut Option<String>,
-    priority: &mut Option<String>,
-    name: &mut Option<String>,
-    nzb_data: &mut Option<(String, Vec<u8>)>,
-    nzb_url: &mut Option<String>,
-    password: &mut Option<String>,
-    nzbname: &mut Option<String>,
-    pp: &mut Option<String>,
+    params: &mut SabPostParams,
 ) -> Result<(), ApiError> {
     while let Some(field) = multipart.next_field().await.map_err(ApiError::from)? {
         let field_name = field.name().unwrap_or("").to_string();
-        match field_name.as_str() {
-            "mode" => {
-                if let Ok(text) = field.text().await
-                    && !text.is_empty()
-                {
-                    *mode = text;
-                }
-            }
-            "apikey" => {
-                if let Ok(text) = field.text().await {
-                    *apikey = Some(text);
-                }
-            }
-            "cat" => {
-                if let Ok(text) = field.text().await {
-                    *cat = Some(text);
-                }
-            }
-            "priority" => {
-                if let Ok(text) = field.text().await {
-                    *priority = Some(text);
-                }
-            }
-            "name" => {
-                // Sonarr sends the NZB file upload with field name "name"
-                // (via AddFormUpload("name", filename, nzbData)).
-                // Distinguish file upload from plain text by checking file_name().
-                if field.file_name().is_some() {
-                    let file_name = field
-                        .file_name()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| "unknown.nzb".into());
-                    let data = field.bytes().await.map_err(ApiError::from)?;
-                    *nzb_data = Some((file_name, data.to_vec()));
-                } else if let Ok(text) = field.text().await {
-                    *name = Some(text);
-                }
-            }
-            "nzbfile" => {
-                let file_name = field
-                    .file_name()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "unknown.nzb".into());
-                let data = field.bytes().await.map_err(ApiError::from)?;
-                *nzb_data = Some((file_name, data.to_vec()));
-            }
-            "value" | "url" => {
-                if let Ok(text) = field.text().await {
-                    *nzb_url = Some(text);
-                }
-            }
-            "password" => {
-                if let Ok(text) = field.text().await
-                    && !text.is_empty()
-                {
-                    *password = Some(text);
-                }
-            }
-            "nzbname" => {
-                if let Ok(text) = field.text().await {
-                    *nzbname = Some(text);
-                }
-            }
-            "pp" => {
-                if let Ok(text) = field.text().await {
-                    *pp = Some(text);
-                }
-            }
-            _ => {
-                let _ = field.bytes().await;
-            }
+        // Sonarr sends the NZB file upload with field name "name"
+        // (via AddFormUpload("name", filename, nzbData)).
+        // Distinguish file upload from plain text by checking file_name().
+        let is_nzb = match field_name.as_str() {
+            "nzbfile" => true,
+            "name" => field.file_name().is_some(),
+            _ => false,
+        };
+        if is_nzb {
+            let file_name = field.file_name().unwrap_or("unknown.nzb").to_string();
+            let data = field.bytes().await.map_err(ApiError::from)?;
+            params.nzb_data = Some((file_name, data.to_vec()));
+        } else {
+            let text = field.text().await.map_err(ApiError::from)?;
+            params.set_field(&field_name, text)?;
         }
     }
     Ok(())
@@ -1028,8 +964,9 @@ async fn dispatch_post(
         }
 
         "addurl" => {
-            // `value`/`url` (or `name`) is the URL to fetch, not a job name.
-            let url = nzb_url.or_else(|| name.clone());
+            // The body's `value`/`url`, else `name`, else the query string's
+            // `value` is the URL to fetch, not a job name.
+            let url = nzb_url.or(name).or(query_req.value);
             handle_addurl(
                 state,
                 url,
@@ -1043,12 +980,14 @@ async fn dispatch_post(
         }
 
         _ => {
-            let req = post_mode_request(mode, name, cat, priority, password, query_req);
-            Ok(dispatch_mode(
-                state,
-                req.mode.as_deref().unwrap_or(""),
-                &req,
-            ))
+            let req = SabApiRequest {
+                name,
+                cat,
+                priority,
+                password,
+                ..query_req
+            };
+            Ok(dispatch_mode(state, &mode, &req))
         }
     }
 }
@@ -7645,7 +7584,7 @@ mod tests {
         config.general.api_key = None;
         keyless.state.config.store(Arc::new(config));
         let auth = get_without_key(keyless.state, "auth").await;
-        assert_eq!(auth, serde_json::json!({ "auth": "None" }));
+        assert_eq!(auth, serde_json::json!({ "auth": "apikey" }));
 
         // Every other mode still requires the key.
         let queue = get_without_key(test_state().state, "queue").await;
@@ -8346,5 +8285,127 @@ mod tests {
         let job = state.queue_manager.get_jobs().remove(0);
         assert_eq!(job.name, "Chosen");
         assert_eq!(job.password.as_deref(), Some("memberpw"));
+    }
+
+    /// Every parameter of the request can come from a POST body and overrides
+    /// the query string. `SabApiRequest` is destructured in full, so a new
+    /// parameter that `set_field` does not know fails this test.
+    #[test]
+    fn post_body_fields_cover_and_override_every_parameter() {
+        let query: SabApiRequest = serde_json::from_value(serde_json::json!({
+            "value": "query", "search": "query", "del_files": "0", "start": 1,
+        }))
+        .unwrap();
+        let mut params = SabPostParams {
+            req: query,
+            nzb_data: None,
+            nzb_url: None,
+        };
+        for name in [
+            "mode",
+            "name",
+            "value",
+            "value2",
+            "value3",
+            "apikey",
+            "key",
+            "output",
+            "cat",
+            "category",
+            "priority",
+            "status",
+            "search",
+            "nzo_ids",
+            "failed_only",
+            "archive",
+            "password",
+            "del_files",
+            "section",
+            "keyword",
+            "nzbname",
+            "pp",
+            "sort",
+            "dir",
+        ] {
+            params.set_field(name, format!("body-{name}")).unwrap();
+        }
+        for (name, value) in [
+            ("start", "10"),
+            ("limit", "20"),
+            ("last_history_update", "30"),
+        ] {
+            params.set_field(name, value.into()).unwrap();
+            // An empty number keeps the value already there.
+            params.set_field(name, String::new()).unwrap();
+            assert!(params.set_field(name, "abc".into()).is_err(), "{name}");
+        }
+        params.set_field("script", "ignored".into()).unwrap();
+        // An empty mode or password never replaces one that was sent.
+        params.set_field("mode", String::new()).unwrap();
+        params.set_field("password", String::new()).unwrap();
+        assert_eq!(params.nzb_url.as_deref(), Some("body-value"));
+
+        let SabApiRequest {
+            mode,
+            name,
+            value,
+            value2,
+            value3,
+            apikey,
+            key,
+            output,
+            cat,
+            category,
+            priority,
+            status,
+            search,
+            nzo_ids,
+            start,
+            limit,
+            failed_only,
+            archive,
+            last_history_update,
+            password,
+            del_files,
+            section,
+            keyword,
+            nzbname,
+            pp,
+            sort,
+            dir,
+            client,
+        } = params.req;
+        for (field, got) in [
+            ("mode", mode),
+            ("name", name),
+            ("value", value),
+            ("value2", value2),
+            ("value3", value3),
+            ("apikey", apikey),
+            ("key", key),
+            ("output", output),
+            ("cat", cat),
+            ("category", category),
+            ("priority", priority),
+            ("status", status),
+            ("search", search),
+            ("nzo_ids", nzo_ids),
+            ("failed_only", failed_only),
+            ("archive", archive),
+            ("password", password),
+            ("del_files", del_files),
+            ("section", section),
+            ("keyword", keyword),
+            ("nzbname", nzbname),
+            ("pp", pp),
+            ("sort", sort),
+            ("dir", dir),
+        ] {
+            assert_eq!(got, Some(format!("body-{field}")), "{field}");
+        }
+        assert_eq!((start, limit), (Some(10), Some(20)));
+        assert_eq!(last_history_update, Some(30));
+        // The client name comes from `User-Agent`, never from the body.
+        assert_eq!(client, None);
     }
 }

@@ -271,3 +271,150 @@ async fn sab_api_header_key_is_validated_and_outranks_the_query_key() {
 
     handle.abort();
 }
+
+/// Send `fields` to `path` as a query string, a form body or a multipart
+/// body, and return the JSON answer of each.
+async fn sab_over_every_transport(
+    base_url: &str,
+    path: &str,
+    fields: &[(&str, &str)],
+) -> [(&'static str, serde_json::Value); 3] {
+    let client = reqwest::Client::new();
+    let url = format!("{base_url}{path}");
+    let mut multipart = reqwest::multipart::Form::new();
+    for (name, value) in fields {
+        multipart = multipart.text(name.to_string(), value.to_string());
+    }
+    let mut answers = Vec::new();
+    for (transport, request) in [
+        ("query", client.get(&url).query(fields)),
+        ("form", client.post(&url).form(fields)),
+        ("multipart", client.post(&url).multipart(multipart)),
+    ] {
+        let response = request.send().await.expect("SAB request");
+        assert!(response.status().is_success(), "{transport} {fields:?}");
+        answers.push((transport, response.json().await.expect("SAB json")));
+    }
+    answers.try_into().expect("three transports")
+}
+
+/// `mode=auth` checks the `key` parameter, as SABnzbd 5.0.4 does, and ignores
+/// `apikey`.
+#[tokio::test]
+async fn sab_auth_mode_validates_the_key_parameter() {
+    let (base_url, _state, _tempdir, handle) = start_test_server().await;
+
+    let good = ("key", "original-sab-key");
+    let bad = ("key", "not-the-key");
+    for (params, expected) in [
+        (vec![good], "apikey"),
+        (vec![bad], "badkey"),
+        (vec![], "apikey"),
+        (vec![("key", "")], "apikey"),
+        (vec![good, ("apikey", "not-the-key")], "apikey"),
+        (vec![bad, ("apikey", "original-sab-key")], "badkey"),
+        (vec![("apikey", "not-the-key")], "apikey"),
+    ] {
+        let mut fields = vec![("mode", "auth")];
+        fields.extend_from_slice(&params);
+        for path in ["/api", "/sabnzbd/api"] {
+            for (transport, answer) in sab_over_every_transport(&base_url, path, &fields).await {
+                assert_eq!(
+                    answer,
+                    serde_json::json!({ "auth": expected }),
+                    "{transport} {path} {params:?}"
+                );
+            }
+        }
+    }
+
+    // A `key` in the body overrides one in the query string.
+    let answer = reqwest::Client::new()
+        .post(format!("{base_url}/sabnzbd/api?mode=auth&key=not-the-key"))
+        .form(&[good])
+        .send()
+        .await
+        .expect("SAB auth with both keys")
+        .json::<serde_json::Value>()
+        .await
+        .expect("auth response");
+    assert_eq!(answer["auth"], "apikey");
+
+    handle.abort();
+}
+
+/// `key` is only a probe for `mode=auth`: it never authorizes another mode.
+#[tokio::test]
+async fn sab_key_parameter_does_not_authorize_other_modes() {
+    let (base_url, _state, _tempdir, handle) = start_test_server().await;
+
+    for mode in ["queue", "history", "get_config", "addurl", "pause"] {
+        let fields = [("mode", mode), ("key", "original-sab-key")];
+        for path in ["/api", "/sabnzbd/api"] {
+            for (transport, answer) in sab_over_every_transport(&base_url, path, &fields).await {
+                assert_eq!(
+                    answer,
+                    serde_json::json!({ "status": false, "error": "API Key Incorrect" }),
+                    "{transport} {path} mode={mode}"
+                );
+            }
+        }
+    }
+
+    handle.abort();
+}
+
+/// Without a `key`, `mode=auth` reports on the `X-Api-Key` header; a `key`
+/// outranks the header.
+#[tokio::test]
+async fn sab_auth_mode_falls_back_to_the_header_key() {
+    let (base_url, _state, _tempdir, handle) = start_test_server().await;
+    let client = reqwest::Client::new();
+
+    for (query, header, expected) in [
+        ("", "original-sab-key", "apikey"),
+        ("", "not-the-key", "badkey"),
+        ("&key=", "not-the-key", "badkey"),
+        ("&key=original-sab-key", "not-the-key", "apikey"),
+        ("&key=not-the-key", "original-sab-key", "badkey"),
+    ] {
+        let url = format!("{base_url}/sabnzbd/api?mode=auth{query}");
+        for request in [client.get(&url), client.post(&url)] {
+            let answer = request
+                .header("X-Api-Key", header)
+                .send()
+                .await
+                .expect("SAB auth with header key")
+                .json::<serde_json::Value>()
+                .await
+                .expect("auth response");
+            assert_eq!(answer["auth"], expected, "query={query:?} header={header}");
+        }
+    }
+
+    handle.abort();
+}
+
+/// SABnzbd never answers `None`: with no API key configured any probe gets
+/// `apikey`.
+#[tokio::test]
+async fn sab_auth_mode_reports_apikey_when_no_key_is_configured() {
+    let (base_url, state, _tempdir, handle) = start_test_server().await;
+    let mut config = (*state.config()).clone();
+    config.general.api_key = None;
+    state.config.store(Arc::new(config));
+
+    for fields in [vec![("mode", "auth")], vec![("mode", "auth"), ("key", "x")]] {
+        for path in ["/api", "/sabnzbd/api"] {
+            for (transport, answer) in sab_over_every_transport(&base_url, path, &fields).await {
+                assert_eq!(
+                    answer,
+                    serde_json::json!({ "auth": "apikey" }),
+                    "{transport} {path} {fields:?}"
+                );
+            }
+        }
+    }
+
+    handle.abort();
+}
