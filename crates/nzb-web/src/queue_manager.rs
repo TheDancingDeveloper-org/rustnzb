@@ -1906,13 +1906,19 @@ impl HopelessTracker {
         self.last_progress_at = Instant::now();
     }
 
+    /// Count a bandwidth-limiter wait as activity: a job held back by the
+    /// configured speed limit is not stalled, however long an article takes.
+    fn note_throttled(&mut self, at: Instant) {
+        self.last_progress_at = self.last_progress_at.max(at);
+    }
+
     /// Phase 6: time-based hopeless check. Operates on the tracker's
     /// `created_at` field, not on article counters, so it fires even when
     /// the engine has stopped emitting progress events entirely (the
     /// zombie scenario).
     ///
     /// Aborts if the tracker has gone longer than `timeout` without
-    /// a success or failure event. The caller is the queue manager's
+    /// a success, a failure or a speed-limit wait. The caller is the queue manager's
     /// periodic tick — see
     /// [`QueueManager::scan_for_no_progress_jobs`].
     fn time_based_check(&self, timeout: Duration) -> Option<HopelessAbort> {
@@ -2732,14 +2738,18 @@ impl QueueManager {
         // release before calling abort_job (which re-acquires).
         let mut to_abort: Vec<(String, HopelessAbort)> = Vec::new();
         {
-            let jobs = self.jobs.lock();
-            for (id, state) in jobs.iter() {
+            let mut jobs = self.jobs.lock();
+            for (id, state) in jobs.iter_mut() {
                 if !matches!(state.job.status, JobStatus::Downloading) {
                     continue;
                 }
-                if let Some(ref tracker) = state.hopeless_tracker
-                    && let Some(abort) = tracker.time_based_check(timeout)
-                {
+                let Some(tracker) = state.hopeless_tracker.as_mut() else {
+                    continue;
+                };
+                if let Some(at) = self.dispatch.job_throttled_at(id) {
+                    tracker.note_throttled(at);
+                }
+                if let Some(abort) = tracker.time_based_check(timeout) {
                     to_abort.push((id.clone(), abort));
                 }
             }
