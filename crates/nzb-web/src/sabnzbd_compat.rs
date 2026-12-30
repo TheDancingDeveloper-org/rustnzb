@@ -309,15 +309,15 @@ async fn handle_addurl(
     let data =
         crate::fetch_guard::read_response_bytes_limited(response, MAX_ADDURL_BODY_BYTES).await?;
 
+    let disposition_name = content_disposition
+        .as_deref()
+        .and_then(content_disposition_filename);
+
     // Unpack compressed NZBs (.nzb.gz, .nzb.bz2, .zip) the way uploads are.
-    // A multi-NZB zip is handed to addfile, which enqueues each NZB.
-    let url_file_name = url
-        .rsplit('/')
-        .next()
-        .and_then(|s| s.split('?').next())
-        .unwrap_or("unknown")
-        .to_string();
-    let mut nzbs = match crate::nzb_archive::extract_nzbs(&url_file_name, &data) {
+    let url_file_name =
+        crate::util::url_file_name(&fetch_plan.url).unwrap_or_else(|| "unknown".to_string());
+    let archive_name = fetched_archive_name(url_file_name, disposition_name.as_deref());
+    let mut nzbs = match crate::nzb_archive::extract_nzbs_blocking(archive_name, data).await? {
         Ok(nzbs) => nzbs,
         Err(error) => {
             return Ok(Json(serde_json::json!({
@@ -327,22 +327,13 @@ async fn handle_addurl(
         }
     };
     if nzbs.len() > 1 {
-        return Box::pin(dispatch_post(
-            state,
-            "addfile".into(),
-            None,
+        let options = SabAddOptions {
             cat,
             priority,
-            Some((url_file_name, data)),
-            None,
             password,
-            SabApiRequest {
-                nzbname,
-                pp,
-                ..SabApiRequest::default()
-            },
-        ))
-        .await;
+            pp,
+        };
+        return Ok(add_each_nzb(state, nzbs, nzbname, &options));
     }
     let (nzb_file_name, data) = nzbs.pop().expect("extract_nzbs returns at least one NZB");
 
@@ -356,24 +347,20 @@ async fn handle_addurl(
     // `Content-Disposition` names the job.
     let (nzbname, nzbname_pw) = take_inline_password_opt(nzbname.as_deref());
     let (member_name, member_pw) = take_inline_password(&nzb_entry_file_name(&nzb_file_name));
-    let (job_name, name_pw) = if nzbname.as_deref().and_then(clean_nzb_name).is_none()
-        && content_disposition
-            .as_deref()
-            .and_then(content_disposition_filename)
-            .is_none()
-    {
-        (
-            clean_nzb_name(&member_name).unwrap_or_else(|| "unknown".to_string()),
-            member_pw,
-        )
-    } else {
-        let (name, file_pw) = addurl_job_name(
-            nzbname.as_deref(),
-            content_disposition.as_deref(),
-            &fetch_plan.url,
-        );
-        (name, file_pw.or(member_pw))
-    };
+    let (job_name, name_pw) =
+        if nzbname.as_deref().and_then(clean_nzb_name).is_none() && disposition_name.is_none() {
+            (
+                clean_nzb_name(&member_name).unwrap_or_else(|| "unknown".to_string()),
+                member_pw,
+            )
+        } else {
+            let (name, file_pw) = addurl_job_name(
+                nzbname.as_deref(),
+                content_disposition.as_deref(),
+                &fetch_plan.url,
+            );
+            (name, file_pw.or(member_pw))
+        };
     let inline_password = nzbname_pw.or(name_pw);
 
     match nzb_parser::parse_nzb(&job_name, &data) {
@@ -459,8 +446,9 @@ async fn handle_addurl(
 /// Job name for an `addurl` fetch, in SABnzbd's order of preference: the
 /// `nzbname` parameter, else the `Content-Disposition` filename, else the
 /// last path segment of the URL (query string excluded). The `.nzb`
-/// extension is dropped. The URL itself is never used: it is not a valid
-/// single path component, so every such job failed to enqueue.
+/// extension is dropped, as is an archive suffix. The URL itself is never
+/// used: it is not a valid single path component, so every such job failed
+/// to enqueue.
 fn addurl_job_name(
     nzbname: Option<&str>,
     content_disposition: Option<&str>,
@@ -470,13 +458,8 @@ fn addurl_job_name(
     // SABnzbd, its inline password applies even when `nzbname` names the job.
     let file_name = content_disposition
         .and_then(content_disposition_filename)
-        .filter(|name| clean_nzb_name(name).is_some())
-        .or_else(|| {
-            url.path_segments()
-                .and_then(|mut segments| segments.next_back())
-                .map(percent_decode_lossy)
-        })
-        .map(|name| take_inline_password(&nzb_entry_file_name(&name)));
+        .or_else(|| crate::util::url_file_name(url))
+        .map(|name| take_inline_password(strip_archive_suffix(&nzb_entry_file_name(&name))));
     let file_pw = file_name.as_ref().and_then(|(_, pw)| pw.clone());
     let name = nzbname
         .and_then(clean_nzb_name)
@@ -533,47 +516,145 @@ fn clean_nzb_name(raw: &str) -> Option<String> {
     (!name.is_empty() && name != "." && name != "..").then(|| name.to_string())
 }
 
-/// The filename of a `Content-Disposition` header, preferring the RFC 5987
-/// `filename*` form over plain `filename`.
-fn content_disposition_filename(header: &str) -> Option<String> {
-    let mut plain = None;
-    for part in header.split(';') {
-        let Some((key, value)) = part.split_once('=') else {
-            continue;
-        };
-        let value = value.trim().trim_matches('"');
-        match key.trim().to_ascii_lowercase().as_str() {
-            "filename*" => {
-                // charset'language'percent-encoded-name
-                let encoded = value.splitn(3, '\'').nth(2).unwrap_or(value);
-                return Some(percent_decode_lossy(encoded));
-            }
-            "filename" => plain = Some(value.to_string()),
-            _ => {}
-        }
-    }
-    plain
+/// Whether `name` ends with `suffix` (ASCII), in any letter case.
+fn has_suffix(name: &str, suffix: &str) -> bool {
+    name.len()
+        .checked_sub(suffix.len())
+        .is_some_and(|at| name.as_bytes()[at..].eq_ignore_ascii_case(suffix.as_bytes()))
 }
 
-/// Decode `%XX` escapes, replacing invalid UTF-8 with U+FFFD.
-fn percent_decode_lossy(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && let Some(byte) = value
-                .get(index + 1..index + 3)
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-        {
-            decoded.push(byte);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
+/// `Show.nzb.gz` gives `Show.nzb`, `Pack.zip` gives `Pack`. A name without a
+/// supported archive suffix is returned unchanged.
+fn strip_archive_suffix(name: &str) -> &str {
+    let dropped = if has_suffix(name, ".nzb.gz") {
+        ".gz"
+    } else if has_suffix(name, ".nzb.bz2") {
+        ".bz2"
+    } else if has_suffix(name, ".zip") {
+        ".zip"
+    } else {
+        ""
+    };
+    &name[..name.len() - dropped.len()]
+}
+
+/// The name whose suffix selects how a fetched body is unpacked: the URL's,
+/// unless only the `Content-Disposition` name has an archive suffix, as with
+/// `/download?id=1` answering `filename="Show.nzb.gz"`.
+fn fetched_archive_name(url_name: String, disposition_name: Option<&str>) -> String {
+    let url_is_archive = [".gz", ".bz2", ".zip"]
+        .iter()
+        .any(|suffix| has_suffix(&url_name, suffix));
+    match disposition_name {
+        Some(name) if !url_is_archive && strip_archive_suffix(name) != name => {
+            nzb_entry_file_name(name)
+        }
+        _ => url_name,
+    }
+}
+
+/// The filename of a `Content-Disposition` header, preferring the RFC 5987
+/// `filename*` form over plain `filename`. A form that cannot be decoded or
+/// that names no file is skipped, so the next source can be used.
+fn content_disposition_filename(header: &str) -> Option<String> {
+    let params = content_disposition_params(header);
+    let values = |wanted: &'static str| {
+        params
+            .iter()
+            .filter(move |(key, _)| key == wanted)
+            .map(|(_, value)| value.as_str())
+    };
+    values("filename*")
+        .filter_map(decode_extended_value)
+        .chain(values("filename").map(str::to_string))
+        .map(|name| name.trim().to_string())
+        .find(|name| clean_nzb_name(name).is_some())
+}
+
+/// The `key=value` parameters of a `Content-Disposition` header, keys in
+/// lower case. A `;` inside a quoted value belongs to the value.
+fn content_disposition_params(header: &str) -> Vec<(String, String)> {
+    let mut params = Vec::new();
+    let mut rest = header;
+    while !rest.is_empty() {
+        let (key, tail) = rest.split_at(rest.find([';', '=']).unwrap_or(rest.len()));
+        let Some(value) = tail.strip_prefix('=') else {
+            // The disposition type, or a parameter without a value.
+            rest = tail.strip_prefix(';').unwrap_or_default();
+            continue;
+        };
+        let (value, tail) = scan_param_value(value.trim_start());
+        params.push((key.trim().to_ascii_lowercase(), value));
+        rest = tail;
+    }
+    params
+}
+
+/// Read one parameter value, quoted or not, from the start of `input`.
+/// Returns it with whatever follows its `;`. A quoted value that is never
+/// closed runs to the end of the header.
+fn scan_param_value(input: &str) -> (String, &str) {
+    let Some(quoted) = input.strip_prefix('"') else {
+        let (value, rest) = input.split_once(';').unwrap_or((input, ""));
+        return (value.trim().to_string(), rest);
+    };
+    let mut value = String::new();
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                let rest = chars.as_str().split_once(';').map_or("", |(_, rest)| rest);
+                return (value, rest);
+            }
+            '\\' => {
+                // Only `\"` and `\\` are escapes. Some servers send a bare
+                // Windows path, whose separators must survive.
+                let mut ahead = chars.clone();
+                if let Some(escaped @ ('"' | '\\')) = ahead.next() {
+                    value.push(escaped);
+                    chars = ahead;
+                } else {
+                    value.push('\\');
+                }
+            }
+            c => value.push(c),
         }
     }
-    String::from_utf8_lossy_owned(decoded)
+    (value, "")
+}
+
+/// Decode an RFC 5987 value, `charset'language'percent-encoded`. `None` for
+/// a character set other than UTF-8 and ISO-8859-1, a malformed escape, or
+/// bytes that are not valid in the character set.
+fn decode_extended_value(value: &str) -> Option<String> {
+    let mut parts = value.splitn(3, '\'');
+    let charset = parts.next()?;
+    let _language = parts.next()?;
+    let bytes = percent_decode_strict(parts.next()?)?;
+    if charset.eq_ignore_ascii_case("utf-8") {
+        String::from_utf8(bytes).ok()
+    } else if charset.eq_ignore_ascii_case("iso-8859-1") {
+        // ISO-8859-1 bytes are the first 256 Unicode code points.
+        Some(bytes.into_iter().map(char::from).collect())
+    } else {
+        None
+    }
+}
+
+/// Decode `%XX` escapes; `None` if one is malformed.
+fn percent_decode_strict(value: &str) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(value.len());
+    let mut bytes = value.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            decoded.push((high * 16 + low) as u8);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    Some(decoded)
 }
 
 /// Body encodings a SABnzbd client may use for a POST request.
@@ -825,7 +906,7 @@ async fn dispatch_post(
 
             // Unpack compressed uploads (.nzb.gz, .nzb.bz2, .zip) with the
             // same code and limits as the native add endpoint.
-            let mut nzbs = match crate::nzb_archive::extract_nzbs(&file_name, &data) {
+            let mut nzbs = match crate::nzb_archive::extract_nzbs_blocking(file_name, data).await? {
                 Ok(nzbs) => nzbs,
                 Err(error) => {
                     return Ok(Json(serde_json::json!({
@@ -834,130 +915,24 @@ async fn dispatch_post(
                     })));
                 }
             };
+            let options = SabAddOptions {
+                cat,
+                priority,
+                password,
+                pp: query_req.pp,
+            };
             if nzbs.len() > 1 {
-                return add_each_nzb(
-                    state,
-                    nzbs,
-                    cat,
-                    priority,
-                    password,
-                    query_req.nzbname.clone(),
-                    query_req.pp.clone(),
-                )
-                .await;
+                return Ok(add_each_nzb(state, nzbs, query_req.nzbname, &options));
             }
             let (entry_name, data) = nzbs.pop().expect("extract_nzbs returns at least one NZB");
-            let file_name = nzb_entry_file_name(&entry_name);
-
-            // SABnzbd's `name{{password}}` / `name/password` convention:
-            // split it off every name source before naming (and therefore
-            // sanitizing) the job. `nzbname` must be split before
-            // `clean_nzb_name`, which would keep only the part after `/`.
-            let (nzbname, nzbname_pw) = take_inline_password_opt(query_req.nzbname.as_deref());
-            let (name, name_pw) = take_inline_password_opt(name.as_deref());
-            let (file_name, file_pw) = take_inline_password(&file_name);
-            let inline_password = nzbname_pw.or(name_pw).or(file_pw);
-
-            let job_name = nzbname
-                .as_deref()
-                .and_then(clean_nzb_name)
-                .or(name)
-                .unwrap_or_else(|| {
-                    file_name
-                        .strip_suffix(".nzb")
-                        .unwrap_or(&file_name)
-                        .to_string()
-                });
-
-            match nzb_parser::parse_nzb(&job_name, &data) {
-                Ok(mut job) => {
-                    if let Some(ref c) = cat
-                        && !c.is_empty()
-                    {
-                        job.category = sab_add_category(state, c);
-                    }
-                    if let Some(ref p) = priority {
-                        apply_sab_add_priority(&mut job, p);
-                    }
-
-                    apply_job_password(&mut job, password, inline_password);
-                    job.pp_override = sab_pp_override(query_req.pp.as_deref());
-                    job.delete_archives = sab_pp_delete_archives(query_req.pp.as_deref());
-
-                    let qm = &state.queue_manager;
-                    job.work_dir = qm.incomplete_dir().join(&job.id);
-                    job.output_dir = match qm.output_dir_for(&job.category, &job.name) {
-                        Ok(path) => path,
-                        Err(error) => {
-                            return Ok(Json(serde_json::json!({
-                                "status": false,
-                                "error": error.to_string()
-                            })));
-                        }
-                    };
-
-                    let nzo_id = format!("SABnzbd_nzo_{}", sab_id_prefix(&job.id));
-                    let job_name = job.name.clone();
-                    let job_id = job.id.clone();
-                    let file_count = job.file_count;
-
-                    // SABnzbd's addfile always responds HTTP 200 with a JSON
-                    // `status` field; a failed enqueue is reported as
-                    // `status: false`, never a 5xx. Propagating the error as a
-                    // 500 here made Sonarr treat an otherwise-reportable
-                    // failure as a hard download-client error, and the log
-                    // claimed success before the enqueue that actually failed
-                    // (rustnzb#129). Enqueue first, then report the real
-                    // outcome -- mirroring the history-retry path.
-                    let nzb_bytes = data.clone();
-                    if let Err(error) = qm.add_job(job, Some(nzb_bytes)) {
-                        if let crate::nzb_core::NzbError::DuplicateNzb(_) = error {
-                            // A refused duplicate is answered the way SABnzbd
-                            // answers one: `status: true` with an empty
-                            // `nzo_ids` list, not `status: false` + `error`.
-                            // Sonarr/Radarr treat `status: false` as a
-                            // transient download-client error and re-grab the
-                            // same release on every RSS sync (WI-2165); an
-                            // empty `nzo_ids` raises their
-                            // DownloadClientRejectedReleaseException, which
-                            // marks the grab failed and blocklists the release.
-                            tracing::warn!(
-                                name = %job_name,
-                                id = %job_id,
-                                %error,
-                                "Duplicate NZB refused via arr API"
-                            );
-                            return Ok(Json(sab_duplicate_refusal()));
-                        }
-                        tracing::error!(
-                            name = %job_name,
-                            id = %job_id,
-                            %error,
-                            "Failed to add NZB to queue via arr API"
-                        );
-                        return Ok(Json(serde_json::json!({
-                            "status": false,
-                            "error": error.to_string()
-                        })));
-                    }
-
-                    tracing::info!(
-                        name = %job_name,
-                        id = %job_id,
-                        files = file_count,
-                        "NZB added to queue via arr API"
-                    );
-
-                    Ok(Json(serde_json::json!({
-                        "status": true,
-                        "nzo_ids": [nzo_id]
-                    })))
-                }
-                Err(e) => Ok(Json(serde_json::json!({
-                    "status": false,
-                    "error": format!("Failed to parse NZB: {e}")
-                }))),
-            }
+            Ok(enqueue_extracted_nzb(
+                state,
+                name.as_deref(),
+                query_req.nzbname.as_deref(),
+                &entry_name,
+                data,
+                &options,
+            ))
         }
 
         "addlocalfile" => {
@@ -1106,44 +1081,149 @@ fn nzb_entry_file_name(entry_name: &str) -> String {
         .to_string()
 }
 
-/// Enqueue every NZB of a multi-NZB archive as its own job (SABnzbd adds
-/// each NZB in a zip separately), reporting all resulting nzo_ids.
-async fn add_each_nzb(
-    state: &AppState,
-    nzbs: Vec<(String, Vec<u8>)>,
+/// Job options of an `addfile`/`addurl` request, shared by every NZB in it.
+struct SabAddOptions {
     cat: Option<String>,
     priority: Option<String>,
     password: Option<String>,
-    nzbname: Option<String>,
     pp: Option<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+}
+
+/// Enqueue one NZB that is already unpacked, answering as `addfile` does.
+/// The job is named after `nzbname`, else `name`, else the NZB's own file.
+fn enqueue_extracted_nzb(
+    state: &AppState,
+    name: Option<&str>,
+    nzbname: Option<&str>,
+    entry_name: &str,
+    data: Vec<u8>,
+    options: &SabAddOptions,
+) -> Json<serde_json::Value> {
+    // SABnzbd's `name{{password}}` / `name/password` convention:
+    // split it off every name source before naming (and therefore
+    // sanitizing) the job. `nzbname` must be split before
+    // `clean_nzb_name`, which would keep only the part after `/`.
+    let (nzbname, nzbname_pw) = take_inline_password_opt(nzbname);
+    let (name, name_pw) = take_inline_password_opt(name);
+    let (file_name, file_pw) = take_inline_password(&nzb_entry_file_name(entry_name));
+    let inline_password = nzbname_pw.or(name_pw).or(file_pw);
+
+    let job_name = nzbname
+        .as_deref()
+        .and_then(clean_nzb_name)
+        .or(name)
+        .unwrap_or_else(|| {
+            file_name
+                .strip_suffix(".nzb")
+                .unwrap_or(&file_name)
+                .to_string()
+        });
+
+    match nzb_parser::parse_nzb(&job_name, &data) {
+        Ok(mut job) => {
+            if let Some(ref c) = options.cat
+                && !c.is_empty()
+            {
+                job.category = sab_add_category(state, c);
+            }
+            if let Some(ref p) = options.priority {
+                apply_sab_add_priority(&mut job, p);
+            }
+
+            apply_job_password(&mut job, options.password.clone(), inline_password);
+            job.pp_override = sab_pp_override(options.pp.as_deref());
+            job.delete_archives = sab_pp_delete_archives(options.pp.as_deref());
+
+            let qm = &state.queue_manager;
+            job.work_dir = qm.incomplete_dir().join(&job.id);
+            job.output_dir = match qm.output_dir_for(&job.category, &job.name) {
+                Ok(path) => path,
+                Err(error) => {
+                    return Json(serde_json::json!({
+                        "status": false,
+                        "error": error.to_string()
+                    }));
+                }
+            };
+
+            let nzo_id = format!("SABnzbd_nzo_{}", sab_id_prefix(&job.id));
+            let job_name = job.name.clone();
+            let job_id = job.id.clone();
+            let file_count = job.file_count;
+
+            // SABnzbd's addfile always responds HTTP 200 with a JSON
+            // `status` field; a failed enqueue is reported as
+            // `status: false`, never a 5xx. Propagating the error as a
+            // 500 here made Sonarr treat an otherwise-reportable
+            // failure as a hard download-client error, and the log
+            // claimed success before the enqueue that actually failed
+            // (rustnzb#129). Enqueue first, then report the real
+            // outcome -- mirroring the history-retry path.
+            if let Err(error) = qm.add_job(job, Some(data)) {
+                if let crate::nzb_core::NzbError::DuplicateNzb(_) = error {
+                    // A refused duplicate is answered the way SABnzbd
+                    // answers one: `status: true` with an empty
+                    // `nzo_ids` list, not `status: false` + `error`.
+                    // Sonarr/Radarr treat `status: false` as a
+                    // transient download-client error and re-grab the
+                    // same release on every RSS sync; an
+                    // empty `nzo_ids` raises their
+                    // DownloadClientRejectedReleaseException, which
+                    // marks the grab failed and blocklists the release.
+                    tracing::warn!(
+                        name = %job_name,
+                        id = %job_id,
+                        %error,
+                        "Duplicate NZB refused via arr API"
+                    );
+                    return Json(sab_duplicate_refusal());
+                }
+                tracing::error!(
+                    name = %job_name,
+                    id = %job_id,
+                    %error,
+                    "Failed to add NZB to queue via arr API"
+                );
+                return Json(serde_json::json!({
+                    "status": false,
+                    "error": error.to_string()
+                }));
+            }
+
+            tracing::info!(
+                name = %job_name,
+                id = %job_id,
+                files = file_count,
+                "NZB added to queue via arr API"
+            );
+
+            Json(serde_json::json!({
+                "status": true,
+                "nzo_ids": [nzo_id]
+            }))
+        }
+        Err(e) => Json(serde_json::json!({
+            "status": false,
+            "error": format!("Failed to parse NZB: {e}")
+        })),
+    }
+}
+
+/// Enqueue every NZB of a multi-NZB archive as its own job (SABnzbd adds
+/// each NZB in a zip separately), reporting all resulting nzo_ids.
+fn add_each_nzb(
+    state: &AppState,
+    nzbs: crate::nzb_archive::ExtractedNzbs,
+    nzbname: Option<String>,
+    options: &SabAddOptions,
+) -> Json<serde_json::Value> {
     let mut nzo_ids = Vec::new();
     let mut errors = Vec::new();
     for (entry_name, data) in nzbs {
-        let file_name = nzb_entry_file_name(&entry_name);
-        let response = Box::pin(dispatch_post(
-            state,
-            "addfile".into(),
-            None,
-            cat.clone(),
-            priority.clone(),
-            Some((file_name, data)),
-            None,
-            password.clone(),
-            SabApiRequest {
-                // Only the first member keeps the explicit nzbname; the rest
-                // are named after their own files.
-                nzbname: if nzo_ids.is_empty() {
-                    nzbname.clone()
-                } else {
-                    None
-                },
-                pp: pp.clone(),
-                ..SabApiRequest::default()
-            },
-        ))
-        .await?
-        .0;
+        // Only the first member keeps the explicit nzbname; the rest are
+        // named after their own files.
+        let nzbname = nzbname.as_deref().filter(|_| nzo_ids.is_empty());
+        let response = enqueue_extracted_nzb(state, None, nzbname, &entry_name, data, options).0;
         match response["nzo_ids"].as_array() {
             Some(ids) => nzo_ids.extend(ids.iter().cloned()),
             None => errors.push(format!(
@@ -1153,14 +1233,12 @@ async fn add_each_nzb(
         }
     }
     if nzo_ids.is_empty() {
-        return Ok(Json(serde_json::json!({
+        return Json(serde_json::json!({
             "status": false,
             "error": errors.join("; ")
-        })));
+        }));
     }
-    Ok(Json(
-        serde_json::json!({ "status": true, "nzo_ids": nzo_ids }),
-    ))
+    Json(serde_json::json!({ "status": true, "nzo_ids": nzo_ids }))
 }
 
 /// Dispatch an API mode to the appropriate handler. `set_config` is async and
@@ -3665,17 +3743,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn percent_decode_lossy_replaces_invalid_utf8() {
-        // %FF is not valid UTF-8: it becomes U+FFFD, valid bytes are kept.
-        assert_eq!(percent_decode_lossy("a%FFb%C3%A9"), "a\u{FFFD}b\u{e9}");
-        let bytes = vec![b'a', 0xFF];
-        assert_eq!(
-            String::from_utf8_lossy_owned(bytes.clone()),
-            String::from_utf8_lossy(&bytes)
-        );
-    }
-
-    #[test]
     fn duplicate_refusal_matches_sabnzbd_so_arrs_blocklist_it() {
         // WI-2165: `status: false` made Sonarr retry forever; an empty
         // `nzo_ids` with `status: true` is a rejected release it blocklists.
@@ -5749,6 +5816,16 @@ mod tests {
 
     /// Serves `body` once on a loopback port at `path`.
     async fn spawn_bytes_server(body: Vec<u8>, path: &str) -> String {
+        spawn_bytes_server_with_headers(body, path, "").await
+    }
+
+    /// Like [`spawn_bytes_server`], adding `extra_headers` (each line ending
+    /// in `\r\n`) to the response.
+    async fn spawn_bytes_server_with_headers(
+        body: Vec<u8>,
+        path: &str,
+        extra_headers: &'static str,
+    ) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -5760,7 +5837,7 @@ mod tests {
             let mut buf = [0u8; 1024];
             let _ = socket.read(&mut buf).await;
             let mut response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n",
                 body.len()
             )
             .into_bytes();
@@ -5804,6 +5881,324 @@ mod tests {
             "resp={response}"
         );
         assert_eq!(queued_names(&test_state), vec!["Url.Show"]);
+    }
+
+    /// Run `addurl` for a loopback `url` and return the only queued job.
+    async fn addurl_single_job(url: String) -> NzbJob {
+        let test_state = test_state();
+        let mut config = (*test_state.state.config()).clone();
+        config.general.fetch_allowed_hosts = vec!["127.0.0.1".into()];
+        test_state.state.config.store(Arc::new(config));
+        let response = dispatch_post(
+            &test_state.state,
+            "addurl".into(),
+            None,
+            None,
+            None,
+            None,
+            Some(url.clone()),
+            None,
+            SabApiRequest::default(),
+        )
+        .await
+        .expect("addurl response")
+        .0;
+        assert_eq!(
+            response["status"],
+            serde_json::json!(true),
+            "{url}: {response}"
+        );
+        let mut jobs = test_state.state.queue_manager.get_jobs();
+        assert_eq!(jobs.len(), 1, "{url}");
+        jobs.remove(0)
+    }
+
+    /// #411: the format and the job name come from the parsed URL path, never
+    /// from the query string or the fragment.
+    #[tokio::test]
+    async fn addurl_file_name_comes_from_the_url_path() {
+        let plain = || SAMPLE_NZB.as_bytes().to_vec();
+        for (body, path, name, password) in [
+            (gzip(&plain()), "/Frag.nzb.gz#x", "Frag", None),
+            (gzip(&plain()), "/Query.nzb.gz?next=/foo/bar", "Query", None),
+            (
+                zip_of(&[("Inner.nzb", SAMPLE_NZB.as_bytes())]),
+                "/get.zip?path=a/b",
+                "Inner",
+                None,
+            ),
+            (plain(), "/Plain.nzb?x=/a.zip", "Plain", None),
+            (plain(), "/My%20File.nzb", "My File", None),
+            (plain(), "/Enc%7B%7Bpw%7D%7D.nzb", "Enc", Some("pw")),
+            (plain(), "/dir%2FSlash.nzb", "Slash", None),
+            (plain(), "/Trail.nzb/", "Trail", None),
+        ] {
+            let job = addurl_single_job(spawn_bytes_server(body, path).await).await;
+            assert_eq!(job.name, name, "{path}");
+            assert_eq!(job.password.as_deref(), password, "{path}");
+        }
+    }
+
+    /// #408: a URL without an archive suffix is unpacked according to the
+    /// `Content-Disposition` name, whose suffix does not end up in the job.
+    #[tokio::test]
+    async fn addurl_takes_the_archive_type_from_content_disposition() {
+        for (body, headers, name) in [
+            (
+                gzip(SAMPLE_NZB.as_bytes()),
+                "Content-Disposition: attachment; filename=\"Gz; Show.nzb.gz\"\r\n",
+                "Gz; Show",
+            ),
+            (
+                bzip2(SAMPLE_NZB.as_bytes()),
+                "Content-Disposition: attachment; filename*=UTF-8''Bz%20Show.NZB.BZ2\r\n",
+                "Bz Show",
+            ),
+            (
+                zip_of(&[("Inner.nzb", SAMPLE_NZB.as_bytes())]),
+                "Content-Disposition: attachment; filename=Pack.zip\r\n",
+                "Pack",
+            ),
+        ] {
+            let url = spawn_bytes_server_with_headers(body, "/download?id=1", headers).await;
+            assert_eq!(addurl_single_job(url).await.name, name, "{headers}");
+        }
+    }
+
+    #[test]
+    fn fetched_archive_name_prefers_an_archive_url() {
+        let pick = |url: &str, disposition| fetched_archive_name(url.to_string(), disposition);
+        assert_eq!(pick("a.nzb.gz", Some("b.zip")), "a.nzb.gz");
+        assert_eq!(pick("get", Some("b.zip")), "b.zip");
+        assert_eq!(pick("get", Some("dir/b.nzb.GZ")), "b.nzb.GZ");
+        assert_eq!(pick("get", Some("b.nzb")), "get");
+        assert_eq!(pick("get", None), "get");
+    }
+
+    /// #408: quoting, escapes and character sets of `Content-Disposition`.
+    #[test]
+    fn content_disposition_filename_parses_quotes_and_charsets() {
+        for (header, expected) in [
+            // Quoted values.
+            (
+                r#"attachment; filename="Show; Part 1.nzb""#,
+                Some("Show; Part 1.nzb"),
+            ),
+            (
+                r#"attachment; filename="A \"B; C\" D.nzb"; size=1"#,
+                Some(r#"A "B; C" D.nzb"#),
+            ),
+            (r#"attachment; filename="a\\b.nzb""#, Some(r"a\b.nzb")),
+            (
+                r#"attachment; filename="C:\dir\b.nzb""#,
+                Some(r"C:\dir\b.nzb"),
+            ),
+            (
+                r#"attachment; filename="Show; Part 1.nzb"#,
+                Some("Show; Part 1.nzb"),
+            ),
+            (
+                r#"attachment; name="filename=x"; FileName = y.nzb"#,
+                Some("y.nzb"),
+            ),
+            // Character sets.
+            (
+                "attachment; filename*=ISO-8859-1''caf%E9.nzb",
+                Some("caf\u{e9}.nzb"),
+            ),
+            (
+                "attachment; filename*=utf-8'en'caf%C3%A9.nzb",
+                Some("caf\u{e9}.nzb"),
+            ),
+            // `filename*` wins in either order.
+            (
+                r#"attachment; filename="plain.nzb"; filename*=UTF-8''ext.nzb"#,
+                Some("ext.nzb"),
+            ),
+            (
+                r#"attachment; filename*=UTF-8''ext.nzb; filename="plain.nzb""#,
+                Some("ext.nzb"),
+            ),
+            // An unusable `filename*` falls back to `filename`.
+            (
+                "attachment; filename*=KOI8-R''x%C1.nzb; filename=plain.nzb",
+                Some("plain.nzb"),
+            ),
+            (
+                "attachment; filename*=UTF-8''x%FF.nzb; filename=plain.nzb",
+                Some("plain.nzb"),
+            ),
+            (
+                "attachment; filename*=UTF-8''x%+1.nzb; filename=plain.nzb",
+                Some("plain.nzb"),
+            ),
+            (
+                "attachment; filename*=UTF-8''x%4; filename=plain.nzb",
+                Some("plain.nzb"),
+            ),
+            (
+                "attachment; filename*=noquotes.nzb; filename=plain.nzb",
+                Some("plain.nzb"),
+            ),
+            (
+                "attachment; filename*=UTF-8''; filename=plain.nzb",
+                Some("plain.nzb"),
+            ),
+            // Nothing usable.
+            ("attachment; filename*=KOI8-R''x%C1.nzb", None),
+            (r#"attachment; filename="..""#, None),
+            (r#"attachment; filename=""#, None),
+            ("attachment", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                content_disposition_filename(header).as_deref(),
+                expected,
+                "{header}"
+            );
+        }
+    }
+
+    /// #408: an unusable header falls back to the URL, and a path in the
+    /// header is reduced to its last component.
+    #[test]
+    fn addurl_job_name_handles_bad_and_traversing_dispositions() {
+        let url = reqwest::Url::parse("https://indexer.example/get/FromUrl.nzb").unwrap();
+        for (header, expected) in [
+            ("attachment; filename*=KOI8-R''x%C1.nzb", "FromUrl"),
+            (r#"attachment; filename="../../evil.nzb""#, "evil"),
+            (r#"attachment; filename="..\..\evil.nzb""#, "evil"),
+            ("attachment; filename*=UTF-8''..%2F..%2Fevil.nzb", "evil"),
+        ] {
+            assert_eq!(addurl_job_name(None, Some(header), &url).0, expected);
+        }
+    }
+
+    /// #409: an upload is unpacked off the async worker. On this
+    /// single-threaded runtime, unpacking inline would starve `other`.
+    #[tokio::test]
+    async fn unpacking_an_upload_does_not_block_other_tasks() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let started_tx = parking_lot::Mutex::new(Some(started_tx));
+        let release_rx = parking_lot::Mutex::new(release_rx);
+        crate::nzb_archive::test_hooks::on_extract("addfile-blocking.nzb.gz", move || {
+            if let Some(started) = started_tx.lock().take() {
+                let _ = started.send(());
+            }
+            release_rx
+                .lock()
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("no other task ran while the archive was unpacked");
+        });
+
+        let test_state = test_state();
+        let upload = addfile_upload(
+            &test_state,
+            "addfile-blocking.nzb.gz",
+            gzip(SAMPLE_NZB.as_bytes()),
+        );
+        let other = async {
+            started_rx.await.expect("extraction started");
+            release_tx.send(()).expect("extraction is waiting");
+        };
+        let (response, ()) = tokio::join!(upload, other);
+        assert_eq!(
+            response["status"],
+            serde_json::json!(true),
+            "resp={response}"
+        );
+    }
+
+    /// #409: a crash while unpacking is a server fault, not `status: false`.
+    #[tokio::test]
+    async fn a_failed_unpacking_task_is_an_internal_error() {
+        crate::nzb_archive::test_hooks::on_extract("addfile-panics.nzb.gz", || {
+            panic!("simulated decoder crash")
+        });
+        let test_state = test_state();
+        let error = dispatch_post(
+            &test_state.state,
+            "addfile".into(),
+            None,
+            None,
+            None,
+            Some(("addfile-panics.nzb.gz".into(), Vec::new())),
+            None,
+            None,
+            SabApiRequest::default(),
+        )
+        .await
+        .expect_err("the task failed");
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// #410: `addurl` unpacks a zip of several NZBs once and enqueues the
+    /// unpacked members directly, with the request's options on each job.
+    #[tokio::test]
+    async fn addurl_unpacks_a_multi_nzb_zip_once() {
+        use crate::nzb_archive::test_hooks::count_extractions;
+        use std::sync::atomic::Ordering;
+
+        for (archive, nzbname, names) in [
+            ("addurl-pack-a.zip", None, ["Once.One", "Once.Two"]),
+            ("addurl-pack-b.zip", Some("Chosen"), ["Chosen", "Once.Two"]),
+        ] {
+            let archive_count = count_extractions(archive);
+            let member_counts = ["Once.One.nzb", "Once.Two.nzb"].map(count_extractions);
+
+            let test_state = test_state();
+            let mut config = (*test_state.state.config()).clone();
+            config.general.fetch_allowed_hosts = vec!["127.0.0.1".into()];
+            config.categories.push(CategoryConfig {
+                name: "tv".into(),
+                ..CategoryConfig::default()
+            });
+            test_state.state.config.store(Arc::new(config));
+
+            let body = zip_of(&[
+                ("Once.One.nzb", SAMPLE_NZB.as_bytes()),
+                ("folder/Once.Two.nzb", SAMPLE_NZB.as_bytes()),
+            ]);
+            let url = spawn_bytes_server(body, &format!("/{archive}")).await;
+            let response = dispatch_post(
+                &test_state.state,
+                "addurl".into(),
+                None,
+                Some("tv".into()),
+                Some("1".into()),
+                None,
+                Some(url),
+                Some("secret".into()),
+                SabApiRequest {
+                    nzbname: nzbname.map(str::to_string),
+                    pp: Some("2".into()),
+                    ..SabApiRequest::default()
+                },
+            )
+            .await
+            .expect("addurl response")
+            .0;
+            assert_eq!(
+                response["status"],
+                serde_json::json!(true),
+                "resp={response}"
+            );
+            assert_eq!(response["nzo_ids"].as_array().map(Vec::len), Some(2));
+
+            assert_eq!(archive_count.load(Ordering::SeqCst), 1, "{archive}");
+            for count in member_counts {
+                assert_eq!(count.load(Ordering::SeqCst), 0, "{archive} member");
+            }
+            assert_eq!(queued_names(&test_state), names);
+            for job in test_state.state.queue_manager.get_jobs() {
+                assert_eq!(job.category, "tv");
+                assert_eq!(job.priority, Priority::High);
+                assert_eq!(job.password.as_deref(), Some("secret"));
+                assert_eq!(job.pp_override, Some(3));
+                assert_eq!(job.delete_archives, Some(false));
+            }
+        }
     }
 
     /// SABnzbd falls back to the default category when `addfile`/`addurl`

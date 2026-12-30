@@ -6,6 +6,7 @@ use std::io::{Cursor, Read as _};
 
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
+use tokio::sync::Semaphore;
 
 /// Upper bound on the decompressed size of NZB content taken from one archive.
 pub const MAX_NZB_DECOMPRESSED_BYTES: u64 = 100 * 1024 * 1024;
@@ -15,9 +16,51 @@ pub const MAX_NZB_DECOMPRESSED_BYTES: u64 = 100 * 1024 * 1024;
 /// hold, and each one costs an allocation.
 const MAX_ZIP_NZB_ENTRIES: usize = 10_000;
 
+/// Archives unpacked at the same time. Each one can hold
+/// [`MAX_NZB_DECOMPRESSED_BYTES`] of output, so this bounds the memory that
+/// concurrent uploads can take; the rest wait their turn.
+const MAX_CONCURRENT_EXTRACTIONS: usize = 4;
+
+static EXTRACTION_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_EXTRACTIONS);
+
+/// The NZBs of one upload, as `(file name, content)`.
+pub type ExtractedNzbs = Vec<(String, Vec<u8>)>;
+
+/// [`extract_nzbs`] on a blocking thread, so that decompressing a large
+/// archive never holds up an async worker. `data` is freed once unpacked.
+///
+/// The outer error means the task itself failed (a server fault); the inner
+/// result is that of [`extract_nzbs`], where an error means a bad archive.
+pub async fn extract_nzbs_blocking(
+    file_name: String,
+    data: Vec<u8>,
+) -> Result<Result<ExtractedNzbs, anyhow::Error>, anyhow::Error> {
+    run_extraction(move || extract_nzbs(&file_name, &data)).await
+}
+
+/// Run `work`, which unpacks one archive, on a blocking thread once fewer
+/// than [`MAX_CONCURRENT_EXTRACTIONS`] others are running.
+pub(crate) async fn run_extraction<T, F>(work: F) -> Result<T, anyhow::Error>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = EXTRACTION_PERMITS.acquire().await?;
+    tokio::task::spawn_blocking(move || {
+        // Held by the task, not the caller: a dropped request does not stop
+        // the blocking work, so it must not free the slot either.
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("NZB unpacking task failed: {e}"))
+}
+
 /// Extract NZB files from an uploaded file. If it's an archive (zip, gz, bz2),
 /// returns all `.nzb` entries found inside. Otherwise returns the file as-is.
-pub fn extract_nzbs(file_name: &str, data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, anyhow::Error> {
+pub fn extract_nzbs(file_name: &str, data: &[u8]) -> Result<ExtractedNzbs, anyhow::Error> {
+    #[cfg(test)]
+    test_hooks::run(file_name);
     extract_nzbs_bounded(file_name, data, MAX_NZB_DECOMPRESSED_BYTES)
 }
 
@@ -25,7 +68,7 @@ fn extract_nzbs_bounded(
     file_name: &str,
     data: &[u8],
     max_bytes: u64,
-) -> Result<Vec<(String, Vec<u8>)>, anyhow::Error> {
+) -> Result<ExtractedNzbs, anyhow::Error> {
     let lower = file_name.to_lowercase();
 
     // .nzb.gz or .gz containing an nzb
@@ -129,6 +172,48 @@ fn read_bounded(
         );
     }
     Ok(decompressed)
+}
+
+/// Lets a test observe or hold up [`extract_nzbs`]. Hooks are keyed by file
+/// name because tests share the process: use a name no other test uses.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use parking_lot::Mutex;
+
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+
+    static HOOKS: Mutex<Vec<(String, Hook)>> = Mutex::new(Vec::new());
+
+    /// Call `hook` at the start of every extraction of `file_name`.
+    pub(crate) fn on_extract(file_name: &str, hook: impl Fn() + Send + Sync + 'static) {
+        HOOKS.lock().push((file_name.to_string(), Arc::new(hook)));
+    }
+
+    /// Count the extractions of `file_name` from now on.
+    pub(crate) fn count_extractions(file_name: &str) -> Arc<AtomicUsize> {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        on_extract(file_name, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        count
+    }
+
+    pub(super) fn run(file_name: &str) {
+        // Cloned out so that a hook that blocks does not hold the lock.
+        let hooks: Vec<Hook> = HOOKS
+            .lock()
+            .iter()
+            .filter(|(name, _)| name == file_name)
+            .map(|(_, hook)| hook.clone())
+            .collect();
+        for hook in hooks {
+            hook();
+        }
+    }
 }
 
 #[cfg(test)]

@@ -45,9 +45,10 @@ use nzb_web::fetch_guard::{
     read_response_bytes_limited, validate_fetch_url_with,
 };
 use nzb_web::log_buffer::LogEntry;
-use nzb_web::nzb_archive::extract_nzbs;
+use nzb_web::nzb_archive::{ExtractedNzbs, extract_nzbs_blocking};
 use nzb_web::state::{AppState, LiveConfig};
 use nzb_web::step_up::{self, AuthMethod};
+use nzb_web::util::url_file_name;
 
 use crate::admissions::{IdempotencyKey, payload_digest};
 
@@ -87,26 +88,6 @@ fn json_rejection_error(rejection: JsonRejection) -> ApiError {
         _ => rejection.status(),
     };
     ApiError::from((status, rejection.body_text()))
-}
-
-fn percent_decode_lossy(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && let Some(byte) = value
-                .get(index + 1..index + 3)
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-        {
-            decoded.push(byte);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8_lossy_owned(decoded)
 }
 
 // ---------------------------------------------------------------------------
@@ -696,6 +677,14 @@ fn bad_upload(error: anyhow::Error) -> ApiError {
     ApiError::from((StatusCode::BAD_REQUEST, error))
 }
 
+/// Unpack an upload into its NZBs off the async worker. A bad archive is a
+/// 400 (see [`bad_upload`]); a failure of the task itself is a 500.
+async fn unpack_upload(file_name: String, data: Vec<u8>) -> Result<ExtractedNzbs, ApiError> {
+    extract_nzbs_blocking(file_name, data)
+        .await?
+        .map_err(bad_upload)
+}
+
 /// Split SABnzbd's inline job password (`name{{pw}}`, `name/pw`) off a
 /// name; an empty inline password counts as none.
 fn take_inline_password(raw: &str) -> (String, Option<String>) {
@@ -819,7 +808,7 @@ pub async fn h_queue_add(
                 .map_err(|e| {
                     ApiError::from(anyhow::anyhow!("Failed to read spooled upload: {e}"))
                 })?;
-            uploaded_nzbs.extend(extract_nzbs(&file_name, &data).map_err(bad_upload)?);
+            uploaded_nzbs.extend(unpack_upload(file_name, data).await?);
         }
         if uploaded_nzbs.len() != 1 {
             return Err(ApiError::bad_request(
@@ -849,7 +838,7 @@ pub async fn h_queue_add(
                     ApiError::from(anyhow::anyhow!("Failed to read spooled upload: {e}"))
                 })?;
             // Extract NZBs (handles zip/gz/bz2 archives or plain .nzb)
-            for (nzb_name, nzb_data) in extract_nzbs(&file_name, &data).map_err(bad_upload)? {
+            for (nzb_name, nzb_data) in unpack_upload(file_name, data).await? {
                 nzo_ids.push(enqueue_nzb(
                     &state,
                     &q,
@@ -1038,13 +1027,7 @@ pub async fn h_queue_add_url(
 
     // Derive file name from the parsed URL path, percent-decoding it before
     // archive extraction and inline password scanning.
-    let file_name = fetch_plan
-        .url
-        .path_segments()
-        .and_then(|mut segments| segments.next_back())
-        .filter(|s| !s.is_empty())
-        .map(percent_decode_lossy)
-        .unwrap_or_else(|| "download.nzb".to_string());
+    let file_name = url_file_name(&fetch_plan.url).unwrap_or_else(|| "download.nzb".to_string());
 
     let q = AddNzbQuery {
         name: body.name,
@@ -1052,7 +1035,7 @@ pub async fn h_queue_add_url(
         priority: body.priority,
     };
 
-    let nzbs = extract_nzbs(&file_name, &data).map_err(bad_upload)?;
+    let nzbs = unpack_upload(file_name, data).await?;
     let mut nzo_ids = Vec::new();
     for (nzb_name, nzb_data) in nzbs {
         let id = enqueue_nzb(
@@ -6752,12 +6735,22 @@ mod tests {
     }
 
     #[test]
-    fn percent_decode_lossy_decodes_inline_password_markers() {
-        let decoded = super::percent_decode_lossy("Show%7B%7Bpw%7D%7D.nzb");
+    fn url_file_name_decodes_inline_password_markers() {
+        let url = reqwest::Url::parse("https://indexer.example/get/Show%7B%7Bpw%7D%7D.nzb?t=a/b#x")
+            .unwrap();
+        let decoded = super::url_file_name(&url).unwrap();
         assert_eq!(decoded, "Show{{pw}}.nzb");
         let (name, pw) = super::take_inline_password(&decoded);
         assert_eq!(name, "Show");
         assert_eq!(pw.as_deref(), Some("pw"));
+    }
+
+    #[tokio::test]
+    async fn unpack_upload_reports_a_bad_archive_as_bad_request() {
+        let error = super::unpack_upload("broken.nzb.gz".into(), b"not gzip".to_vec())
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
