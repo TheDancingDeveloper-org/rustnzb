@@ -2569,8 +2569,9 @@ enum NextWork {
 }
 
 /// Probe an idle connection with a cheap `STAT` of a message-id that cannot
-/// exist. A 430 (or 223) reply means the session is alive; anything else,
-/// including a timeout, means the socket is gone or unusable.
+/// exist. A 430 (or 223) reply, or a 500/501 rejection of `STAT` itself, means
+/// the session is alive; anything else, including a timeout, means the socket
+/// is gone or unusable.
 async fn idle_socket_alive(conn: &mut NntpConnection) -> bool {
     if !conn.is_connected() {
         return false;
@@ -2586,7 +2587,7 @@ async fn idle_socket_alive(conn: &mut NntpConnection) -> bool {
             conn.stat_article(IDLE_KEEPALIVE_MESSAGE_ID)
         )
         .await,
-        Ok(Ok(_) | Err(NntpError::ArticleNotFound(_)))
+        Ok(Ok(_) | Err(NntpError::ArticleNotFound(_) | NntpError::UnsupportedCommand(_)))
     )
 }
 
@@ -7782,5 +7783,37 @@ mod tests {
             .map(|w| w.handle.id())
             .collect();
         assert_eq!(before, after, "a no-op update must keep the same workers");
+    }
+}
+
+#[cfg(test)]
+mod idle_probe_tests {
+    use super::*;
+    use nzb_nntp::testutil::{MockConfig, MockNntpServer, test_config};
+
+    async fn probe(code: u16) -> bool {
+        let mid = IDLE_KEEPALIVE_MESSAGE_ID.trim_matches(|c| c == '<' || c == '>');
+        let server = MockNntpServer::start(MockConfig {
+            article_response_overrides: [(mid.to_string(), code)].into(),
+            ..Default::default()
+        })
+        .await;
+        let mut conn = NntpConnection::new("probe".into());
+        conn.connect(&test_config(server.port())).await.unwrap();
+        idle_socket_alive(&mut conn).await && conn.is_connected()
+    }
+
+    #[tokio::test]
+    async fn unsupported_stat_keeps_the_idle_socket() {
+        for code in [500, 501] {
+            assert!(probe(code).await, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_ending_reply_drops_the_idle_socket() {
+        for code in [400, 503] {
+            assert!(!probe(code).await, "{code}");
+        }
     }
 }
