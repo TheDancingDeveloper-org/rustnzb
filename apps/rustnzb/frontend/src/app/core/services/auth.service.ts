@@ -48,6 +48,9 @@ export class AuthService {
 
   private refresh$: Observable<TokenResponse> | null = null;
   private lastSpentRefresh: string | null = null;
+  // Counts ended sessions. A refresh belongs to the session it started in, so
+  // its result only counts while this is unchanged.
+  private sessionEpoch = 0;
   private verify$: Observable<boolean> | null = null;
 
   constructor(private http: HttpClient) {}
@@ -87,19 +90,33 @@ export class AuthService {
   /**
    * Rotate tokens. Concurrent callers share one in-flight request: refresh
    * tokens are single-use, so parallel refreshes would revoke each other.
+   * Fails without touching the stored tokens if the session ends meanwhile.
    */
   refresh(): Observable<TokenResponse> {
     if (!this.refresh$) {
       const refreshToken = localStorage.getItem(REFRESH_KEY);
       this.lastSpentRefresh = refreshToken;
-      this.refresh$ = this.http
+      const epoch = this.sessionEpoch;
+      const assertSameSession = () => {
+        if (epoch !== this.sessionEpoch) throw new Error('Session ended during token refresh');
+      };
+      const request$: Observable<TokenResponse> = this.http
         .post<TokenResponse>(`${this.baseUrl}/refresh`, { refresh_token: refreshToken })
         .pipe(
-          tap((res) => this.storeTokens(res)),
-          catchError((err) => this.adoptTokensRotatedElsewhere(refreshToken ?? '', err)),
-          finalize(() => (this.refresh$ = null)),
+          tap((res) => {
+            assertSameSession();
+            this.storeTokens(res);
+          }),
+          catchError((err) => {
+            assertSameSession();
+            return this.adoptTokensRotatedElsewhere(refreshToken ?? '', err);
+          }),
+          finalize(() => {
+            if (this.refresh$ === request$) this.refresh$ = null;
+          }),
           shareReplay({ bufferSize: 1, refCount: false }),
         );
+      this.refresh$ = request$;
     }
     return this.refresh$;
   }
@@ -235,7 +252,10 @@ export class AuthService {
     this.verified.set(true);
   }
 
+  /** End the local session, including any refresh still in flight. */
   clearTokens(): void {
+    this.sessionEpoch++;
+    this.refresh$ = null;
     localStorage.removeItem(ACCESS_KEY);
     localStorage.removeItem(REFRESH_KEY);
     localStorage.removeItem(EXPIRES_KEY);

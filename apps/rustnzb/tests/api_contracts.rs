@@ -1170,6 +1170,46 @@ async fn logout_revokes_the_access_token() {
     );
 }
 
+#[tokio::test]
+async fn logout_with_a_rotated_refresh_token_revokes_the_session() {
+    let app = start_app(true).await;
+    let client = reqwest::Client::new();
+    let refresh_with = |refresh: String| {
+        client
+            .post(format!("{}/api/auth/refresh", app.base_url))
+            .json(&serde_json::json!({ "refresh_token": refresh }))
+            .send()
+    };
+
+    let (access, refresh) = login(&app, &client).await;
+    let (other_access, _) = login(&app, &client).await;
+    let rotated = refresh_with(refresh.clone()).await.unwrap();
+    assert_eq!(rotated.status(), reqwest::StatusCode::OK);
+    let rotated = rotated.json::<serde_json::Value>().await.unwrap();
+    let new_access = rotated["access_token"].as_str().unwrap();
+    let new_refresh = rotated["refresh_token"].as_str().unwrap();
+    assert_eq!(status_with(&app, &client, new_access).await, 200);
+
+    let logout = client
+        .post(format!("{}/api/auth/logout", app.base_url))
+        .json(&serde_json::json!({ "refresh_token": refresh }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), reqwest::StatusCode::NO_CONTENT);
+
+    assert_eq!(status_with(&app, &client, &access).await, 401);
+    assert_eq!(status_with(&app, &client, new_access).await, 401);
+    assert_eq!(
+        refresh_with(new_refresh.to_string())
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(status_with(&app, &client, &other_access).await, 200);
+}
+
 /// Send a request and return (status, parsed JSON body or Null).
 async fn call(request: reqwest::RequestBuilder) -> (u16, serde_json::Value) {
     let response = request.send().await.unwrap();
