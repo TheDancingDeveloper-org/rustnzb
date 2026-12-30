@@ -25,11 +25,8 @@ concurrency:
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
-    # Dependabot PRs change dependency metadata only; skip to avoid spending a
-    # self-hosted runner on each. Skipped jobs report success, so a required
-    # check would not stay pending.
     if: github.event_name != 'pull_request' || github.event.pull_request.user.type != 'Bot'
-    runs-on: [self-hosted]
+    runs-on: ubuntu-24.04
     permissions:
       # Uploading CodeQL results requires write on security events.
       security-events: write
@@ -72,8 +69,7 @@ jobs:
             echo "No $LANGUAGE changes; analysis skipped (the queue analyses everything)."
           fi
 
-      # TypeScript extraction needs `node` on PATH; not every self-hosted
-      # runner has it, so install it rather than depend on runner placement.
+      # Pin Node for TypeScript extraction.
       - name: Set up Node.js
         if: steps.scope.outputs.run == 'true' && matrix.language == 'javascript-typescript'
         uses: actions/setup-node@v7

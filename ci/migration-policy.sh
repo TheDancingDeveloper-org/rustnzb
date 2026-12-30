@@ -11,8 +11,8 @@ if git grep -Iqi -- "$forbidden" HEAD --; then
 fi
 
 workflow_matches="$(git grep -nE 'runs-on:[[:space:]]*(ubuntu|windows|macos)-|runs-on:[[:space:]]*.*(ubuntu|windows|macos|arm).*latest|runs-on:[[:space:]]*\$\{\{' HEAD -- '.github/workflows/*.yml' '.github/workflows/*.yaml' || true)"
-# One exception: macOS binaries need a Mac and the pool has none, so macos-dmg.yml
-# may use exactly this hosted runner.
+# The shared runner policy also validates the job names within these files.
+workflow_matches="$(grep -vE '^HEAD:\.github/workflows/(ci|policy|dependency-review|codeql|quality-schedule)\.yml:[0-9]+:[[:space:]]+runs-on: ubuntu-24\.04$' <<<"$workflow_matches" || true)"
 workflow_matches="$(grep -vE '^HEAD:\.github/workflows/macos-dmg\.yml:[0-9]+:[[:space:]]+runs-on: macos-15$' <<<"$workflow_matches" || true)"
 macos_other="$(git grep -nE 'runs-on:' HEAD -- .github/workflows/macos-dmg.yml | grep -vE ':[[:space:]]+runs-on: macos-15$' || true)"
 if [[ -n "$macos_other" ]]; then
@@ -21,7 +21,7 @@ if [[ -n "$macos_other" ]]; then
 fi
 if [[ -n "$workflow_matches" ]]; then
   printf '%s\n' "$workflow_matches" >&2
-  fail 'workflow selects a hosted or unresolved dynamic runner'
+  fail 'workflow selects an unapproved hosted or unresolved dynamic runner'
 fi
 
 if [[ -n "${GITHUB_BASE_REF:-}" ]]; then

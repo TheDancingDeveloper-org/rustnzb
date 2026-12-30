@@ -20,8 +20,7 @@ concurrency:
 
 jobs:
   dependency-review:
-    # ci-small (ARC, no Docker) satisfies the runner-policy gate.
-    runs-on: ci-small
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       # Needed to post the review summary comment on the PR.

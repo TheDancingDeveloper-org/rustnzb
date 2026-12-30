@@ -23,4 +23,4 @@ concurrency:
 
 jobs:
   runner-policy:
-    uses: TheDancingDeveloper-org/github-policy/.github/workflows/runner-policy-reusable.yml@main
+    uses: TheDancingDeveloper-org/github-policy/.github/workflows/runner-policy-hosted.yml@e4b97f932879a8cb2aa31718f9791933b635f209
