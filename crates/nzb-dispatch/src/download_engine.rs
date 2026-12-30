@@ -613,6 +613,62 @@ impl ServerHealth {
     pub fn record_success(&mut self) {
         *self = Self::new();
     }
+
+    fn snapshot(&self) -> ServerHealthSnapshot {
+        ServerHealthSnapshot {
+            available: self.is_available(),
+            error: self
+                .reason
+                .as_deref()
+                .map(|reason| sanitized_error(reason, self.is_auth_failure).to_string()),
+        }
+    }
+}
+
+/// Read-only view of one server's circuit-breaker state, safe to show to API
+/// clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerHealthSnapshot {
+    /// `false` while the circuit breaker is cooling the server down.
+    pub available: bool,
+    /// Category of the last failure since the server last connected. It never
+    /// carries server response text, which may echo credentials.
+    pub error: Option<String>,
+}
+
+impl Default for ServerHealthSnapshot {
+    fn default() -> Self {
+        Self {
+            available: true,
+            error: None,
+        }
+    }
+}
+
+/// Map a recorded failure reason (an [`NntpError`] display string) to a fixed
+/// description. Only the error's own prefix is inspected, so nothing the
+/// server sent can reach the result.
+fn sanitized_error(reason: &str, is_auth_failure: bool) -> &'static str {
+    const CATEGORIES: [(&str, &str); 7] = [
+        ("Authentication failed:", "Authentication failed"),
+        ("Authentication required:", "Authentication required"),
+        ("Permission denied:", "Permission denied"),
+        ("Service unavailable:", "Service unavailable"),
+        ("TLS error:", "TLS error"),
+        ("Timeout:", "Connection timed out"),
+        ("Connection error:", "Connection failed"),
+    ];
+    CATEGORIES
+        .iter()
+        .find(|(prefix, _)| reason.starts_with(prefix))
+        .map_or(
+            if is_auth_failure {
+                "Authentication failed"
+            } else {
+                "Server error"
+            },
+            |&(_, category)| category,
+        )
 }
 
 pub type ServerHealthMap = Arc<Mutex<HashMap<String, ServerHealth>>>;
@@ -1706,6 +1762,16 @@ impl WorkerPool {
     /// against `self.elapsed_ms()` in the supervisor's idle-worker check.
     fn created_at(&self) -> Instant {
         self.created_at
+    }
+
+    /// Health of every server that has had a connection or failure recorded.
+    /// A server absent from the list has no known problem.
+    pub(crate) fn server_health_snapshot(&self) -> Vec<(String, ServerHealthSnapshot)> {
+        self.server_health
+            .lock()
+            .iter()
+            .map(|(id, health)| (id.clone(), health.snapshot()))
+            .collect()
     }
 
     /// Collect server IDs with strictly higher priority (lower priority number)
@@ -6441,6 +6507,57 @@ mod tests {
             progress_rx.recv().await,
             Some(ProgressUpdate::ProvidersAvailable { .. })
         ));
+    }
+
+    #[test]
+    fn server_health_snapshot_tracks_failure_cooldown_and_recovery() {
+        let mut health = ServerHealth::new();
+        assert_eq!(health.snapshot(), ServerHealthSnapshot::default());
+
+        let auth = NntpError::Auth("481 bad password for alice:hunter2".into());
+        health.record_failure(true, &auth.to_string());
+        assert_eq!(
+            health.snapshot(),
+            ServerHealthSnapshot {
+                available: false,
+                error: Some("Authentication failed".into()),
+            }
+        );
+
+        // Cooldown over, not yet reconnected: usable, last error still known.
+        health.disabled_until = Some(Instant::now());
+        assert!(health.snapshot().available);
+        assert!(health.snapshot().error.is_some());
+
+        health.record_success();
+        assert_eq!(health.snapshot(), ServerHealthSnapshot::default());
+
+        let refused = NntpError::Connection("refused".into()).to_string();
+        for _ in 0..CIRCUIT_BREAK_THRESHOLD {
+            health.record_failure(false, &refused);
+        }
+        assert_eq!(
+            health.snapshot(),
+            ServerHealthSnapshot {
+                available: false,
+                error: Some("Connection failed".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn sanitized_error_never_returns_server_text() {
+        assert_eq!(
+            sanitized_error("502 user alice Authentication failed:", false),
+            "Server error"
+        );
+        assert_eq!(
+            sanitized_error(
+                &NntpError::ServiceUnavailable("alice over limit".into()).to_string(),
+                true
+            ),
+            "Service unavailable"
+        );
     }
 
     #[test]

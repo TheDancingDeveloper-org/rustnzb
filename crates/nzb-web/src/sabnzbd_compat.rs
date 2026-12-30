@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::nzb_core::db::{HistoryFilter, HistorySummary};
 use crate::nzb_core::models::*;
 use crate::nzb_core::nzb_parser;
+use nzb_dispatch::ServerHealthSnapshot;
 
 use crate::error::ApiError;
 use crate::queue_manager::{HistoryRetryOutcome, job_id_matches};
@@ -1626,16 +1627,33 @@ fn format_sab_age(seconds: u64) -> String {
 /// SABnzbd's key names. Only values RustNZB tracks are populated; the rest
 /// use SABnzbd's idle defaults.
 fn sab_status_servers(state: &AppState) -> Vec<serde_json::Value> {
-    let connections = state.queue_manager.connection_snapshot();
-    state
-        .config()
-        .servers
+    sab_server_entries(
+        &state.config().servers,
+        &state.queue_manager.connection_snapshot(),
+        &state.queue_manager.server_health_snapshot(),
+    )
+}
+
+/// Build the `servers` entries from the configuration and the dispatcher's
+/// connection and health snapshots.
+fn sab_server_entries(
+    servers: &[crate::nzb_core::config::ServerConfig],
+    connections: &[(String, usize, usize)],
+    health: &[(String, ServerHealthSnapshot)],
+) -> Vec<serde_json::Value> {
+    servers
         .iter()
         .map(|server| {
             let active = connections
                 .iter()
                 .find(|(id, _, _)| *id == server.id)
                 .map_or_default(|(_, active, _)| *active);
+            // A disabled server is not in use, so an old error is not shown.
+            let health = health
+                .iter()
+                .find(|(id, _)| server.enabled && *id == server.id)
+                .map(|(_, health)| health.clone())
+                .unwrap_or_default();
             serde_json::json!({
                 "servername": if server.name.is_empty() { &server.host } else { &server.name },
                 "serveractiveconn": active,
@@ -1645,9 +1663,9 @@ fn sab_status_servers(state: &AppState) -> Vec<serde_json::Value> {
                 "serversslinfo": "",
                 "serveripaddress": serde_json::Value::Null,
                 "servercanonname": serde_json::Value::Null,
-                "serveractive": server.enabled,
+                "serveractive": server.enabled && health.available,
                 "serverwarning": "",
-                "servererror": "",
+                "servererror": health.error.unwrap_or_default(),
                 "serverpriority": server.priority,
                 "serveroptional": u8::from(server.optional),
                 // SABnzbd's `to_units(0)`, with its trailing space.
@@ -6333,6 +6351,44 @@ mod tests {
                 entry("Primary", 1, true, 0, 0),
                 entry("Backup", 0, false, 1, 1),
             ])
+        );
+    }
+
+    /// `serveractive` and `servererror` follow each server's live health.
+    #[test]
+    fn fullstatus_server_entries_report_live_health() {
+        let server = |id: &str| crate::nzb_core::config::ServerConfig::new(id, "news.example.com");
+        let ids = ["healthy", "disabled", "auth", "cooling", "recovered"];
+        let mut servers: Vec<_> = ids.iter().map(|id| server(id)).collect();
+        servers[1].enabled = false;
+        let failed = |available: bool, error: &str| ServerHealthSnapshot {
+            available,
+            error: Some(error.into()),
+        };
+        let health = vec![
+            ("disabled".into(), failed(false, "Connection failed")),
+            ("auth".into(), failed(false, "Authentication failed")),
+            ("cooling".into(), failed(false, "Service unavailable")),
+            ("recovered".into(), ServerHealthSnapshot::default()),
+        ];
+
+        let entries = sab_server_entries(&servers, &[], &health);
+        let live: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry["serveractive"].clone(), entry["servererror"].clone()))
+            .collect();
+        let expected = |active: bool, error: &str| {
+            (serde_json::json!(active), serde_json::json!(error))
+        };
+        assert_eq!(
+            live,
+            [
+                expected(true, ""),
+                expected(false, ""),
+                expected(false, "Authentication failed"),
+                expected(false, "Service unavailable"),
+                expected(true, ""),
+            ]
         );
     }
 

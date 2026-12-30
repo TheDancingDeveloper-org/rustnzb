@@ -17,7 +17,9 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::bandwidth::BandwidthLimiter;
-use crate::download_engine::{ConnectionTracker, ProgressUpdate, WorkerPool, build_job_submission};
+use crate::download_engine::{
+    ConnectionTracker, ProgressUpdate, ServerHealthSnapshot, WorkerPool, build_job_submission,
+};
 use nzb_core::config::ServerConfig;
 use nzb_core::models::NzbJob;
 use nzb_nntp::budget::BudgetRegistry;
@@ -121,6 +123,12 @@ pub trait DispatchEngine: Send + Sync {
     /// from "server had auth errors" (transient). Default is empty for
     /// engines that don't track per-server stats.
     fn server_stats_snapshot(&self) -> Vec<(String, ServerAttemptStats)> {
+        Vec::new()
+    }
+
+    /// Per-server circuit-breaker state by server id. Servers not listed are
+    /// healthy; the default is empty for engines that don't track health.
+    fn server_health_snapshot(&self) -> Vec<(String, ServerHealthSnapshot)> {
         Vec::new()
     }
 
@@ -291,6 +299,10 @@ impl DispatchEngine for DispatchHandle {
 
     fn eviction_count(&self) -> u64 {
         self.0.eviction_count()
+    }
+
+    fn server_health_snapshot(&self) -> Vec<(String, ServerHealthSnapshot)> {
+        self.0.server_health_snapshot()
     }
 
     async fn shutdown(&self) {
