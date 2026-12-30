@@ -1,6 +1,8 @@
 //! Header fetch (`POST /api/groups/{id}/headers/fetch`) against the in-process
 //! mock NNTP server: BUG-105 (duplicate concurrent fetches), BUG-106 (stuck on
 //! an expired range) and BUG-107 (server selection and per-server watermark).
+//! Also article fetch (`GET /api/articles/{message_id}`) failover across
+//! servers (#442).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -8,13 +10,15 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use axum::Json;
-use axum::extract::State;
-use nzb_nntp::testutil::{MockConfig, MockNntpServer, test_config};
+use axum::extract::{Path, State};
+use nzb_nntp::testutil::{ArticleResponseSequences, MockConfig, MockNntpServer, test_config};
 use nzb_web::auth::{CredentialStore, TokenStore};
 use nzb_web::nzb_core::config::{AppConfig, ServerConfig};
 use nzb_web::nzb_core::db::Database;
 use nzb_web::{AppState, QueueManager};
-use rustnzb::group_handlers::{IdPath, h_header_clear, h_header_fetch, header_fetch_in_flight};
+use rustnzb::group_handlers::{
+    IdPath, h_article_get, h_header_clear, h_header_fetch, header_fetch_in_flight,
+};
 use tempfile::TempDir;
 
 const GROUP: &str = "alt.binaries.test";
@@ -120,6 +124,12 @@ async fn fetch(state: &Arc<AppState>, group_id: i64) -> Result<(), u16> {
         .map_err(|e| e.status().as_u16())
 }
 
+/// Bind and drop a listener to get a port nothing listens on.
+fn unused_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
 /// BUG-106: the watermark points at articles the server has since expired.
 /// XOVER of that range answers 423; the fetch must jump to the group's
 /// current first article instead of failing forever.
@@ -157,11 +167,7 @@ async fn fetch_skips_an_expired_range_instead_of_getting_stuck() {
 #[tokio::test]
 async fn fetch_uses_the_highest_priority_enabled_server() {
     let server = mock_with_group(1, 3, MockConfig::default()).await;
-    let unreachable = {
-        // Bind and drop a listener to get a port nothing listens on.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let unreachable = unused_port();
     let server_config = |id: &str, port: u16, priority: u8, enabled: bool| {
         let mut config = test_config(port);
         config.id = id.into();
@@ -262,4 +268,166 @@ async fn clearing_headers_deletes_them_and_resets_the_watermark() {
     assert_eq!(body["deleted"], 3);
     assert_eq!(header_count(&state, group_id), 0);
     assert_eq!(last_scanned(&state, group_id), 0);
+}
+
+// Browse connection permits are process-wide and keyed by server id, so every
+// article test uses its own ids.
+
+const ARTICLE: &str = "article@test";
+
+fn article_server(id: &str, port: u16, priority: u8) -> ServerConfig {
+    let mut config = test_config(port);
+    config.id = id.into();
+    config.priority = priority;
+    config
+}
+
+async fn mock_with_article(body: &str) -> MockNntpServer {
+    MockNntpServer::start(MockConfig {
+        articles: HashMap::from([(ARTICLE.to_string(), body.as_bytes().to_vec())]),
+        ..Default::default()
+    })
+    .await
+}
+
+/// A server that answers 430 for every article.
+async fn mock_without_article() -> MockNntpServer {
+    MockNntpServer::start(MockConfig::default()).await
+}
+
+/// Like [`mock_without_article`], also reporting whether `ARTICLE` was asked.
+/// Connection counts cannot tell: the queue manager connects on its own.
+async fn tracked_mock_without_article() -> (MockNntpServer, impl Fn() -> bool) {
+    let responses = ArticleResponseSequences::default();
+    responses.lock().insert(
+        ARTICLE.to_string(),
+        [(430, "No such article".to_string())].into(),
+    );
+    let server = MockNntpServer::start(MockConfig {
+        article_response_sequences: Some(responses.clone()),
+        ..Default::default()
+    })
+    .await;
+    (server, move || responses.lock()[ARTICLE].is_empty())
+}
+
+/// The article body, or the HTTP status of the failure.
+async fn get_article(servers: Vec<ServerConfig>) -> Result<String, u16> {
+    let (state, _tempdir) = build_state(servers);
+    h_article_get(State(state), Path(ARTICLE.to_string()))
+        .await
+        .map(|Json(body)| body["body"].as_str().unwrap_or_default().to_string())
+        .map_err(|e| e.status().as_u16())
+}
+
+/// #442: the backup is asked when the primary does not have the article.
+#[tokio::test]
+async fn article_missing_on_primary_is_fetched_from_backup() {
+    let (primary, primary_asked) = tracked_mock_without_article().await;
+    let backup = mock_with_article("from backup").await;
+
+    let body = get_article(vec![
+        article_server("missing-backup", backup.port(), 1),
+        article_server("missing-primary", primary.port(), 0),
+    ])
+    .await
+    .expect("backup has the article");
+
+    assert!(body.contains("from backup"), "{body}");
+    assert!(primary_asked());
+}
+
+#[tokio::test]
+async fn article_missing_on_every_server_is_404() {
+    let (primary, primary_asked) = tracked_mock_without_article().await;
+    let (backup, backup_asked) = tracked_mock_without_article().await;
+
+    let result = get_article(vec![
+        article_server("nowhere-primary", primary.port(), 0),
+        article_server("nowhere-backup", backup.port(), 1),
+    ])
+    .await;
+
+    assert_eq!(result, Err(404));
+    assert!(primary_asked());
+    assert!(backup_asked());
+}
+
+#[tokio::test]
+async fn article_is_fetched_from_backup_when_primary_is_down() {
+    let backup = mock_with_article("from backup").await;
+
+    let body = get_article(vec![
+        article_server("down-primary", unused_port(), 0),
+        article_server("down-backup", backup.port(), 1),
+    ])
+    .await
+    .expect("backup has the article");
+
+    assert!(body.contains("from backup"), "{body}");
+}
+
+/// An unreachable server might have the article, so this is not a 404.
+#[tokio::test]
+async fn article_missing_on_primary_with_backup_down_is_a_provider_error() {
+    let primary = mock_without_article().await;
+
+    let result = get_article(vec![
+        article_server("partial-primary", primary.port(), 0),
+        article_server("partial-backup", unused_port(), 1),
+    ])
+    .await;
+
+    assert_eq!(result, Err(502));
+}
+
+#[tokio::test]
+async fn article_missing_on_backup_with_primary_down_is_a_provider_error() {
+    let (backup, backup_asked) = tracked_mock_without_article().await;
+
+    let result = get_article(vec![
+        article_server("reversed-primary", unused_port(), 0),
+        article_server("reversed-backup", backup.port(), 1),
+    ])
+    .await;
+
+    assert_eq!(result, Err(502));
+    assert!(backup_asked());
+}
+
+#[tokio::test]
+async fn article_fetch_never_contacts_ineligible_servers() {
+    let disabled = mock_with_article("from disabled").await;
+    let no_connections = mock_with_article("from no-connections").await;
+    let eligible = mock_without_article().await;
+    let mut disabled_config = article_server("ineligible-disabled", disabled.port(), 0);
+    disabled_config.enabled = false;
+    let mut no_connections_config = article_server("ineligible-zero", no_connections.port(), 0);
+    no_connections_config.connections = 0;
+
+    let result = get_article(vec![
+        disabled_config,
+        no_connections_config,
+        article_server("ineligible-eligible", eligible.port(), 1),
+    ])
+    .await;
+
+    assert_eq!(result, Err(404));
+    assert_eq!(disabled.accepted_connections(), 0);
+    assert_eq!(no_connections.accepted_connections(), 0);
+}
+
+#[tokio::test]
+async fn article_fetch_keeps_config_order_for_equal_priorities() {
+    let first = mock_with_article("from first").await;
+    let second = mock_with_article("from second").await;
+
+    let body = get_article(vec![
+        article_server("tie-first", first.port(), 1),
+        article_server("tie-second", second.port(), 1),
+    ])
+    .await
+    .expect("article fetched");
+
+    assert!(body.contains("from first"), "{body}");
 }
