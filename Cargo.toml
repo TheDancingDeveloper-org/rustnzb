@@ -78,7 +78,7 @@ bzip2 = "0.6"
 
 # Shared NZB crates
 nzb-web = { version = "0.4.26", path = "crates/nzb-web", features = ["groups-db"] }
-nzb-nntp = { version = "0.2.27", path = "crates/nzb-nntp" }
+nzb-nntp = { version = "0.2.28", path = "crates/nzb-nntp" }
 nzb-decode = { version = "0.1.9", path = "crates/nzb-decode" }
 mock-nntp-server = { version = "0.1.0", path = "crates/mock-nntp-server" }
 rust-par2 = { version = "0.2.0" }
