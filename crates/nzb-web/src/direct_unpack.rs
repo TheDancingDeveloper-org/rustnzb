@@ -51,6 +51,16 @@ const UNRAR_PASSWORD_PATTERNS: &[&str] = &[
 /// nor emits output is stuck (for example, waiting on an unrecognised prompt).
 const DIRECT_UNPACK_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
 
+/// How often a running extraction checks whether it was told to stop.
+const ABORT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Quiet time after which a running extraction checks whether unrar exited.
+const EXIT_CHECK_DELAY: Duration = Duration::from_secs(1);
+
+/// Longest [`DirectUnpacker::stop`] waits for unrar to go away. Killing it
+/// takes milliseconds; only a hung filesystem gets anywhere near this.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Result of direct unpack for one RAR set.
 #[derive(Debug, Clone)]
 pub struct DirectUnpackResult {
@@ -85,7 +95,9 @@ struct DirectUnpackState {
 
 /// Handle held by QueueManager to interact with the running direct unpacker.
 ///
-/// Created lazily when the first RAR volume finishes assembly.
+/// Created lazily when the first RAR volume finishes assembly. Dropping it
+/// aborts the extraction, so no `unrar` process or blocking thread outlives
+/// the job it belongs to.
 pub struct DirectUnpacker {
     /// Signal that a new volume has been assembled (or download finished).
     volume_ready: Arc<Notify>,
@@ -95,6 +107,16 @@ pub struct DirectUnpacker {
     killed: Arc<AtomicBool>,
     /// Task handle for the background unrar process.
     task: JoinHandle<Vec<DirectUnpackResult>>,
+    /// Disconnects once the task has returned and `unrar` has been reaped, for
+    /// callers that cannot await `task`.
+    done: mpsc::Receiver<()>,
+}
+
+/// Backstop for every path that lets go of a running unpacker.
+impl Drop for DirectUnpacker {
+    fn drop(&mut self) {
+        self.abort();
+    }
 }
 
 impl DirectUnpacker {
@@ -102,14 +124,28 @@ impl DirectUnpacker {
     ///
     /// Returns `None` if `unrar` is not available on PATH.
     pub fn new(work_dir: &Path, output_dir: &Path, password: Option<String>) -> Option<Self> {
-        let unrar_bin = find_unrar()?;
+        Some(Self::with_extractor(
+            find_unrar()?,
+            work_dir,
+            output_dir,
+            password,
+        ))
+    }
 
+    /// [`Self::new`] running `unrar_bin` instead of looking for one.
+    pub(crate) fn with_extractor(
+        unrar_bin: String,
+        work_dir: &Path,
+        output_dir: &Path,
+        password: Option<String>,
+    ) -> Self {
         let state = Arc::new(Mutex::new(DirectUnpackState {
             sets: BTreeMap::new(),
             download_finished: false,
         }));
         let volume_ready = Arc::new(Notify::new());
         let killed = Arc::new(AtomicBool::new(false));
+        let (done_tx, done) = mpsc::channel::<()>();
 
         let task = {
             let state = Arc::clone(&state);
@@ -119,6 +155,8 @@ impl DirectUnpacker {
             let output_dir = output_dir.to_path_buf();
 
             tokio::task::spawn_blocking(move || {
+                // Dropped when the task ends, however it ends.
+                let _done = done_tx;
                 run_direct_unpack(
                     &unrar_bin,
                     &work_dir,
@@ -131,12 +169,13 @@ impl DirectUnpacker {
             })
         };
 
-        Some(Self {
+        Self {
             volume_ready,
             state,
             killed,
             task,
-        })
+            done,
+        }
     }
 
     /// Register a newly assembled RAR volume. Call this from `handle_progress()`
@@ -173,13 +212,34 @@ impl DirectUnpacker {
         self.volume_ready.notify_one();
     }
 
+    /// Abort the extraction and wait until `unrar` is gone, so the caller can
+    /// delete or move the folders it was using. For synchronous callers; must
+    /// not be called with the job-list lock held.
+    pub(crate) fn stop(self) {
+        self.abort();
+        let wait = || self.done.recv_timeout(STOP_TIMEOUT);
+        // On a multi-threaded runtime, hand this worker's other tasks over
+        // for the wait. The unpack task never needs this thread to finish.
+        let multi_threaded = tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        });
+        let outcome = if multi_threaded {
+            tokio::task::block_in_place(wait)
+        } else {
+            wait()
+        };
+        if outcome == Err(mpsc::RecvTimeoutError::Timeout) {
+            warn!("Direct unpack did not stop in time; continuing without it");
+        }
+    }
+
     /// Wait for the direct unpack task to finish and return results.
     /// Call this from `on_job_finished()` before running the post-proc pipeline.
-    pub async fn finish(self) -> Vec<DirectUnpackResult> {
+    pub async fn finish(mut self) -> Vec<DirectUnpackResult> {
         // Signal download complete in case it wasn't already.
         self.download_complete();
 
-        match self.task.await {
+        match (&mut self.task).await {
             Ok(results) => results,
             Err(e) => {
                 error!(error = %e, "Direct unpack task panicked");
@@ -397,7 +457,7 @@ fn drive_unrar(
             return failed_result(set_name, "Aborted");
         }
 
-        match output_rx.recv_timeout(Duration::from_secs(1)) {
+        match output_rx.recv_timeout(ABORT_POLL_INTERVAL) {
             Ok(bytes) => {
                 last_output = Instant::now();
                 output_buf.push_str(&String::from_utf8_lossy(&bytes));
@@ -462,7 +522,9 @@ fn drive_unrar(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Ok(Some(status)) = child.try_wait() {
+                if last_output.elapsed() >= EXIT_CHECK_DELAY
+                    && let Ok(Some(status)) = child.try_wait()
+                {
                     return result_from_exit_status(set_name, status);
                 }
                 if last_output.elapsed() >= DIRECT_UNPACK_IDLE_TIMEOUT {
@@ -814,6 +876,77 @@ mod tests {
         );
         assert!(!result.success);
         assert!(!result.password_required);
+    }
+
+    /// An unpacker whose `unrar` has started and waits for a second volume,
+    /// with the process ID the script wrote.
+    #[cfg(unix)]
+    fn waiting_unpacker(dir: &Path, unrar: &Path) -> (DirectUnpacker, String) {
+        let unpacker = DirectUnpacker::with_extractor(
+            unrar.to_str().unwrap().to_string(),
+            dir,
+            &dir.join("out"),
+            None,
+        );
+        unpacker.add_volume("movie", 0, dir.join("movie.part01.rar"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let pid = std::fs::read_to_string(dir.join("pid")).unwrap_or_default();
+            if pid.ends_with('\n') {
+                return (unpacker, pid.trim().to_string());
+            }
+            assert!(Instant::now() < deadline, "unrar never started");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    fn process_exists(pid: &str) -> bool {
+        Command::new("sh")
+            .args(["-c", "kill -0 \"$1\" 2>/dev/null", "sh", pid])
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    /// Writes its process ID beside the first volume, then waits for the next.
+    #[cfg(unix)]
+    const WAITING_UNRAR: &str = "#!/bin/sh\n\
+        for a; do case \"$a\" in *.rar) dir=$(dirname \"$a\");; esac; done\n\
+        echo $$ > \"$dir/pid\"\n\
+        printf 'Insert disk with movie.part02.rar [C]ontinue, [Q]uit '\n\
+        IFS= read -r answer\nexit 255\n";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_waits_until_unrar_is_gone() {
+        let (dir, unrar) = fake_unrar(WAITING_UNRAR);
+        let (unpacker, pid) = waiting_unpacker(dir.path(), &unrar);
+        assert!(process_exists(&pid));
+        unpacker.stop();
+        assert!(!process_exists(&pid));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn stopping_works_on_a_single_worker() {
+        let (dir, unrar) = fake_unrar(WAITING_UNRAR);
+        let (unpacker, pid) = waiting_unpacker(dir.path(), &unrar);
+        tokio::spawn(async move { unpacker.stop() }).await.unwrap();
+        assert!(!process_exists(&pid));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_an_unpacker_ends_unrar() {
+        let (dir, unrar) = fake_unrar(WAITING_UNRAR);
+        let (unpacker, pid) = waiting_unpacker(dir.path(), &unrar);
+        drop(unpacker);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while process_exists(&pid) {
+            assert!(Instant::now() < deadline, "unrar outlived its unpacker");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[test]

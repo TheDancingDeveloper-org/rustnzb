@@ -25,9 +25,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mock_nntp_server::fake_unrar::FakeUnrar;
 use nzb_nntp::testutil::{MockConfig, MockNntpServer, test_config};
 use nzb_web::log_buffer::LogBuffer;
-use nzb_web::nzb_core::config::ServerConfig;
+use nzb_web::nzb_core::config::{CategoryConfig, ServerConfig};
 use nzb_web::nzb_core::db::Database;
 use nzb_web::nzb_core::models::{JobStatus, NzbJob};
 use nzb_web::nzb_core::nzb_parser;
@@ -104,6 +105,8 @@ pub struct HarnessBuilder {
     required_completion_pct: f64,
     speed_limit_bps: u64,
     postproc_limits: PostProcLimits,
+    direct_unpack: bool,
+    categories: Vec<CategoryConfig>,
 }
 
 impl HarnessBuilder {
@@ -120,6 +123,8 @@ impl HarnessBuilder {
             required_completion_pct: 100.0,
             speed_limit_bps: 0,
             postproc_limits: PostProcLimits::default(),
+            direct_unpack: false,
+            categories: Vec::new(),
         }
     }
 
@@ -217,6 +222,18 @@ impl HarnessBuilder {
         self
     }
 
+    /// Unpack RAR volumes while they download, with the fake `unrar`. Taking
+    /// it here proves it was installed before the engine looks for one.
+    pub fn direct_unpack(mut self, _unrar: &'static FakeUnrar) -> Self {
+        self.direct_unpack = true;
+        self
+    }
+
+    pub fn categories(mut self, categories: Vec<CategoryConfig>) -> Self {
+        self.categories = categories;
+        self
+    }
+
     /// Build the engine. Creates isolated directories and a fully-wired
     /// `QueueManager` whose worker pool is already running.
     pub fn build(self) -> TestEngine {
@@ -260,11 +277,11 @@ impl HarnessBuilder {
             LogBuffer::default(),
             self.max_active_downloads,
             self.postproc_limits,
-            Vec::new(), // categories
-            0,          // min_free_space
+            self.categories,
+            0, // min_free_space
             self.speed_limit_bps,
-            false, // direct_unpack
-            5,     // max_nested_archive_depth
+            self.direct_unpack,
+            5, // max_nested_archive_depth
             self.abort_hopeless,
             self.early_failure_check,
             self.required_completion_pct,

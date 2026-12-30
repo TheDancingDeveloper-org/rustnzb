@@ -4,7 +4,7 @@
 //! engine instances, and exposes a thread-safe API for the HTTP handlers
 //! to interact with.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -26,12 +26,12 @@ use crate::nzb_core::models::*;
 use crate::nzb_core::nzb_parser;
 use nzb_postproc::{
     PostProcConfig, PostProcLimits, PostProcResourcePool, PostProcResourceSnapshot,
-    has_usable_output, parse_rar_volume, run_pipeline_with_cleanup, run_repair_pipeline,
-    run_unpack_pipeline,
+    has_rar_signature, has_usable_output, parse_rar_volume, parse_rar_volume_at,
+    run_pipeline_with_cleanup, run_repair_pipeline, run_unpack_pipeline,
 };
 
 use crate::damage_recorder::LedgerRecorder;
-use crate::direct_unpack::DirectUnpacker;
+use crate::direct_unpack::{DirectUnpackResult, DirectUnpacker};
 use crate::disk_space::{SpaceCheck, check_disk_space, disk_space_available, get_disk_free};
 use crate::log_buffer::LogBuffer;
 use crate::notifications::{NotificationEvent, NotificationKind, Notifier};
@@ -90,6 +90,42 @@ fn is_retained_work_dir(work_dir: &std::path::Path) -> bool {
 fn needs_retention_marker(work_dir: &std::path::Path) -> bool {
     let is_empty = std::fs::read_dir(work_dir).is_ok_and(|mut entries| entries.next().is_none());
     !is_empty && !is_retained_work_dir(work_dir)
+}
+
+/// The RAR sets of a job that direct unpack has not extracted.
+///
+/// The archives of a set missing here are deleted without being opened again,
+/// so every set must be found: the ones the NZB names in `filenames`, and any
+/// RAR file in `work_dir`, whose name may be obfuscated.
+fn sets_not_unpacked(
+    filenames: &[String],
+    work_dir: &std::path::Path,
+    results: &[DirectUnpackResult],
+) -> std::io::Result<BTreeSet<String>> {
+    let mut sets: BTreeSet<String> = filenames
+        .iter()
+        .filter_map(|name| parse_rar_volume(name))
+        .map(|volume| volume.set_name)
+        .collect();
+    let mut folders = vec![(work_dir.to_path_buf(), String::new())];
+    while let Some((folder, prefix)) = folders.pop() {
+        for entry in std::fs::read_dir(&folder)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type()?.is_dir() {
+                folders.push((path, format!("{prefix}{name}/")));
+            } else if let Some(volume) = parse_rar_volume_at(&path) {
+                sets.insert(format!("{prefix}{}", volume.set_name));
+            } else if has_rar_signature(&path) {
+                sets.insert(format!("{prefix}{name}"));
+            }
+        }
+    }
+    for result in results.iter().filter(|result| result.success) {
+        sets.remove(&result.set_name);
+    }
+    Ok(sets)
 }
 
 fn cleanup_terminal_work_dir(
@@ -2328,6 +2364,9 @@ pub struct QueueManager {
     history_retries: Mutex<HashMap<String, String>>,
     #[cfg(test)]
     retry_test_hook: Mutex<Option<RetryTestHook>>,
+    /// Extractor direct unpack runs in place of the one on `PATH`.
+    #[cfg(test)]
+    direct_unpack_extractor: Mutex<Option<String>>,
     /// Automatically keep the queue ordered by remaining percentage.
     auto_sort_remaining_pct: AtomicBool,
     /// What admission does with an NZB matching a queued or history job.
@@ -2513,6 +2552,8 @@ impl QueueManager {
             history_retries: Mutex::new(HashMap::new()),
             #[cfg(test)]
             retry_test_hook: Mutex::new(None),
+            #[cfg(test)]
+            direct_unpack_extractor: Mutex::new(None),
             auto_sort_remaining_pct: AtomicBool::new(false),
             duplicate_policy: Mutex::new(DuplicatePolicy::default()),
             postproc_scripts: Mutex::new(PostProcScriptConfig::default()),
@@ -3939,6 +3980,7 @@ impl QueueManager {
                     let encrypted_action = *self.encrypted_action.lock();
                     self.speed.record(decoded_bytes);
                     job_speed.record(decoded_bytes);
+                    let mut completed_rar_volume = false;
 
                     // Update in-memory job state
                     {
@@ -4089,62 +4131,18 @@ impl QueueManager {
 
                                         // Direct unpack: feed completed RAR volumes to the
                                         // unpacker so extraction overlaps with download.
-                                        if self.direct_unpack_enabled.load(Ordering::Relaxed)
-                                            && state.job.articles_failed == 0
-                                            // Download-only and repair-only jobs
-                                            // deliver their archives unpacked.
-                                            && self.post_processing_level_for(
-                                                state.job.pp_override,
-                                                &state.job.category,
-                                            ) >= 2
-                                            && let Some(vol_info) = parse_rar_volume(&file.filename)
-                                        {
-                                            if state.direct_unpacker.is_none() {
-                                                // Direct unpack writes into the
-                                                // complete folder, so reserve it now.
-                                                // (`state.job.files` is borrowed by
-                                                // the loop, so pass disjoint fields.)
-                                                claim_output_dir_fields(
-                                                    &state.job.id,
-                                                    &mut state.job.output_dir,
-                                                    &mut state.output_dir_claimed,
-                                                );
-                                                state.direct_unpacker = DirectUnpacker::new(
-                                                    &state.job.work_dir,
-                                                    &state.job.output_dir,
-                                                    state.job.password.clone(),
-                                                );
-                                                if state.direct_unpacker.is_some() {
-                                                    info!(
-                                                        job_id = %job_id,
-                                                        "Direct unpack enabled — starting RAR extraction during download"
-                                                    );
-                                                }
-                                            }
-                                            if let Some(ref du) = state.direct_unpacker {
-                                                if let Some(path) = crate::nzb_core::path::safe_join(
-                                                    &state.job.work_dir,
-                                                    &file.filename,
-                                                ) {
-                                                    du.add_volume(
-                                                        &vol_info.set_name,
-                                                        vol_info.volume_number,
-                                                        path,
-                                                    );
-                                                } else {
-                                                    warn!(
-                                                        job_id = %job_id,
-                                                        file = %file.filename,
-                                                        "Skipping direct unpack volume with unsafe file path outside work directory"
-                                                    );
-                                                }
-                                            }
-                                        }
+                                        completed_rar_volume =
+                                            self.direct_unpack_enabled.load(Ordering::Relaxed)
+                                                && parse_rar_volume(&file.filename).is_some();
                                     }
                                     break;
                                 }
                             }
                         }
+                    }
+
+                    if completed_rar_volume {
+                        self.feed_direct_unpack(&job_id, &file_id).await;
                     }
 
                     // Batch DB writes (every 2 seconds)
@@ -4571,6 +4569,153 @@ impl QueueManager {
         ledger.flush(job_id, &self.db.lock(), &enabled);
     }
 
+    /// Hand a completed RAR volume to the job's direct unpacker, starting one
+    /// for the job's first volume.
+    async fn feed_direct_unpack(self: &Arc<Self>, job_id: &str, file_id: &str) {
+        let (output_dir, password) = {
+            let mut jobs = self.jobs.lock();
+            let Some(state) = jobs.get_mut(job_id) else {
+                return;
+            };
+            if state.direct_unpacker.is_some() {
+                Self::add_direct_unpack_volume(state, file_id);
+                return;
+            }
+            if !self.may_start_direct_unpack(state, file_id) {
+                return;
+            }
+            // Direct unpack writes into the complete folder, so reserve it now.
+            Self::claim_output_dir(state);
+            if !state.output_dir_claimed {
+                return;
+            }
+            (state.job.output_dir.clone(), state.job.password.clone())
+        };
+
+        // A crash after unrar has started must find the reserved folder on
+        // record, or the restarted job would reserve another one.
+        let manager = Arc::clone(self);
+        let id = job_id.to_string();
+        let saved = tokio::task::spawn_blocking(move || manager.save_job_progress(&id))
+            .await
+            .map_err(|e| crate::nzb_core::NzbError::Other(e.to_string()))
+            .and_then(|saved| saved);
+        if let Err(e) = saved {
+            warn!(
+                job_id = %job_id,
+                "Skipping direct unpack because the output folder could not be saved: {e}"
+            );
+            return;
+        }
+
+        // The job could be removed, renamed or changed during the save.
+        let mut jobs = self.jobs.lock();
+        let Some(state) = jobs.get_mut(job_id) else {
+            return;
+        };
+        if state.direct_unpacker.is_some()
+            || !state.output_dir_claimed
+            || state.job.output_dir != output_dir
+            || state.job.password != password
+            || !self.may_start_direct_unpack(state, file_id)
+        {
+            return;
+        }
+        state.direct_unpacker =
+            self.new_direct_unpacker(&state.job.work_dir, &output_dir, password);
+        if state.direct_unpacker.is_some() {
+            info!(
+                job_id = %job_id,
+                "Direct unpack enabled — starting RAR extraction during download"
+            );
+            Self::add_direct_unpack_volume(state, file_id);
+        }
+    }
+
+    fn new_direct_unpacker(
+        &self,
+        work_dir: &std::path::Path,
+        output_dir: &std::path::Path,
+        password: Option<String>,
+    ) -> Option<DirectUnpacker> {
+        #[cfg(test)]
+        if let Some(extractor) = self.direct_unpack_extractor.lock().clone() {
+            return Some(DirectUnpacker::with_extractor(
+                extractor, work_dir, output_dir, password,
+            ));
+        }
+        DirectUnpacker::new(work_dir, output_dir, password)
+    }
+
+    /// Whether a job may start direct unpack with the volume `file_id`.
+    fn may_start_direct_unpack(&self, state: &JobState, file_id: &str) -> bool {
+        matches!(
+            state.job.status,
+            JobStatus::Queued | JobStatus::Paused | JobStatus::Downloading
+        ) && state.job.articles_failed == 0
+            // Download-only and repair-only jobs deliver their archives
+            // unpacked.
+            && self.post_processing_level_for(state.job.pp_override, &state.job.category) >= 2
+            // An unpacker sees only the volumes completed after it starts. Once
+            // one is on disk (a restart, or an unpacker that was stopped), the
+            // whole job is left to normal extraction.
+            && !state.job.files.iter().any(|file| {
+                file.id != file_id && file.assembled && parse_rar_volume(&file.filename).is_some()
+            })
+    }
+
+    /// Feed the completed volume `file_id` to the job's direct unpacker.
+    fn add_direct_unpack_volume(state: &JobState, file_id: &str) {
+        let Some(unpacker) = &state.direct_unpacker else {
+            return;
+        };
+        let Some(file) = state.job.files.iter().find(|file| file.id == file_id) else {
+            return;
+        };
+        let Some(volume) = parse_rar_volume(&file.filename) else {
+            return;
+        };
+        match crate::nzb_core::path::safe_join(&state.job.work_dir, &file.filename) {
+            Some(path) => unpacker.add_volume(&volume.set_name, volume.volume_number, path),
+            None => warn!(
+                job_id = %state.job.id,
+                file = %file.filename,
+                "Skipping direct unpack volume with unsafe file path outside work directory"
+            ),
+        }
+    }
+
+    /// Lock the job list with `job_id`'s direct unpacker stopped: it is taken,
+    /// aborted and waited for with the lock released. Call this before deleting
+    /// or giving up a folder the unpacker may be writing into.
+    fn lock_jobs_without_unpacker(
+        &self,
+        job_id: &str,
+    ) -> parking_lot::MutexGuard<'_, HashMap<String, JobState>> {
+        loop {
+            let mut jobs = self.jobs.lock();
+            let Some(unpacker) = jobs
+                .get_mut(job_id)
+                .and_then(|state| state.direct_unpacker.take())
+            else {
+                return jobs;
+            };
+            drop(jobs);
+            info!(job_id = %job_id, "Stopping direct unpack");
+            unpacker.stop();
+        }
+    }
+
+    /// The key in the job list of the job an API client calls `requested`.
+    fn find_job_id(&self, requested: &str) -> crate::nzb_core::Result<String> {
+        self.jobs
+            .lock()
+            .keys()
+            .find(|id| job_id_matches(id, requested))
+            .cloned()
+            .ok_or_else(|| crate::nzb_core::NzbError::JobNotFound(requested.to_string()))
+    }
+
     /// Called when a job's download phase completes.
     ///
     /// Note: the job's status is already set to `PostProcessing` and
@@ -4618,6 +4763,7 @@ impl QueueManager {
             slice_map,
             repair_fold,
             verify_required,
+            filenames,
         ) = {
             let mut jobs = self.jobs.lock();
             let Some(state) = jobs.get_mut(job_id) else {
@@ -4659,6 +4805,12 @@ impl QueueManager {
                 state.job.slice_map.clone(),
                 state.repair_fold.take(),
                 placement_unproven(&state.job, stored.as_ref()),
+                state
+                    .job
+                    .files
+                    .iter()
+                    .map(|file| file.filename.clone())
+                    .collect::<Vec<_>>(),
             )
         };
         // Record the reserved folder so a restart resumes into it.
@@ -4705,25 +4857,51 @@ impl QueueManager {
         // extracting the last volume when the download completes.
         let direct_unpack_success = if let Some(du) = direct_unpacker {
             let results = du.finish().await;
-            let all_ok = !results.is_empty() && results.iter().all(|r| r.success);
+            let sets = results.len();
+            let mut all_ok = !results.is_empty() && results.iter().all(|r| r.success);
+            for r in results.iter().filter(|r| !r.success) {
+                warn!(
+                    job_id = %job_id,
+                    set = %r.set_name,
+                    error = ?r.error,
+                    password_required = r.password_required,
+                    "Direct unpack failed for set — falling back to normal extraction"
+                );
+            }
+            // Skipping extraction lets cleanup delete every archive, so it is
+            // only safe when no set of the job was left out.
+            if all_ok {
+                let work_dir = work_dir.clone();
+                let left = tokio::task::spawn_blocking(move || {
+                    sets_not_unpacked(&filenames, &work_dir, &results)
+                })
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+                match left {
+                    Ok(left) if left.is_empty() => {}
+                    Ok(left) => {
+                        warn!(
+                            job_id = %job_id,
+                            sets = ?left,
+                            "Direct unpack did not cover every RAR set — falling back to normal extraction"
+                        );
+                        all_ok = false;
+                    }
+                    Err(e) => {
+                        warn!(
+                            job_id = %job_id,
+                            "Cannot check which RAR sets direct unpack covered — falling back to normal extraction: {e}"
+                        );
+                        all_ok = false;
+                    }
+                }
+            }
             if all_ok {
                 info!(
                     job_id = %job_id,
-                    sets = results.len(),
+                    sets,
                     "Direct unpack completed successfully — checking output for nested archives"
                 );
-            } else {
-                for r in &results {
-                    if !r.success {
-                        warn!(
-                            job_id = %job_id,
-                            set = %r.set_name,
-                            error = ?r.error,
-                            password_required = r.password_required,
-                            "Direct unpack failed for set — falling back to normal extraction"
-                        );
-                    }
-                }
             }
             all_ok
         } else {
@@ -5336,19 +5514,36 @@ impl QueueManager {
         }
     }
 
-    /// Persist current job progress to the database, including article-level
-    /// checkpoint data for resume support.
-    /// Persist a job's progress counters and resume checkpoint.
+    /// [`Self::save_job_progress`] for callers with nothing to undo: a failed
+    /// save is logged and the next one tries again.
+    fn persist_job_progress(&self, job_id: &str) {
+        if let Err(e) = self.save_job_progress(job_id) {
+            warn!(job_id = %job_id, "Failed to persist progress: {e}");
+        }
+    }
+
+    /// Point a job at a new output folder, dropping its old reservation.
+    /// Post-processing that has started keeps its folder: it is already
+    /// writing there. The job's direct unpacker must have been stopped.
+    fn retarget_output_dir(state: &mut JobState, output_dir: std::path::PathBuf) {
+        if state.frozen_pp_level.is_none() {
+            Self::release_output_dir_claim(state);
+            state.job.output_dir = output_dir;
+        }
+    }
+
+    /// Persist a job's progress counters and article-level resume checkpoint.
+    /// Every part is attempted; the first failure is returned.
     ///
     /// The snapshot is taken under the job-list lock, which is released
     /// before the checkpoint is serialised and before the database lock is
     /// taken: the two locks are never held together, so `get_jobs()` (queue
     /// and status polls) never waits behind a database write or a slow query.
-    fn persist_job_progress(&self, job_id: &str) {
+    fn save_job_progress(&self, job_id: &str) -> crate::nzb_core::Result<()> {
         let snapshot = {
             let jobs = self.jobs.lock();
             let Some(state) = jobs.get(job_id) else {
-                return;
+                return Ok(());
             };
             let mut checkpoint = checkpoint_for_job(&state.job, state.output_dir_claimed);
             checkpoint.carried_bytes = state.carried_bytes;
@@ -5389,45 +5584,42 @@ impl QueueManager {
         checkpoint.download_time_secs = final_download_secs.unwrap_or_else(|| {
             prior_download_secs + self.dispatch.job_active_secs(job_id).unwrap_or(0.0)
         });
-        let data = serde_json::to_vec(&checkpoint);
+        let data = serde_json::to_vec(&checkpoint)
+            .map_err(|e| crate::nzb_core::NzbError::Other(format!("checkpoint: {e}")));
 
         // Counters and checkpoint only: the snapshot's status may already be
         // stale (a pause or resume can land before the database lock is
         // free), so it is never written from here.
-        {
+        let mut saved = {
             let db = self.db.lock();
-            if let Err(e) = db.queue_update_counters(
+            let counters = db.queue_update_counters(
                 job_id,
                 downloaded_bytes,
                 articles_downloaded,
                 articles_failed,
                 files_completed,
-            ) {
-                warn!(job_id = %job_id, "Failed to persist progress: {e}");
-            }
-            if let Ok(data) = data
-                && let Err(e) = db.queue_store_job_data(job_id, &data)
-            {
-                warn!(job_id = %job_id, "Failed to persist checkpoint: {e}");
-            }
-        }
+            );
+            let checkpoint = data.and_then(|data| db.queue_store_job_data(job_id, &data));
+            counters.and(checkpoint)
+        };
 
         // On a status transition, write the job list's current status under
         // jobs -> db, the same order the pause and resume paths use.
         if status_changed {
             let mut jobs = self.jobs.lock();
             let Some(state) = jobs.get_mut(job_id) else {
-                return;
+                return saved;
             };
             let status = state.job.status;
             if state.persisted_status != Some(status) {
                 let db = self.db.lock();
                 match db.queue_update_status(job_id, status) {
                     Ok(()) => state.persisted_status = Some(status),
-                    Err(e) => warn!(job_id = %job_id, "Failed to persist status: {e}"),
+                    Err(e) => saved = saved.and(Err(e)),
                 }
             }
         }
+        saved
     }
 
     /// [`Self::persist_job_progress`] on a blocking thread, for async callers:
@@ -5940,7 +6132,9 @@ impl QueueManager {
         // Silently cancel in the pool — drains queued items and unregisters.
         self.dispatch.cancel_job(id);
         let removed = {
-            let mut jobs = self.jobs.lock();
+            // unrar must be gone before its folders are cleaned up below, or
+            // it would write them again.
+            let mut jobs = self.lock_jobs_without_unpacker(id);
             if jobs.get(id).is_some_and(|state| {
                 matches!(
                     state.job.status,
@@ -5958,7 +6152,7 @@ impl QueueManager {
         if removed.is_none() && require_existing {
             return Err(crate::nzb_core::NzbError::JobNotFound(id.to_string()));
         }
-        if let Some(state) = removed {
+        if let Some(mut state) = removed {
             #[cfg(test)]
             self.fire_retry_test_hook(RetryTestPoint::JobUnlisted);
             // Removing the last active job drains the queue. Checked under the
@@ -5974,7 +6168,7 @@ impl QueueManager {
             }
             self.globally_paused_jobs.lock().remove(id);
             self.persist_globally_paused_jobs();
-            if let Some(handle) = state.progress_handle {
+            if let Some(handle) = &state.progress_handle {
                 handle.abort();
             }
 
@@ -6033,16 +6227,16 @@ impl QueueManager {
             // Remove from order
             self.job_order.lock().retain(|jid| jid != id);
 
-            // Try to clean up work directory. Once a terminal job's history
-            // row exists, that row's cleanup owns the directory. A finished job
+            // Try to clean up the job's directories. Once a terminal job's history
+            // row exists, that row's cleanup owns them. A finished job
             // stays listed briefly, so its row can be deleted before it is: the
             // output a completed job retained must survive that too.
-            if !history_already_persisted
-                && state.job.status != JobStatus::Completed
-                && !is_retained_work_dir(&state.job.work_dir)
-                && state.job.work_dir.exists()
-            {
-                let _ = std::fs::remove_dir_all(&state.job.work_dir);
+            if !history_already_persisted && state.job.status != JobStatus::Completed {
+                if !is_retained_work_dir(&state.job.work_dir) && state.job.work_dir.exists() {
+                    let _ = std::fs::remove_dir_all(&state.job.work_dir);
+                }
+                // Free the folder name if nothing was unpacked into it.
+                Self::release_output_dir_claim(&mut state);
             }
 
             info!(job_id = %id, "Job removed");
@@ -6057,19 +6251,25 @@ impl QueueManager {
     /// `Show: Part 1` is stored as `Show - Part 1` rather than rejected.
     pub fn rename_job(&self, id: &str, new_name: &str) -> crate::nzb_core::Result<()> {
         let new_name = crate::nzb_core::path::sanitize_job_name(new_name);
-        let mut jobs = self.jobs.lock();
-        let state = jobs.iter_mut().find(|(_, s)| job_id_matches(&s.job.id, id));
-        match state {
-            Some((_, s)) => {
-                let output_dir = self.output_dir_for(&s.job.category, &new_name)?;
-                s.job.name = new_name.clone();
-                Self::release_output_dir_claim(s);
-                s.job.output_dir = output_dir;
-                info!(job_id = %id, new_name = %new_name, "Job renamed");
-                Ok(())
-            }
-            None => Err(crate::nzb_core::NzbError::JobNotFound(id.to_string())),
-        }
+        let job_id = self.find_job_id(id)?;
+        let category = self
+            .jobs
+            .lock()
+            .get(&job_id)
+            .map(|state| state.job.category.clone())
+            .ok_or_else(|| crate::nzb_core::NzbError::JobNotFound(id.to_string()))?;
+        // Refuse a bad name before stopping anything on its behalf.
+        self.output_dir_for(&category, &new_name)?;
+
+        let mut jobs = self.lock_jobs_without_unpacker(&job_id);
+        let Some(state) = jobs.get_mut(&job_id) else {
+            return Err(crate::nzb_core::NzbError::JobNotFound(id.to_string()));
+        };
+        let output_dir = self.output_dir_for(&state.job.category, &new_name)?;
+        state.job.name = new_name.clone();
+        Self::retarget_output_dir(state, output_dir);
+        info!(job_id = %id, new_name = %new_name, "Job renamed");
+        Ok(())
     }
 
     /// Set or clear (`None` or empty) a queued job's archive password. Refused
@@ -6108,33 +6308,45 @@ impl QueueManager {
     }
 
     /// Change a job's category in the queue.
+    ///
+    /// Like SABnzbd's `change_cat`, the job takes on the new category's
+    /// post-processing: its own level and archive-deletion choices are
+    /// dropped. A job whose post-processing has started keeps the level and
+    /// the folder it is running with. The change is stored before it takes
+    /// effect, so it survives a restart.
     pub fn change_job_category(&self, id: &str, category: &str) -> crate::nzb_core::Result<()> {
         if crate::nzb_core::path::safe_component(category).is_none() {
             return Err(crate::nzb_core::NzbError::Other(
                 "category must be a single safe path component".to_string(),
             ));
         }
-        let job_name = self
-            .jobs
-            .lock()
-            .iter()
-            .find(|(_, state)| job_id_matches(&state.job.id, id))
-            .map(|(_, state)| state.job.name.clone())
-            .ok_or_else(|| crate::nzb_core::NzbError::JobNotFound(id.to_string()))?;
-        let output_dir = self.output_dir_for(category, &job_name)?;
-        let mut jobs = self.jobs.lock();
-        let state = jobs.iter_mut().find(|(_, s)| job_id_matches(&s.job.id, id));
-        match state {
-            Some((_, s)) => {
-                s.job.category = category.to_string();
-                // Update the output directory to match the new category
-                Self::release_output_dir_claim(s);
-                s.job.output_dir = output_dir;
-                info!(job_id = %id, category = %category, "Job category changed");
-                Ok(())
-            }
-            None => Err(crate::nzb_core::NzbError::JobNotFound(id.to_string())),
-        }
+        let job_id = self.find_job_id(id)?;
+        let mut jobs = self.lock_jobs_without_unpacker(&job_id);
+        let Some(state) = jobs.get_mut(&job_id) else {
+            return Err(crate::nzb_core::NzbError::JobNotFound(id.to_string()));
+        };
+        let (output_dir, pp_override, delete_archives) = if state.frozen_pp_level.is_none() {
+            (self.output_dir_for(category, &state.job.name)?, None, None)
+        } else {
+            (
+                state.job.output_dir.clone(),
+                state.job.pp_override,
+                state.job.delete_archives,
+            )
+        };
+        self.db.lock().queue_update_category(
+            &job_id,
+            category,
+            &output_dir,
+            pp_override,
+            delete_archives,
+        )?;
+        state.job.category = category.to_string();
+        state.job.pp_override = pp_override;
+        state.job.delete_archives = delete_archives;
+        Self::retarget_output_dir(state, output_dir);
+        info!(job_id = %id, category = %category, "Job category changed");
+        Ok(())
     }
 
     /// Move a job to a new position in the queue order.
@@ -8489,6 +8701,9 @@ impl QueueManager {
 }
 
 #[cfg(test)]
+mod direct_unpack_tests;
+
+#[cfg(test)]
 mod global_pause_tests {
     use super::*;
 
@@ -8518,7 +8733,7 @@ mod global_pause_tests {
         assert!(terminal_notification(&paused, JobStatus::Paused).is_none());
     }
 
-    fn job(id: &str, status: JobStatus, root: &std::path::Path) -> NzbJob {
+    pub(super) fn job(id: &str, status: JobStatus, root: &std::path::Path) -> NzbJob {
         NzbJob {
             slice_map: None,
             held_par2_bytes: 0,
@@ -8835,7 +9050,7 @@ mod global_pause_tests {
         assert!(read_password_file(&large).is_empty());
     }
 
-    fn manager() -> (Arc<QueueManager>, tempfile::TempDir) {
+    pub(super) fn manager() -> (Arc<QueueManager>, tempfile::TempDir) {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let db = Database::open_memory().expect("database");
         let manager = build_manager(db, tempdir.path());
@@ -8846,7 +9061,7 @@ mod global_pause_tests {
     /// same path sees what the first persisted. In-memory handles are shared
     /// by clone, which cannot model a restart: restoring into one still reads
     /// the same live state it already had.
-    fn file_manager(dir: &std::path::Path) -> Arc<QueueManager> {
+    pub(super) fn file_manager(dir: &std::path::Path) -> Arc<QueueManager> {
         let db = Database::open(&dir.join("restart").with_extension("db")).expect("database");
         build_manager(db, dir)
     }
@@ -8871,7 +9086,7 @@ mod global_pause_tests {
         )
     }
 
-    fn insert_job(manager: &QueueManager, job: NzbJob) {
+    pub(super) fn insert_job(manager: &QueueManager, job: NzbJob) {
         let id = job.id.clone();
         manager
             .db
