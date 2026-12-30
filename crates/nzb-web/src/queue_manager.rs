@@ -2231,6 +2231,30 @@ enum RetryTestPoint {
 #[cfg(test)]
 type RetryTestHook = Arc<dyn Fn(RetryTestPoint) + Send + Sync>;
 
+/// Points where a test can race a normal pause against a timed one.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PauseTestPoint {
+    /// A timed pause has set its hold and not yet stored its deadline.
+    DeadlinePending,
+    /// An expiring timer has claimed its deadline and not yet lifted the hold.
+    ExpiryClaimed,
+    /// The caller is about to block on `pause_transition`.
+    LockContended,
+}
+
+#[cfg(test)]
+type PauseTestHook = Arc<dyn Fn(PauseTestPoint) + Send + Sync>;
+
+/// The pending automatic resume of a timed pause.
+#[derive(Debug, Clone, Copy)]
+struct TimedPause {
+    /// When the pause ends, for reporting the time remaining.
+    until: DateTime<Utc>,
+    /// Identifies the one timer task allowed to end this pause.
+    timer_id: u64,
+}
+
 pub struct QueueManager {
     /// Active jobs keyed by job ID.
     jobs: Mutex<HashMap<String, JobState>>,
@@ -2277,7 +2301,13 @@ pub struct QueueManager {
     incomplete_dir: Mutex<std::path::PathBuf>,
     complete_dir: Mutex<std::path::PathBuf>,
     /// Timed pause: when to auto-resume (None = not timed).
-    pause_until: Mutex<Option<DateTime<Utc>>>,
+    /// The timed pause in force, if any. Only written while
+    /// `pause_transition` is held, so it always agrees with the user hold.
+    pause_until: Mutex<Option<TimedPause>>,
+    /// Source of unique timed-pause timer ids.
+    next_pause_timer_id: AtomicU64,
+    #[cfg(test)]
+    pause_test_hook: Mutex<Option<PauseTestHook>>,
     /// History retention limit (None = keep all).
     history_retention: Mutex<Option<usize>>,
     /// SAB-compatible history generation. Incremented only when the history
@@ -2472,6 +2502,9 @@ impl QueueManager {
             incomplete_dir: Mutex::new(incomplete_dir),
             complete_dir: Mutex::new(complete_dir),
             pause_until: Mutex::new(None),
+            next_pause_timer_id: AtomicU64::new(0),
+            #[cfg(test)]
+            pause_test_hook: Mutex::new(None),
             history_retention: Mutex::new(None),
             history_update: AtomicU64::new(1),
             log_buffer: Some(log_buffer),
@@ -6141,12 +6174,21 @@ impl QueueManager {
     /// is already in effect keeps everything else that caused it. `apply`
     /// mutates the holds while the transition lock is held.
     fn pause_for_hold(self: &Arc<Self>, apply: impl FnOnce(&mut PauseHolds)) {
-        let _transition = self.pause_transition.lock();
-        // Every pause is indefinite unless `pause_for` sets a deadline after
-        // this returns, so drop any pending timed resume whether or not the
-        // queue was already held: a second pause must not inherit the first
-        // one's clock.
-        *self.pause_until.lock() = None;
+        let _transition = self.lock_pause_transition();
+        self.pause_for_hold_locked(apply, None);
+    }
+
+    /// [`Self::pause_for_hold`] for a caller that holds
+    /// [`Self::pause_transition`].
+    ///
+    /// `timer` replaces any pending timed resume, whether or not the queue was
+    /// already held: a second pause must not inherit the first one's clock,
+    /// and an indefinite pause (`None`) has none.
+    fn pause_for_hold_locked(
+        &self,
+        apply: impl FnOnce(&mut PauseHolds),
+        timer: Option<TimedPause>,
+    ) {
         let was_paused = {
             let mut holds = self.pause_holds.lock();
             apply(&mut holds);
@@ -6162,8 +6204,32 @@ impl QueueManager {
             self.publish_holds(&holds);
             paused
         };
+        #[cfg(test)]
+        if timer.is_some() {
+            self.fire_pause_test_hook(PauseTestPoint::DeadlinePending);
+        }
+        *self.pause_until.lock() = timer;
         if !was_paused {
             self.pause_jobs_for_global_hold();
+        }
+    }
+
+    fn lock_pause_transition(&self) -> parking_lot::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        {
+            if let Some(guard) = self.pause_transition.try_lock() {
+                return guard;
+            }
+            self.fire_pause_test_hook(PauseTestPoint::LockContended);
+        }
+        self.pause_transition.lock()
+    }
+
+    #[cfg(test)]
+    fn fire_pause_test_hook(&self, point: PauseTestPoint) {
+        let hook = self.pause_test_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook(point);
         }
     }
 
@@ -6222,8 +6288,9 @@ impl QueueManager {
     /// ending rather than a manual override: a window that opened while the
     /// pause covered it takes effect now, instead of the queue resuming
     /// straight into the window.
-    fn expire_user_hold(self: &Arc<Self>) {
-        let _transition = self.pause_transition.lock();
+    ///
+    /// The caller holds [`Self::pause_transition`].
+    fn expire_user_hold_locked(self: &Arc<Self>) {
         let (pause_requested, resume_requested) = {
             let mut holds = self.pause_holds.lock();
             let was_held = holds.schedule;
@@ -6247,6 +6314,35 @@ impl QueueManager {
         } else if resume_requested {
             self.resume_jobs_after_holds();
         }
+    }
+
+    #[cfg(test)]
+    fn expire_user_hold(self: &Arc<Self>) {
+        let _transition = self.pause_transition.lock();
+        self.expire_user_hold_locked();
+    }
+
+    /// End the timed pause owned by `timer_id`, if it is still in force.
+    ///
+    /// Claiming the deadline and lifting the user hold happen under one
+    /// acquisition of [`Self::pause_transition`], so a pause arriving at the
+    /// same moment either invalidates this timer first or applies after it.
+    fn expire_timed_pause(self: &Arc<Self>, timer_id: u64) -> bool {
+        let _transition = self.pause_transition.lock();
+        {
+            let mut pending = self.pause_until.lock();
+            if pending.is_none_or(|timer| timer.timer_id != timer_id) {
+                return false;
+            }
+            *pending = None;
+        }
+        #[cfg(test)]
+        self.fire_pause_test_hook(PauseTestPoint::ExpiryClaimed);
+        // The user's own pause has ended, so lift only their hold. A disk hold
+        // keeps its own, and a window that opened while the timed pause
+        // covered it takes effect now instead of being resumed straight into.
+        self.expire_user_hold_locked();
+        true
     }
 
     /// Publish the global gate and persist the current holds.
@@ -6406,30 +6502,25 @@ impl QueueManager {
     pub fn pause_for(self: &Arc<Self>, duration_secs: u64) {
         const MAX_PAUSE_SECS: u64 = 365 * 24 * 60 * 60;
         let duration_secs = duration_secs.min(MAX_PAUSE_SECS);
-        self.pause_all();
-        let until_value = Utc::now()
-            + chrono::Duration::try_seconds(i64::try_from(duration_secs).unwrap_or(i64::MAX))
-                .expect("clamped pause duration fits in chrono");
-        *self.pause_until.lock() = Some(until_value);
+        let timer_id = self.next_pause_timer_id.fetch_add(1, Ordering::Relaxed);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(duration_secs);
+        {
+            let _transition = self.lock_pause_transition();
+            let until = Utc::now()
+                + chrono::Duration::try_seconds(i64::try_from(duration_secs).unwrap_or(i64::MAX))
+                    .expect("clamped pause duration fits in chrono");
+            self.pause_for_hold_locked(
+                |holds| holds.user = true,
+                Some(TimedPause { until, timer_id }),
+            );
+        }
 
         let qm = Arc::clone(self);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(duration_secs)).await;
-            // Only this exact timer may resume the queue. A newer timed pause
-            // must not be cancelled when an older timer wakes up.
-            let should_resume = {
-                let until = qm.pause_until.lock();
-                until
-                    .as_ref()
-                    .is_some_and(|current| *current == until_value)
-            };
-            if should_resume {
-                *qm.pause_until.lock() = None;
-                // The user's own pause has ended, so lift only their hold. A
-                // disk hold keeps its own, and a window that opened while the
-                // timed pause covered it takes effect now instead of being
-                // resumed straight into.
-                qm.expire_user_hold();
+            tokio::time::sleep_until(deadline).await;
+            // Only this exact timer may resume the queue: a newer pause, timed
+            // or not, has replaced or cleared the deadline.
+            if qm.expire_timed_pause(timer_id) {
                 info!("Auto-resumed after timed pause");
             }
         });
@@ -6506,8 +6597,8 @@ impl QueueManager {
     /// Get remaining pause time in seconds (None if not timed).
     pub fn pause_remaining_secs(&self) -> Option<i64> {
         let until = self.pause_until.lock();
-        until.map(|u| {
-            let remaining = u - Utc::now();
+        until.map(|timer| {
+            let remaining = timer.until - Utc::now();
             remaining.num_seconds().max(0)
         })
     }
@@ -10049,6 +10140,85 @@ mod global_pause_tests {
             "a timed pause expiring resumed with the disk still full"
         );
         assert_eq!(manager.global_pause_reason(), Some(PauseReason::DiskSpace));
+    }
+
+    /// Run a timed pause to expiry, sending a normal pause from another thread
+    /// when it reaches `point`. The normal pause arrives last, so the queue
+    /// must still be paused afterwards.
+    async fn a_normal_pause_wins_at(point: PauseTestPoint) {
+        let (manager, tempdir) = manager();
+        insert_job(&manager, job("queued", JobStatus::Queued, tempdir.path()));
+
+        let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+        let progress_rx = Mutex::new(progress_rx);
+        let pauser = Arc::new(Mutex::new(None));
+        let hook: PauseTestHook = {
+            let weak = Arc::downgrade(&manager);
+            let pauser = Arc::clone(&pauser);
+            let runtime = tokio::runtime::Handle::current();
+            Arc::new(move |at| {
+                if at == PauseTestPoint::LockContended {
+                    let _ = progress_tx.send(());
+                    return;
+                }
+                if at != point || pauser.lock().is_some() {
+                    return;
+                }
+                let (manager, runtime) = (weak.upgrade().unwrap(), runtime.clone());
+                let done = progress_tx.clone();
+                *pauser.lock() = Some(std::thread::spawn(move || {
+                    let _runtime = runtime.enter();
+                    manager.pause_all();
+                    let _ = done.send(());
+                }));
+                // Wait until the pause has either blocked on the transition
+                // lock or finished. The timeout only turns a deadlock into a
+                // failure.
+                progress_rx
+                    .lock()
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("the normal pause neither blocked nor finished");
+            })
+        };
+        *manager.pause_test_hook.lock() = Some(hook);
+
+        manager.pause_for(60);
+        // Virtual time: the timer's earlier deadline fires before this sleep.
+        tokio::time::sleep(Duration::from_secs(61)).await;
+
+        let pauser = pauser.lock().take().expect("the race window was reached");
+        pauser.join().unwrap();
+        *manager.pause_test_hook.lock() = None;
+
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert!(manager.is_paused(), "a timed pause undid a later pause");
+        assert_eq!(manager.pause_remaining_secs(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_normal_pause_during_timed_pause_setup_stays_paused() {
+        a_normal_pause_wins_at(PauseTestPoint::DeadlinePending).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_normal_pause_during_timed_pause_expiry_stays_paused() {
+        a_normal_pause_wins_at(PauseTestPoint::ExpiryClaimed).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_pause_resumes_at_its_deadline() {
+        let (manager, tempdir) = manager();
+        insert_job(&manager, job("queued", JobStatus::Queued, tempdir.path()));
+
+        manager.pause_for(60);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        // A newer timed pause replaces the first one's deadline.
+        manager.pause_for(60);
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert!(manager.is_paused(), "an older timer ended a newer pause");
+
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(!manager.is_paused());
     }
 
     #[tokio::test]
