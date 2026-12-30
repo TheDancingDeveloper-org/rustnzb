@@ -43,8 +43,8 @@ use tracing::{debug, error, info, trace, warn};
 
 use nzb_core::config::ServerConfig;
 use nzb_core::models::NzbJob;
-use nzb_decode::FileAssembler;
 use nzb_decode::yenc::{YencMetadata, decode_yenc_into};
+use nzb_decode::{AssemblerError, FileAssembler, WrittenSegment};
 use nzb_nntp::Pipeline;
 use nzb_nntp::budget::{BudgetPermit, BudgetRegistry, BudgetTier, ServerBudget};
 use nzb_nntp::connection::{ConnectionState, NntpConnection};
@@ -639,6 +639,21 @@ pub enum ProgressUpdate {
         /// Filename declared by the yEnc header. This lets the queue layer
         /// recognize obfuscated PAR2 files before terminal completion.
         yenc_filename: Option<String>,
+        /// File offset the decoded bytes were written at. Kept with the job so
+        /// a resumed download knows which bytes are already taken.
+        write_offset: u64,
+        /// The segment was party to an overlap with another segment. The
+        /// conflict was resolved, but the job's files must be verified rather
+        /// than assumed good because every article arrived.
+        overlap: bool,
+    },
+    /// A completed article's bytes were discarded because another segment has
+    /// the better claim to that part of the file. The article is being fetched
+    /// again and gets a new terminal `ArticleComplete`/`ArticleFailed`.
+    ArticleDiscarded {
+        job_id: String,
+        file_id: String,
+        segment_number: u32,
     },
     /// An article could not be retrieved. `failure` carries the typed
     /// classification of *why* (NotFound, ServerDown, AuthFailed, …).
@@ -728,6 +743,9 @@ pub(crate) struct JobContext {
     pub progress_tx: mpsc::Sender<ProgressUpdate>,
     pub yenc_names: Arc<Mutex<HashMap<String, String>>>,
     pub nzb_filenames: HashMap<String, String>,
+    /// Each file's `(segment number, message id)` pairs, for fetching a
+    /// segment again after its first copy was discarded.
+    segment_ids: HashMap<String, Vec<(u32, String)>>,
     /// Articles that still need a definitive result (success or all-server
     /// failure). When this reaches zero, `JobFinished` is emitted.
     pub articles_remaining: AtomicUsize,
@@ -795,6 +813,18 @@ impl JobContext {
             progress_tx,
             yenc_names: Arc::new(Mutex::new(HashMap::new())),
             nzb_filenames,
+            segment_ids: job
+                .files
+                .iter()
+                .map(|file| {
+                    let ids = file
+                        .articles
+                        .iter()
+                        .map(|a| (a.segment_number, a.message_id.clone()))
+                        .collect();
+                    (file.id.clone(), ids)
+                })
+                .collect(),
             articles_remaining: AtomicUsize::new(total_articles),
             articles_failed: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
@@ -881,6 +911,87 @@ impl JobContext {
                 .active_started
                 .lock()
                 .map_or(Duration::ZERO, |at| at.elapsed())
+    }
+
+    /// Report a written article, after queueing any segment it displaced.
+    fn complete_article(
+        &self,
+        item: &WorkItem,
+        server: &ServerConfig,
+        result: &ProcessResult,
+        work_queue: &SharedWorkQueue,
+    ) {
+        self.refetch_displaced(item, &result.displaced, work_queue);
+        try_send_progress(
+            &self.progress_tx,
+            &item.job_id,
+            ProgressUpdate::ArticleComplete {
+                job_id: item.job_id.clone(),
+                file_id: item.file_id.clone(),
+                segment_number: item.segment_number,
+                decoded_bytes: result.decoded_bytes,
+                file_complete: result.file_complete,
+                server_id: Some(server.id.clone()),
+                yenc_filename: result.yenc_filename.clone(),
+                write_offset: result.write_offset,
+                overlap: self.assembler.segment_overlapped(
+                    &item.job_id,
+                    &item.file_id,
+                    item.segment_number,
+                ),
+            },
+        );
+    }
+
+    /// Fetch the segments whose bytes `item` displaced again.
+    ///
+    /// Every server may be asked, including the one that sent the misplaced
+    /// copy: that copy now loses to `item`'s bytes and fails over. The caller
+    /// must not have resolved `item` yet, so the job cannot finish in between.
+    fn refetch_displaced(&self, item: &WorkItem, displaced: &[u32], work_queue: &SharedWorkQueue) {
+        for &segment_number in displaced {
+            warn!(
+                job_id = %self.job_id,
+                file = %item.filename,
+                segment_number,
+                displaced_by = item.segment_number,
+                "Segment was written over another segment's bytes; fetching it again"
+            );
+            let message_id = self
+                .segment_ids
+                .get(&item.file_id)
+                .and_then(|ids| ids.iter().find(|(number, _)| *number == segment_number))
+                .map(|(_, id)| id.clone());
+            let Some(message_id) = message_id else {
+                // Displaced segments come from this job's own file, so this
+                // cannot happen; count the hole rather than hide it.
+                error!(job_id = %self.job_id, segment_number, "Displaced segment has no article");
+                self.articles_failed.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            try_send_progress(
+                &self.progress_tx,
+                &self.job_id,
+                ProgressUpdate::ArticleDiscarded {
+                    job_id: self.job_id.clone(),
+                    file_id: item.file_id.clone(),
+                    segment_number,
+                },
+            );
+            self.articles_remaining.fetch_add(1, Ordering::Relaxed);
+            work_queue.push_front(WorkItem {
+                job_id: self.job_id.clone(),
+                file_id: item.file_id.clone(),
+                filename: item.filename.clone(),
+                message_id,
+                segment_number,
+                tried_servers: Vec::new(),
+                provider_outcomes: HashMap::new(),
+                tries_on_current: 0,
+                outage_tries: 0,
+                confirm_rounds: 0,
+            });
+        }
     }
 
     /// Decrement articles_remaining. If it reaches zero, run deobfuscation
@@ -2702,19 +2813,7 @@ async fn run_worker_serial(
                     )
                     .await;
                 send_outcome(&ctx, &item, nzb_core::Outcome::Present);
-                try_send_progress(
-                    &ctx.progress_tx,
-                    &item.job_id,
-                    ProgressUpdate::ArticleComplete {
-                        job_id: item.job_id.clone(),
-                        file_id: item.file_id.clone(),
-                        segment_number: item.segment_number,
-                        decoded_bytes: process_result.decoded_bytes,
-                        file_complete: process_result.file_complete,
-                        server_id: Some(primary_server.id.clone()),
-                        yenc_filename: process_result.yenc_filename.clone(),
-                    },
-                );
+                ctx.complete_article(&item, primary_server, &process_result, &pool.work_queue);
                 ctx.resolve_one();
                 // Heartbeat: definitive forward progress.
                 last_progress.store(pool.elapsed_ms(), Ordering::Relaxed);
@@ -3111,18 +3210,11 @@ async fn run_worker_pipelined(
                                     )
                                     .await;
                                 send_outcome(&ctx, &item, nzb_core::Outcome::Present);
-                                try_send_progress(
-                                    &ctx.progress_tx,
-                                    &item.job_id,
-                                    ProgressUpdate::ArticleComplete {
-                                        job_id: item.job_id.clone(),
-                                        file_id: item.file_id.clone(),
-                                        segment_number: item.segment_number,
-                                        decoded_bytes: process_result.decoded_bytes,
-                                        file_complete: process_result.file_complete,
-                                        server_id: Some(primary_server.id.clone()),
-                                        yenc_filename: process_result.yenc_filename.clone(),
-                                    },
+                                ctx.complete_article(
+                                    &item,
+                                    primary_server,
+                                    &process_result,
+                                    &pool.work_queue,
                                 );
                                 ctx.resolve_one();
                                 // Heartbeat: definitive forward progress.
@@ -3890,6 +3982,8 @@ pub(crate) fn build_job_submission(
     let assembler = Arc::new(FileAssembler::new());
     let mut rejected_files: HashSet<&str> = HashSet::new();
     let mut rejected_articles: usize = 0;
+    // Downloaded segments whose recorded offsets contradict each other.
+    let mut disputed: HashMap<&str, Vec<u32>> = HashMap::new();
     for file in &job.files {
         let Some(output_path) = nzb_core::path::safe_join(&job.work_dir, &file.filename) else {
             error!(
@@ -3901,11 +3995,16 @@ pub(crate) fn build_job_submission(
             rejected_articles += file.articles.len();
             continue;
         };
-        let completed_segments: Vec<u32> = file
+        // Checkpoints written before offsets were recorded have no
+        // `data_begin`. Those segments count as written but claim no bytes.
+        let written_segments: Vec<WrittenSegment> = file
             .articles
             .iter()
             .filter(|article| article.downloaded)
-            .map(|article| article.segment_number)
+            .map(|article| WrittenSegment {
+                segment_number: article.segment_number,
+                range: article.data_begin.zip(article.data_size),
+            })
             .collect();
         // Register the declared segment numbers rather than assuming 1..=N:
         // an NZB may skip or repeat numbers.
@@ -3937,15 +4036,27 @@ pub(crate) fn build_job_submission(
             }
             None => all_sized.then_some(file.bytes),
         };
-        if let Err(e) = assembler.register_file_with_segment_numbers(
+        match assembler.register_file_with_written_segments(
             &job.id,
             &file.id,
             output_path,
             &segment_numbers,
-            &completed_segments,
+            &written_segments,
             declared_bytes,
         ) {
-            error!(file = %file.filename, "Failed to register file for assembly: {e}");
+            Ok(segments) if segments.is_empty() => {}
+            Ok(segments) => {
+                warn!(
+                    job_id = %job.id,
+                    file = %file.filename,
+                    ?segments,
+                    "Resumed segments overlap each other; fetching them again"
+                );
+                disputed.insert(file.id.as_str(), segments);
+            }
+            Err(e) => {
+                error!(file = %file.filename, "Failed to register file for assembly: {e}");
+            }
         }
     }
 
@@ -3974,16 +4085,29 @@ pub(crate) fn build_job_submission(
         .iter()
         .filter(|file| !rejected_files.contains(file.id.as_str()))
         .flat_map(|file| {
+            let disputed = disputed.get(file.id.as_str());
             file.articles
                 .iter()
-                .filter(|article| !article.downloaded && !is_previously_failed(article))
+                .filter(move |article| {
+                    if article.downloaded {
+                        disputed.is_some_and(|d| d.contains(&article.segment_number))
+                    } else {
+                        !is_previously_failed(article)
+                    }
+                })
                 .map(move |article| WorkItem {
                     job_id: job.id.clone(),
                     file_id: file.id.clone(),
                     filename: file.filename.clone(),
                     message_id: article.message_id.clone(),
                     segment_number: article.segment_number,
-                    tried_servers: article.tried_servers.clone(),
+                    // A downloaded article is only here to be fetched again
+                    // from scratch; no server is ruled out for it.
+                    tried_servers: if article.downloaded {
+                        Vec::new()
+                    } else {
+                        article.tried_servers.clone()
+                    },
                     provider_outcomes: HashMap::new(),
                     tries_on_current: 0,
                     outage_tries: 0,
@@ -4148,6 +4272,9 @@ struct ProcessResult {
     /// File offset the decoded bytes were written at.
     write_offset: u64,
     file_complete: bool,
+    /// Segments whose earlier write this one discarded; see
+    /// [`FileAssembler::place_article`].
+    displaced: Vec<u32>,
     yenc_filename: Option<String>,
     decode_us: u64,
     assemble_us: u64,
@@ -4494,19 +4621,25 @@ fn decode_and_assemble_into(
     let yenc_filename = decoded.filename;
 
     let assemble_start = Instant::now();
-    let file_complete = assembler
-        .assemble_article(
+    let placement = assembler
+        .place_article(
             &item.job_id,
             &item.file_id,
             item.segment_number,
             data_begin,
             decoded_buf,
         )
-        .map_err(|e| {
-            ArticleError::AssemblyError(format!(
+        .map_err(|e| match e {
+            // The offset comes from this server's copy, so another server may
+            // have a good one. Not an assembly failure, which would be final.
+            AssemblerError::SegmentOverlap { .. } => ArticleError::DecodeError(format!(
+                "Corrupt yEnc article for {} seg {}: {e}",
+                item.filename, item.segment_number
+            )),
+            _ => ArticleError::AssemblyError(format!(
                 "Assembly failed for {} seg {}: {e}",
                 item.filename, item.segment_number
-            ))
+            )),
         })?;
     let assemble_us = assemble_start.elapsed().as_micros();
 
@@ -4523,7 +4656,8 @@ fn decode_and_assemble_into(
     Ok(ProcessResult {
         decoded_bytes: decoded_len,
         write_offset: data_begin,
-        file_complete,
+        file_complete: placement.file_complete,
+        displaced: placement.displaced,
         yenc_filename,
         decode_us: decode_us as u64,
         assemble_us: assemble_us as u64,
@@ -5018,6 +5152,138 @@ mod tests {
         let (ctx, items) = build_job_submission(&job, tx, &["srv1".into(), "srv2".into()]);
         assert_eq!(items.len(), 2);
         assert_eq!(ctx.articles_failed.load(Ordering::Relaxed), 0);
+    }
+
+    /// A two-segment job file, 4 bytes per segment.
+    fn two_segment_job(root: &std::path::Path) -> NzbJob {
+        let mut job = gap_nzb_job(root);
+        let articles = [("s1@test", 1), ("s2@test", 2)].map(|(id, number)| nzb_nntp::Article {
+            message_id: id.into(),
+            segment_number: number,
+            bytes: 4,
+            downloaded: false,
+            data_begin: None,
+            data_size: None,
+            crc32: None,
+            tried_servers: Vec::new(),
+            tries: 0,
+        });
+        job.files[0].articles = articles.into();
+        job.files[0].bytes = 8;
+        job
+    }
+
+    fn segment(body: &[u8], number: u32, begin: u64) -> Vec<u8> {
+        yenc_simd::encode_article(body, "out.bin", number, 2, begin, 8).0
+    }
+
+    #[test]
+    fn overlapping_segment_is_a_decode_error_and_writes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("out.bin");
+        let assembler = FileAssembler::new();
+        assembler
+            .register_file_with_segment_numbers("j1", "f1", path.clone(), &[1, 2], &[], Some(8))
+            .unwrap();
+        let decode = |number, raw: Vec<u8>| {
+            decode_and_assemble(&decode_test_item("j1", number), &raw, &assembler, None)
+        };
+        decode(1, segment(b"AAAA", 1, 0)).unwrap();
+        // A DecodeError fails over to the next server; an AssemblyError does not.
+        let result = decode(2, segment(b"BBBB", 2, 0));
+        assert!(
+            matches!(result, Err(ArticleError::DecodeError(_))),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"AAAA");
+        assert_eq!(assembler.get_file_progress("j1", "f1"), (1, 2));
+    }
+
+    #[test]
+    fn displaced_segment_is_queued_again_before_the_job_can_finish() {
+        let temp = tempfile::tempdir().unwrap();
+        let job = two_segment_job(temp.path());
+        let (tx, mut rx) = mpsc::channel(8);
+        let (ctx, items) = build_job_submission(&job, tx, &["srv1".into()]);
+        let queue = SharedWorkQueue::new();
+        let run = |item: &WorkItem, raw: Vec<u8>| {
+            decode_and_assemble(item, &raw, &ctx.assembler, None).unwrap()
+        };
+        // Segment 2 lands on segment 1's bytes first.
+        let bad = run(&items[1], segment(b"BBBB", 2, 0));
+        ctx.complete_article(&items[1], &server("srv1", 0), &bad, &queue);
+        ctx.resolve_one();
+        let good = run(&items[0], segment(b"AAAA", 1, 0));
+        assert_eq!(good.displaced, vec![2]);
+        ctx.complete_article(&items[0], &server("srv1", 0), &good, &queue);
+        ctx.resolve_one();
+
+        assert_eq!(ctx.articles_remaining.load(Ordering::Relaxed), 1);
+        let again = queue.pop_workable("srv1", &[]).unwrap();
+        assert_eq!(
+            (again.message_id.as_str(), again.segment_number),
+            ("s2@test", 2)
+        );
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(matches!(
+            events.as_slice(),
+            [
+                ProgressUpdate::ArticleComplete {
+                    segment_number: 2,
+                    ..
+                },
+                ProgressUpdate::ArticleDiscarded {
+                    segment_number: 2,
+                    ..
+                },
+                ProgressUpdate::ArticleComplete {
+                    segment_number: 1,
+                    write_offset: 0,
+                    overlap: true,
+                    ..
+                },
+            ]
+        ));
+    }
+
+    #[test]
+    fn resumed_offsets_are_claimed_and_contradictions_refetched() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = two_segment_job(temp.path());
+        let file = &mut job.files[0];
+        file.articles[0].downloaded = true;
+        file.articles[0].data_begin = Some(0);
+        file.articles[0].data_size = Some(4);
+        let (tx, _rx) = mpsc::channel(4);
+        let (ctx, items) = build_job_submission(&job, tx.clone(), &["srv1".into()]);
+        assert_eq!(items.len(), 1);
+        let result = decode_and_assemble(&items[0], &segment(b"BBBB", 2, 0), &ctx.assembler, None);
+        assert!(
+            matches!(result, Err(ArticleError::DecodeError(_))),
+            "{result:?}"
+        );
+
+        // Both segments claim the same bytes: neither can be trusted.
+        let file = &mut job.files[0];
+        file.articles[1] = nzb_nntp::Article {
+            message_id: "s2@test".into(),
+            segment_number: 2,
+            tried_servers: vec!["srv1".into()],
+            ..file.articles[0].clone()
+        };
+        let (_ctx, items) = build_job_submission(&job, tx.clone(), &["srv1".into()]);
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item.tried_servers.is_empty()));
+
+        // A checkpoint without offsets resumes as before.
+        for article in &mut job.files[0].articles {
+            article.data_begin = None;
+        }
+        let (_ctx, items) = build_job_submission(&job, tx, &["srv1".into()]);
+        assert!(items.is_empty());
     }
 
     fn decode_test_item(job_id: &str, segment_number: u32) -> WorkItem {

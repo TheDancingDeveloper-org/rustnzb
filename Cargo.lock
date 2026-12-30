@@ -1821,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "nzb-decode"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "crc32fast",
  "md-5 0.11.0",
@@ -1844,7 +1844,7 @@ dependencies = [
 
 [[package]]
 name = "nzb-dispatch"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "nzb-postproc"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "anyhow",
  "crc32fast",

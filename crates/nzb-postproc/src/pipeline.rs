@@ -1,7 +1,8 @@
 //! Post-processing pipeline orchestrator.
 //!
 //! Stages:
-//! - **Verify** — native PAR2 verification (skipped when articles_failed == 0)
+//! - **Verify** — native PAR2 verification (skipped when articles_failed == 0,
+//!   unless the download asks for it with `verify_required`)
 //! - **Repair** — native PAR2 repair when files are damaged
 //! - **Extract** — unpack RAR, 7z, ZIP archives
 //! - **Cleanup** — remove archive/par2 files
@@ -335,6 +336,11 @@ pub struct PostProcConfig {
     /// When > 0, `par2 repair` is run directly (which verifies + repairs
     /// in a single pass), avoiding the redundant verify-then-repair double-scan.
     pub articles_failed: usize,
+    /// Verify against PAR2 even when no article failed. Set when the download
+    /// cannot vouch for where every byte went: segments overlapped, or a
+    /// resumed job has no record of its earlier writes. Each article's CRC
+    /// says nothing about the offset it was written at.
+    pub verify_required: bool,
     /// Failed articles belonging to source/content files. PAR2 volume
     /// failures do not make an otherwise intact archive unextractable.
     pub content_articles_failed: usize,
@@ -369,6 +375,7 @@ impl Default for PostProcConfig {
             delete_archives: true,
             output_dir: None,
             articles_failed: 0,
+            verify_required: false,
             content_articles_failed: 0,
             skip_extract: false,
             password: None,
@@ -638,7 +645,8 @@ async fn run_par2_stage(
     // If files are damaged → attempt native repair.
     //
     // When articles_failed == 0 the files are known-good from CRC checks
-    // during yEnc decode, so we skip the expensive MD5 verification pass.
+    // during yEnc decode, so we skip the expensive MD5 verification pass,
+    // unless the download could not prove the bytes were placed correctly.
     // Obfuscated posts may carry PAR2 files with no `.par2` extension
     // (rustnzb#368); name them by content so the set is found below.
     let labelled = label_unnamed_par2_files(job_dir);
@@ -717,7 +725,7 @@ async fn run_par2_stage(
                 }
                 stages.push(repair_result);
             }
-        } else if config.articles_failed == 0 {
+        } else if config.articles_failed == 0 && !config.verify_required {
             // Files are known-good from CRC checks during yEnc decode, so the
             // expensive MD5 verification pass is skipped.
             //

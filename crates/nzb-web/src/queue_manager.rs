@@ -1131,6 +1131,35 @@ fn apply_checkpoint(job: &mut NzbJob, checkpoint: &JobCheckpoint) {
     }
 }
 
+/// Whether a job's files must be verified even though no article failed,
+/// because its records do not prove every segment landed in its own place.
+///
+/// A downloaded article is unproven when its offset was never recorded (it
+/// was written before checkpoints kept offsets) or when it needed another
+/// attempt, which is how an overlap with another segment is recorded. `stored`
+/// stands in for a job resumed into post-processing, whose articles are not
+/// loaded; with no article records at all, nothing is proven.
+fn placement_unproven(job: &NzbJob, stored: Option<&JobCheckpoint>) -> bool {
+    let unproven = |downloaded: bool, data_begin: Option<u64>, tries: u32| {
+        downloaded && (data_begin.is_none() || tries > 0)
+    };
+    if !job.files.is_empty() {
+        return job
+            .files
+            .iter()
+            .flat_map(|file| &file.articles)
+            .any(|a| unproven(a.downloaded, a.data_begin, a.tries));
+    }
+    stored.is_none_or(|checkpoint| {
+        checkpoint.articles.is_empty()
+            || checkpoint
+                .articles
+                .values()
+                .flatten()
+                .any(|a| unproven(a.downloaded, a.data_begin, a.tries))
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Speed tracker (simple rolling window)
 // ---------------------------------------------------------------------------
@@ -3870,6 +3899,8 @@ impl QueueManager {
                     file_complete,
                     server_id,
                     yenc_filename,
+                    write_offset,
+                    overlap,
                     ..
                 } => {
                     let encrypted_action = *self.encrypted_action.lock();
@@ -3978,6 +4009,13 @@ impl QueueManager {
                                         if article.segment_number == segment_number {
                                             article.downloaded = true;
                                             article.data_size = Some(decoded_bytes);
+                                            article.data_begin = Some(write_offset);
+                                            if overlap {
+                                                // Persisted with the article, so
+                                                // a restart still verifies the
+                                                // job; see `placement_unproven`.
+                                                article.tries = article.tries.saturating_add(1);
+                                            }
                                         }
                                     }
                                     if file_complete && !file.assembled {
@@ -4083,6 +4121,36 @@ impl QueueManager {
                     }
                     if self.auto_sort_remaining_pct() {
                         self.sort_by_remaining_percentage(true);
+                    }
+                }
+                ProgressUpdate::ArticleDiscarded {
+                    file_id,
+                    segment_number,
+                    ..
+                } => {
+                    // Undo the article's completion: it is being fetched
+                    // again and will be counted when that resolves.
+                    let mut jobs = self.jobs.lock();
+                    if let Some(state) = jobs.get_mut(&job_id)
+                        && let Some(file) =
+                            state.job.files.iter_mut().find(|file| file.id == file_id)
+                    {
+                        let mut discarded = None;
+                        for article in &mut file.articles {
+                            if article.segment_number == segment_number && article.downloaded {
+                                discarded = article.data_size;
+                                article.downloaded = false;
+                                article.data_begin = None;
+                                article.data_size = None;
+                            }
+                        }
+                        if let Some(bytes) = discarded {
+                            file.bytes_downloaded = file.bytes_downloaded.saturating_sub(bytes);
+                            state.job.downloaded_bytes =
+                                state.job.downloaded_bytes.saturating_sub(bytes);
+                            state.job.articles_downloaded =
+                                state.job.articles_downloaded.saturating_sub(1);
+                        }
                     }
                 }
                 ProgressUpdate::ArticleFailed {
@@ -4486,6 +4554,24 @@ impl QueueManager {
         // post-processing job before taking any stage-specific resource.
         let _pipeline_permit = self.postproc_resources.acquire_pipeline().await;
 
+        // A job resumed into post-processing has no articles in memory. Read
+        // its stored records before the first persist below replaces them.
+        let articles_loaded = self
+            .jobs
+            .lock()
+            .get(job_id)
+            .is_some_and(|state| !state.job.files.is_empty());
+        let stored: Option<JobCheckpoint> = if articles_loaded {
+            None
+        } else {
+            self.db
+                .lock()
+                .queue_load_job_data(job_id)
+                .ok()
+                .flatten()
+                .and_then(|data| serde_json::from_slice(&data).ok())
+        };
+
         // Extract info needed for post-processing and take the direct unpacker.
         let (
             work_dir,
@@ -4498,6 +4584,7 @@ impl QueueManager {
             delete_archives,
             slice_map,
             repair_fold,
+            verify_required,
         ) = {
             let mut jobs = self.jobs.lock();
             let Some(state) = jobs.get_mut(job_id) else {
@@ -4538,6 +4625,7 @@ impl QueueManager {
                 state.job.delete_archives.unwrap_or(true),
                 state.job.slice_map.clone(),
                 state.repair_fold.take(),
+                placement_unproven(&state.job, stored.as_ref()),
             )
         };
         // Record the reserved folder so a restart resumes into it.
@@ -4640,6 +4728,7 @@ impl QueueManager {
                 delete_archives,
                 output_dir: Some(output_dir.clone()),
                 articles_failed,
+                verify_required,
                 content_articles_failed,
                 skip_extract: direct_unpack_success,
                 password: password.clone(),
@@ -11271,6 +11360,8 @@ mod global_pause_tests {
                 file_complete: false,
                 server_id: None,
                 yenc_filename: None,
+                write_offset: 0,
+                overlap: false,
             })
             .unwrap();
 
@@ -11290,6 +11381,7 @@ mod global_pause_tests {
             Some(&vec![1]),
             "the queued ArticleComplete must be drained into the checkpoint"
         );
+        assert_eq!(checkpoint.articles[&filename][0].data_begin, Some(0));
         assert_eq!(checkpoint.articles_downloaded, 1);
         assert_eq!(checkpoint.downloaded_bytes, 5);
         drop(progress_tx);

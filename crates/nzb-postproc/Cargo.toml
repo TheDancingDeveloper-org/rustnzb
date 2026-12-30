@@ -1,6 +1,6 @@
 [package]
 name = "nzb-postproc"
-version = "0.2.12"
+version = "0.2.13"
 edition = "2024"
 rust-version.workspace = true
 description = "Post-processing pipeline: PAR2 verify/repair, archive extraction"
@@ -14,7 +14,7 @@ groups-db = ["nzb-core/groups-db"]
 
 [dependencies]
 nzb-core = { version = "0.2.24", path = "../nzb-core" }
-nzb-decode = { version = "0.1.9", path = "../nzb-decode" }
+nzb-decode = { version = "0.1.10", path = "../nzb-decode" }
 tokio = { version = "1", features = ["rt", "sync", "process", "io-util"] }
 tracing = "0.1"
 opentelemetry.workspace = true

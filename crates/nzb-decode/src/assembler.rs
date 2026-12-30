@@ -5,8 +5,12 @@
 //! threads can write to the same file at different offsets without
 //! serialization. File handles are opened once at registration and
 //! reused for all segments.
+//!
+//! The offset of a write comes from the article itself, so every write first
+//! claims its byte range. A range that overlaps another segment's claim is
+//! refused before any byte is written ([`AssemblerError::SegmentOverlap`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 #[cfg(unix)]
@@ -19,9 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use parking_lot::RwLock;
-#[cfg(any(test, feature = "test-support"))]
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use thiserror::Error;
 use tracing::{debug, info};
 
@@ -48,6 +50,41 @@ pub enum AssemblerError {
         end: u64,
         declared: u64,
     },
+    /// The write would land on bytes another segment has claimed. Nothing was
+    /// written. The two articles cannot both be placed correctly, and which
+    /// one is wrong is not known from this error alone.
+    #[error(
+        "Segment {segment} writes bytes {begin}..{end}, overlapping bytes {other_begin}..{other_end} of segment {other}"
+    )]
+    SegmentOverlap {
+        segment: u32,
+        begin: u64,
+        end: u64,
+        other: u32,
+        other_begin: u64,
+        other_end: u64,
+    },
+}
+
+/// A segment written before a resume, with where its bytes went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrittenSegment {
+    pub segment_number: u32,
+    /// `(offset, length)` of the decoded bytes, or `None` when the record of
+    /// the earlier download did not keep it. Such a segment counts as written
+    /// but cannot be checked for overlap.
+    pub range: Option<(u64, u64)>,
+}
+
+/// The result of [`FileAssembler::place_article`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    /// The write completed the file.
+    pub file_complete: bool,
+    /// Segments whose earlier write was discarded because this article has the
+    /// better claim to the bytes. They are missing again and must be fetched
+    /// again.
+    pub displaced: Vec<u32>,
 }
 
 pub type AssemblerResult<T> = std::result::Result<T, AssemblerError>;
@@ -122,8 +159,71 @@ struct FileRegistration<'a> {
     output_path: PathBuf,
     segment_numbers: Option<Vec<u32>>,
     total_segments: u32,
-    completed_segments: &'a [u32],
+    written_segments: &'a [WrittenSegment],
     declared_bytes: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// Byte-range claims
+// ---------------------------------------------------------------------------
+
+/// How often one segment's write may be discarded in favour of another's. A
+/// backstop against articles that keep displacing each other; a segment that
+/// reaches it keeps its place and the conflict is reported instead.
+const MAX_DISPLACEMENTS: u8 = 4;
+
+/// The byte range one segment occupies, or is about to.
+#[derive(Debug, Clone, Copy)]
+struct Claim {
+    begin: u64,
+    end: u64,
+    /// Writes into the range still in flight. More than one only when the same
+    /// segment is written twice at once.
+    writers: u32,
+    /// A write into the range has finished.
+    written: bool,
+}
+
+/// The claimed byte ranges of one file, by segment index. Ranges of different
+/// segments never overlap.
+#[derive(Debug, Default)]
+struct Claims {
+    by_segment: HashMap<usize, Claim>,
+    by_begin: BTreeMap<u64, usize>,
+    displacements: HashMap<usize, u8>,
+    /// Segments that were ever party to an overlap.
+    overlapped: HashSet<usize>,
+}
+
+impl Claims {
+    fn insert(&mut self, index: usize, claim: Claim) {
+        self.by_begin.insert(claim.begin, index);
+        self.by_segment.insert(index, claim);
+    }
+
+    fn remove(&mut self, index: usize) {
+        if let Some(claim) = self.by_segment.remove(&index) {
+            self.by_begin.remove(&claim.begin);
+        }
+    }
+
+    /// The claims overlapping `begin..end`. Claims are disjoint, so walking
+    /// back from `end` can stop at the first one that ends before `begin`.
+    fn overlapping(&self, begin: u64, end: u64) -> Vec<(usize, Claim)> {
+        self.by_begin
+            .range(..end)
+            .rev()
+            .map(|(_, index)| (*index, self.by_segment[index]))
+            .take_while(|(_, claim)| claim.end > begin)
+            .collect()
+    }
+}
+
+/// How far `begin` is from where segment `number` belongs when every part is
+/// `part_len` bytes long. yEnc parts are equally long except the last, so this
+/// is 0 for a correctly placed segment of an ordinary post.
+fn misplacement(number: u32, begin: u64, part_len: u64) -> u64 {
+    begin.abs_diff(u64::from(number.saturating_sub(1)).saturating_mul(part_len))
 }
 
 // ---------------------------------------------------------------------------
@@ -160,17 +260,25 @@ struct FileState {
     written: Vec<std::sync::atomic::AtomicU8>,
     /// How many segments have been written so far.
     written_count: AtomicU32,
+    /// Who owns which bytes. Held only to take or settle a claim, never
+    /// across a write.
+    claims: Mutex<Claims>,
+    /// Signalled when a claim has no write in flight any more.
+    claim_settled: Condvar,
 }
 
 impl FileState {
+    /// Build the state, seeding `written_segments`. Also returns the seeded
+    /// segments whose recorded ranges overlap each other: none of them can be
+    /// trusted, so they start out missing.
     fn new(
         output_path: PathBuf,
         file: File,
         segment_numbers: Option<Vec<u32>>,
         total_segments: u32,
-        completed_segments: &[u32],
+        written_segments: &[WrittenSegment],
         declared_bytes: Option<u64>,
-    ) -> Self {
+    ) -> (Self, Vec<u32>) {
         let written: Vec<std::sync::atomic::AtomicU8> = (0..total_segments)
             .map(|_| std::sync::atomic::AtomicU8::new(0))
             .collect();
@@ -182,17 +290,73 @@ impl FileState {
             declared_bytes,
             written,
             written_count: AtomicU32::new(0),
+            claims: Mutex::new(Claims::default()),
+            claim_settled: Condvar::new(),
         };
-        for &segment_number in completed_segments {
-            let Some(idx) = state.index_of(segment_number) else {
+        let disputed = state.seed(written_segments);
+        (state, disputed)
+    }
+
+    /// Mark segments written before a resume and claim their ranges.
+    fn seed(&self, written_segments: &[WrittenSegment]) -> Vec<u32> {
+        let mut disputed: HashSet<usize> = HashSet::new();
+        let mut seeded: HashMap<usize, Option<(u64, u64)>> = HashMap::new();
+        for segment in written_segments {
+            let Some(idx) = self.index_of(segment.segment_number) else {
                 continue;
             };
-            let prev = state.written[idx].swap(1, Ordering::Relaxed);
-            if prev == 0 {
-                state.written_count.fetch_add(1, Ordering::Relaxed);
+            let range = segment
+                .range
+                .filter(|(_, len)| *len > 0)
+                .and_then(|(begin, len)| Some((begin, begin.checked_add(len)?)));
+            let known = seeded.entry(idx).or_insert(range);
+            match (*known, range) {
+                (None, Some(_)) => *known = range,
+                (Some(a), Some(b)) if a != b => {
+                    disputed.insert(idx);
+                }
+                _ => {}
             }
         }
-        state
+        let mut ranges: Vec<(u64, u64, usize)> = seeded
+            .iter()
+            .filter_map(|(idx, range)| range.map(|(begin, end)| (begin, end, *idx)))
+            .collect();
+        ranges.sort_unstable();
+        let mut furthest: Option<(u64, usize)> = None;
+        for &(begin, end, idx) in &ranges {
+            if let Some((reach, holder)) = furthest
+                && begin < reach
+            {
+                disputed.insert(idx);
+                disputed.insert(holder);
+            }
+            if furthest.is_none_or(|(reach, _)| end > reach) {
+                furthest = Some((end, idx));
+            }
+        }
+        let mut claims = self.claims.lock();
+        for (idx, range) in seeded {
+            if disputed.contains(&idx) {
+                continue;
+            }
+            self.set_written(idx);
+            if let Some((begin, end)) = range {
+                claims.insert(
+                    idx,
+                    Claim {
+                        begin,
+                        end,
+                        writers: 0,
+                        written: true,
+                    },
+                );
+            }
+        }
+        let mut numbers: Vec<u32> = disputed.iter().map(|&idx| self.number_of(idx)).collect();
+        numbers.sort_unstable();
+        claims.overlapped = disputed;
+        numbers
     }
 
     /// Position of `segment_number` in the expected set, or `None` if the
@@ -203,6 +367,118 @@ impl FileState {
                 .then(|| (segment_number - 1) as usize),
             Some(numbers) => numbers.binary_search(&segment_number).ok(),
         }
+    }
+
+    /// The segment number at position `index` of the expected set.
+    fn number_of(&self, index: usize) -> u32 {
+        match &self.segment_numbers {
+            None => (index + 1) as u32,
+            Some(numbers) => numbers[index],
+        }
+    }
+
+    /// Claim `begin..end` for the segment at `index`, before writing it.
+    ///
+    /// The check and the claim happen under one lock, so of two overlapping
+    /// writes only one can ever proceed. The same segment may claim the same
+    /// range again: NZBs can list a segment twice, and a fetch that timed out
+    /// may be retried while its write is still running.
+    ///
+    /// With `displace`, a claim that is further from its segment's expected
+    /// position than this one is discarded instead of winning by having come
+    /// first. The discarded segments are returned and are missing again.
+    fn claim(
+        &self,
+        index: usize,
+        begin: u64,
+        end: u64,
+        displace: bool,
+    ) -> AssemblerResult<Vec<u32>> {
+        let segment = self.number_of(index);
+        let refused = |other: usize, claim: Claim| AssemblerError::SegmentOverlap {
+            segment,
+            begin,
+            end,
+            other: self.number_of(other),
+            other_begin: claim.begin,
+            other_end: claim.end,
+        };
+        let mut claims = self.claims.lock();
+        loop {
+            if let Some(own) = claims.by_segment.get_mut(&index) {
+                if (own.begin, own.end) == (begin, end) {
+                    own.writers += 1;
+                    return Ok(Vec::new());
+                }
+                let own = *own;
+                claims.overlapped.insert(index);
+                return Err(refused(index, own));
+            }
+            let conflicts = claims.overlapping(begin, end);
+            if !conflicts.is_empty() {
+                claims.overlapped.insert(index);
+                claims.overlapped.extend(conflicts.iter().map(|(i, _)| *i));
+                // The first claim this one does not beat.
+                let holds = conflicts.iter().find(|(other, claim)| {
+                    let part_len = (end - begin).max(claim.end - claim.begin);
+                    let misplaced = misplacement(segment, begin, part_len);
+                    let other_misplaced =
+                        misplacement(self.number_of(*other), claim.begin, part_len);
+                    !displace
+                        || misplaced >= other_misplaced
+                        || claims
+                            .displacements
+                            .get(other)
+                            .is_some_and(|n| *n >= MAX_DISPLACEMENTS)
+                });
+                if let Some(&(other, claim)) = holds {
+                    return Err(refused(other, claim));
+                }
+                if conflicts.iter().any(|(_, claim)| claim.writers > 0) {
+                    // Let the write finish, or it could land on top of ours.
+                    // The waiter holds no claim, so writers never wait on it.
+                    self.claim_settled.wait(&mut claims);
+                    continue;
+                }
+            }
+            for (other, _) in &conflicts {
+                claims.remove(*other);
+                *claims.displacements.entry(*other).or_default() += 1;
+                if self.written[*other].swap(0, Ordering::AcqRel) == 1 {
+                    self.written_count.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            claims.insert(
+                index,
+                Claim {
+                    begin,
+                    end,
+                    writers: 1,
+                    written: false,
+                },
+            );
+            return Ok(conflicts.iter().map(|(i, _)| self.number_of(*i)).collect());
+        }
+    }
+
+    /// Settle a claim once its write returned. A failed first write releases
+    /// the range. Returns `true` if the file just became complete.
+    fn settle(&self, index: usize, ok: bool) -> bool {
+        let mut claims = self.claims.lock();
+        let Some(claim) = claims.by_segment.get_mut(&index) else {
+            return false;
+        };
+        claim.writers -= 1;
+        claim.written |= ok;
+        let idle = claim.writers == 0;
+        if idle && !claim.written {
+            claims.remove(index);
+        }
+        let complete = ok && self.set_written(index);
+        if idle {
+            self.claim_settled.notify_all();
+        }
+        complete
     }
 
     fn is_complete(&self) -> bool {
@@ -217,17 +493,12 @@ impl FileState {
         )
     }
 
-    /// Mark a segment as written. Returns `true` if the file just became complete.
-    fn mark_written(&self, segment_number: u32) -> bool {
-        if let Some(idx) = self.index_of(segment_number) {
-            // CAS: only increment counter if this is the first time marking this segment
-            let prev = self.written[idx].swap(1, Ordering::AcqRel);
-            if prev == 0 {
-                let written = self.written_count.fetch_add(1, Ordering::AcqRel) + 1;
-                return written == self.total_segments;
-            }
-        }
-        false
+    /// Flag the segment at `index` as written. Returns `true` if the file just
+    /// became complete.
+    fn set_written(&self, index: usize) -> bool {
+        // Only increment the counter the first time this segment is marked.
+        self.written[index].swap(1, Ordering::AcqRel) == 0
+            && self.written_count.fetch_add(1, Ordering::AcqRel) + 1 == self.total_segments
     }
 
     /// Return a list of missing segment numbers (1-based).
@@ -236,10 +507,7 @@ impl FileState {
             .iter()
             .enumerate()
             .filter(|(_, w)| w.load(Ordering::Relaxed) == 0)
-            .map(|(i, _)| match &self.segment_numbers {
-                None => (i + 1) as u32,
-                Some(numbers) => numbers[i],
-            })
+            .map(|(i, _)| self.number_of(i))
             .collect()
     }
 }
@@ -254,6 +522,33 @@ struct FileKey {
     file_id: String,
 }
 
+/// Completed segments whose byte ranges are not known.
+fn without_ranges(segments: &[u32]) -> Vec<WrittenSegment> {
+    segments
+        .iter()
+        .map(|&segment_number| WrittenSegment {
+            segment_number,
+            range: None,
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn write_all_at(file: &File, data: &[u8], offset: u64) -> io::Result<()> {
+    file.write_all_at(data, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &File, data: &[u8], mut offset: u64) -> io::Result<()> {
+    let mut remaining = data;
+    while !remaining.is_empty() {
+        let n = file.seek_write(remaining, offset)?;
+        offset += n as u64;
+        remaining = &remaining[n..];
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // FileAssembler
 // ---------------------------------------------------------------------------
@@ -262,7 +557,7 @@ struct FileKey {
 ///
 /// Thread-safe: multiple NNTP connections can call `assemble_article`
 /// concurrently. Uses `pwrite` (write_at) for lock-free writes at
-/// arbitrary offsets — no per-file mutex needed.
+/// arbitrary offsets. A per-file mutex guards only the byte-range claims.
 pub struct FileAssembler {
     /// Per-file state, behind a RwLock for safe concurrent registration and lookup.
     files: RwLock<HashMap<FileKey, FileState>>,
@@ -330,9 +625,10 @@ impl FileAssembler {
             output_path,
             segment_numbers: None,
             total_segments,
-            completed_segments,
+            written_segments: &without_ranges(completed_segments),
             declared_bytes: None,
         })
+        .map(drop)
     }
 
     /// Register a file whose expected segments are exactly `segment_numbers`.
@@ -343,6 +639,10 @@ impl FileAssembler {
     /// [`AssemblerError::SegmentOutOfRange`]. `completed_segments` seeds
     /// segments already written before a resume. `declared_bytes` is the
     /// file size from the NZB and bounds every write.
+    ///
+    /// The completed segments' byte ranges are taken as unknown; use
+    /// [`register_file_with_written_segments`](Self::register_file_with_written_segments)
+    /// when they are recorded, so later writes are checked against them.
     pub fn register_file_with_segment_numbers(
         &self,
         job_id: &str,
@@ -352,6 +652,32 @@ impl FileAssembler {
         completed_segments: &[u32],
         declared_bytes: Option<u64>,
     ) -> AssemblerResult<()> {
+        self.register_file_with_written_segments(
+            job_id,
+            file_id,
+            output_path,
+            segment_numbers,
+            &without_ranges(completed_segments),
+            declared_bytes,
+        )
+        .map(drop)
+    }
+
+    /// Like [`register_file_with_segment_numbers`](Self::register_file_with_segment_numbers),
+    /// with the byte range of each segment written before a resume. Those
+    /// ranges are claimed, so a later segment cannot overwrite them.
+    ///
+    /// Returns the written segments whose recorded ranges overlap each other.
+    /// They are not counted as written and must be fetched again.
+    pub fn register_file_with_written_segments(
+        &self,
+        job_id: &str,
+        file_id: &str,
+        output_path: PathBuf,
+        segment_numbers: &[u32],
+        written_segments: &[WrittenSegment],
+        declared_bytes: Option<u64>,
+    ) -> AssemblerResult<Vec<u32>> {
         let mut numbers: Vec<u32> = segment_numbers
             .iter()
             .copied()
@@ -367,19 +693,19 @@ impl FileAssembler {
             output_path,
             segment_numbers: (!contiguous).then_some(numbers),
             total_segments,
-            completed_segments,
+            written_segments,
             declared_bytes,
         })
     }
 
-    fn register_inner(&self, reg: FileRegistration<'_>) -> AssemblerResult<()> {
+    fn register_inner(&self, reg: FileRegistration<'_>) -> AssemblerResult<Vec<u32>> {
         let FileRegistration {
             job_id,
             file_id,
             output_path,
             segment_numbers,
             total_segments,
-            completed_segments,
+            written_segments,
             declared_bytes,
         } = reg;
         // Ensure parent directory exists.
@@ -399,19 +725,30 @@ impl FileAssembler {
             file_id: file_id.to_string(),
         };
 
-        let mut files = self.files.write();
-        files.insert(
-            key,
-            FileState::new(
-                output_path,
-                file,
-                segment_numbers,
-                total_segments,
-                completed_segments,
-                declared_bytes,
-            ),
+        let (state, disputed) = FileState::new(
+            output_path,
+            file,
+            segment_numbers,
+            total_segments,
+            written_segments,
+            declared_bytes,
         );
-        Ok(())
+        self.files.write().insert(key, state);
+        Ok(disputed)
+    }
+
+    /// Whether `segment_number` was ever party to an overlap: refused,
+    /// displaced, displacing, or the one that held its ground.
+    pub fn segment_overlapped(&self, job_id: &str, file_id: &str, segment_number: u32) -> bool {
+        let key = FileKey {
+            job_id: job_id.to_string(),
+            file_id: file_id.to_string(),
+        };
+        self.files.read().get(&key).is_some_and(|state| {
+            state
+                .index_of(segment_number)
+                .is_some_and(|index| state.claims.lock().overlapped.contains(&index))
+        })
     }
 
     /// The file size declared by the NZB at registration, if one was given.
@@ -446,6 +783,9 @@ impl FileAssembler {
     /// threads can write to different offsets of the same file simultaneously
     /// without any mutex. The kernel handles synchronization.
     ///
+    /// A write that would overlap another segment's bytes is refused with
+    /// [`AssemblerError::SegmentOverlap`] before anything is written.
+    ///
     /// Returns `true` if the file is now complete (all segments written).
     pub fn assemble_article(
         &self,
@@ -455,6 +795,38 @@ impl FileAssembler {
         data_begin: u64,
         data: &[u8],
     ) -> AssemblerResult<bool> {
+        self.write_article(job_id, file_id, segment_number, data_begin, data, false)
+            .map(|placement| placement.file_complete)
+    }
+
+    /// Like [`assemble_article`](Self::assemble_article), but arrival order
+    /// does not decide an overlap.
+    ///
+    /// The first writer may be the misplaced one. When the overlapped segments
+    /// are all further from their expected position than this one, their
+    /// writes are discarded and returned in [`Placement::displaced`]; the
+    /// caller must fetch them again. Otherwise this article is refused with
+    /// [`AssemblerError::SegmentOverlap`].
+    pub fn place_article(
+        &self,
+        job_id: &str,
+        file_id: &str,
+        segment_number: u32,
+        data_begin: u64,
+        data: &[u8],
+    ) -> AssemblerResult<Placement> {
+        self.write_article(job_id, file_id, segment_number, data_begin, data, true)
+    }
+
+    fn write_article(
+        &self,
+        job_id: &str,
+        file_id: &str,
+        segment_number: u32,
+        data_begin: u64,
+        data: &[u8],
+        displace: bool,
+    ) -> AssemblerResult<Placement> {
         #[cfg(any(test, feature = "test-support"))]
         let stall = self.write_stall.read().clone();
 
@@ -463,7 +835,7 @@ impl FileAssembler {
             file_id: file_id.to_string(),
         };
 
-        // Read-lock only — pwrite + atomic bitmap need no write-lock.
+        // Read-lock only — claims, pwrite and bitmap need no write-lock.
         let files = self.files.read();
         let state = files
             .get(&key)
@@ -472,12 +844,12 @@ impl FileAssembler {
                 file_id: file_id.to_string(),
             })?;
 
-        if state.index_of(segment_number).is_none() {
+        let Some(index) = state.index_of(segment_number) else {
             return Err(AssemblerError::SegmentOutOfRange {
                 segment: segment_number,
                 total: state.total_segments,
             });
-        }
+        };
 
         // Reject empty decoded data — writing zero bytes is a no-op that
         // silently produces incomplete files (the NZBGet v26.1 bug).
@@ -489,17 +861,21 @@ impl FileAssembler {
 
         // Bound the write by the size the NZB declared, never by the size
         // the article claims. A write past it would extend the file.
-        if let Some(declared) = state.declared_bytes {
-            let end = data_begin.saturating_add(data.len() as u64);
-            if end > declared {
-                return Err(AssemblerError::WriteBeyondDeclaredSize {
-                    segment: segment_number,
-                    begin: data_begin,
-                    end,
-                    declared,
-                });
-            }
+        let end = data_begin.saturating_add(data.len() as u64);
+        if let Some(declared) = state.declared_bytes
+            && end > declared
+        {
+            return Err(AssemblerError::WriteBeyondDeclaredSize {
+                segment: segment_number,
+                begin: data_begin,
+                end,
+                declared,
+            });
         }
+
+        // Claim the range before touching the file: a check made after a
+        // concurrent write would come too late.
+        let displaced = state.claim(index, data_begin, end, displace)?;
 
         // pwrite: write at offset without seeking — concurrent-safe on the same fd.
         #[cfg(any(test, feature = "test-support"))]
@@ -507,18 +883,10 @@ impl FileAssembler {
             gate.wait();
         }
         let io_start = Instant::now();
-        #[cfg(unix)]
-        state.file.write_all_at(data, data_begin)?;
-        #[cfg(windows)]
-        {
-            let mut offset = data_begin;
-            let mut remaining = data;
-            while !remaining.is_empty() {
-                let n = state.file.seek_write(remaining, offset)?;
-                offset += n as u64;
-                remaining = &remaining[n..];
-            }
-        }
+        let written = write_all_at(&state.file, data, data_begin);
+        // Atomic bitmap update — no write-lock needed.
+        let complete = state.settle(index, written.is_ok());
+        written?;
         let io_us = io_start.elapsed().as_micros();
 
         debug!(
@@ -531,8 +899,6 @@ impl FileAssembler {
             "Wrote article segment to file"
         );
 
-        // Atomic bitmap update — no write-lock needed.
-        let complete = state.mark_written(segment_number);
         if complete {
             // Flush data to disk so downstream consumers (e.g. direct unpack)
             // can safely read the file immediately after completion.
@@ -547,7 +913,10 @@ impl FileAssembler {
             );
         }
 
-        Ok(complete)
+        Ok(Placement {
+            file_complete: complete,
+            displaced,
+        })
     }
 
     /// Check whether all segments for a file have been written.
@@ -978,5 +1347,258 @@ mod tests {
         assert_eq!(assembler.get_file_progress("j1", "f1"), (2, 3));
         assert_eq!(assembler.missing_segments("j1", "f1"), vec![2]);
         assert!(!assembler.is_file_complete("j1", "f1"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Overlapping segments
+    // -----------------------------------------------------------------------
+
+    fn is_overlap(result: AssemblerResult<bool>, segment: u32, other: u32) -> bool {
+        matches!(
+            result,
+            Err(AssemblerError::SegmentOverlap { segment: s, other: o, .. })
+                if s == segment && o == other
+        )
+    }
+
+    #[test]
+    fn overlapping_segment_is_refused_and_leaves_the_bytes_alone() {
+        let tmp = TempDir::new().unwrap();
+        let assembler = FileAssembler::new();
+        let path = setup_file(&assembler, tmp.path(), "j1", "f1", "o.bin", 2);
+
+        assembler
+            .assemble_article("j1", "f1", 1, 0, b"AAAA")
+            .unwrap();
+        let result = assembler.assemble_article("j1", "f1", 2, 0, b"BBBB");
+
+        assert!(is_overlap(result, 2, 1));
+        assert_eq!(fs::read(&path).unwrap(), b"AAAA");
+        assert_eq!(assembler.get_file_progress("j1", "f1"), (1, 2));
+        assert_eq!(assembler.missing_segments("j1", "f1"), vec![2]);
+        assert!(assembler.segment_overlapped("j1", "f1", 2));
+
+        // The refusal left no claim behind: a good copy still fits.
+        assert!(
+            assembler
+                .assemble_article("j1", "f1", 2, 4, b"BBBB")
+                .unwrap()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"AAAABBBB");
+    }
+
+    #[test]
+    fn partial_overlap_is_refused_and_adjacent_ranges_are_not() {
+        let tmp = TempDir::new().unwrap();
+        let assembler = FileAssembler::new();
+        let path = setup_file(&assembler, tmp.path(), "j1", "f1", "o.bin", 3);
+
+        assembler
+            .assemble_article("j1", "f1", 2, 4, b"BBBB")
+            .unwrap();
+        // One byte into the segment from either side, and right across it.
+        for (begin, data) in [
+            (1, b"AAAA".as_slice()),
+            (7, b"CCCC".as_slice()),
+            (3, b"XXXXXX".as_slice()),
+        ] {
+            let result = assembler.assemble_article("j1", "f1", 1, begin, data);
+            assert!(is_overlap(result, 1, 2), "begin {begin}");
+        }
+        assembler
+            .assemble_article("j1", "f1", 1, 0, b"AAAA")
+            .unwrap();
+        assert!(assembler.assemble_article("j1", "f1", 3, 8, b"CC").unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"AAAABBBBCC");
+        assert!(!assembler.segment_overlapped("j1", "f1", 3));
+    }
+
+    #[test]
+    fn same_segment_may_rewrite_only_the_same_range() {
+        let tmp = TempDir::new().unwrap();
+        let assembler = FileAssembler::new();
+        setup_file(&assembler, tmp.path(), "j1", "f1", "o.bin", 2);
+
+        for _ in 0..2 {
+            assert!(
+                !assembler
+                    .assemble_article("j1", "f1", 1, 0, b"AAAA")
+                    .unwrap()
+            );
+        }
+        assert!(!assembler.segment_overlapped("j1", "f1", 1));
+        assert!(is_overlap(
+            assembler.assemble_article("j1", "f1", 1, 0, b"AAAAAA"),
+            1,
+            1
+        ));
+        assert_eq!(assembler.get_file_progress("j1", "f1"), (1, 2));
+    }
+
+    /// Spin until `ready`; a hang fails the test instead of blocking it.
+    fn wait_until(ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        while !ready() {
+            assert!(Instant::now() < deadline, "condition never became true");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn concurrent_overlapping_writes_have_one_winner() {
+        let tmp = TempDir::new().unwrap();
+        let assembler = FileAssembler::new();
+        let path = setup_file(&assembler, tmp.path(), "j1", "f1", "o.bin", 2);
+        let gate = Arc::new(WriteStall::new());
+        gate.hold();
+        assembler.stall_writes(Arc::clone(&gate));
+
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| assembler.assemble_article("j1", "f1", 1, 0, b"AAAA"));
+            wait_until(|| gate.stalled_writes() == 1);
+            // The first write has not reached the file yet; its claim counts.
+            let second = scope.spawn(|| assembler.assemble_article("j1", "f1", 2, 2, b"BBBB"));
+            wait_until(|| second.is_finished() || gate.stalled_writes() == 2);
+            gate.release();
+            first.join().unwrap().unwrap();
+            assert!(is_overlap(second.join().unwrap(), 2, 1));
+        });
+        assert_eq!(fs::read(&path).unwrap(), b"AAAA");
+        assert_eq!(assembler.get_file_progress("j1", "f1"), (1, 2));
+    }
+
+    #[test]
+    fn a_failed_write_releases_its_claim() {
+        let tmp = TempDir::new().unwrap();
+        let assembler = FileAssembler::new();
+        setup_file(&assembler, tmp.path(), "j1", "f1", "o.bin", 2);
+        // Offsets past i64::MAX are refused by the OS.
+        let far = u64::MAX - 16;
+        assert!(matches!(
+            assembler.assemble_article("j1", "f1", 1, far, b"AAAA"),
+            Err(AssemblerError::Io(_))
+        ));
+        assert_eq!(assembler.get_file_progress("j1", "f1"), (0, 2));
+        assembler
+            .assemble_article("j1", "f1", 1, 0, b"AAAA")
+            .unwrap();
+        assert_eq!(assembler.get_file_progress("j1", "f1"), (1, 2));
+    }
+
+    #[test]
+    fn a_misplaced_first_writer_is_displaced() {
+        let tmp = TempDir::new().unwrap();
+        let assembler = FileAssembler::new();
+        let path = setup_file(&assembler, tmp.path(), "j1", "f1", "o.bin", 3);
+
+        // Segment 3 claims segment 2's place first.
+        assembler.place_article("j1", "f1", 3, 4, b"CC").unwrap();
+        let placed = assembler.place_article("j1", "f1", 2, 4, b"BBBB").unwrap();
+        assert_eq!(placed.displaced, vec![3]);
+        assert!(!placed.file_complete);
+        assert_eq!(assembler.missing_segments("j1", "f1"), vec![1, 3]);
+
+        // The same bad copy again does not take the place back.
+        assert!(matches!(
+            assembler.place_article("j1", "f1", 3, 4, b"CC"),
+            Err(AssemblerError::SegmentOverlap { other: 2, .. })
+        ));
+        assembler.place_article("j1", "f1", 1, 0, b"AAAA").unwrap();
+        let last = assembler.place_article("j1", "f1", 3, 8, b"CC").unwrap();
+        assert!(last.file_complete);
+        assert!(last.displaced.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"AAAABBBBCC");
+        assert!(assembler.segment_overlapped("j1", "f1", 2));
+        assert!(assembler.segment_overlapped("j1", "f1", 3));
+        assert!(!assembler.segment_overlapped("j1", "f1", 1));
+    }
+
+    #[test]
+    fn displacing_waits_for_the_misplaced_write_to_finish() {
+        let tmp = TempDir::new().unwrap();
+        let assembler = FileAssembler::new();
+        let path = setup_file(&assembler, tmp.path(), "j1", "f1", "o.bin", 2);
+        let gate = Arc::new(WriteStall::new());
+        gate.hold();
+        assembler.stall_writes(Arc::clone(&gate));
+
+        std::thread::scope(|scope| {
+            let bad = scope.spawn(|| assembler.place_article("j1", "f1", 2, 0, b"BBBB"));
+            wait_until(|| gate.stalled_writes() == 1);
+            let good = scope.spawn(|| assembler.place_article("j1", "f1", 1, 0, b"AAAA"));
+            wait_until(|| assembler.segment_overlapped("j1", "f1", 1));
+            assert_eq!(gate.stalled_writes(), 1, "the good write must not start");
+            gate.release();
+            bad.join().unwrap().unwrap();
+            assert_eq!(good.join().unwrap().unwrap().displaced, vec![2]);
+        });
+        assert_eq!(fs::read(&path).unwrap(), b"AAAA");
+        assert_eq!(assembler.missing_segments("j1", "f1"), vec![2]);
+    }
+
+    fn written(segment_number: u32, range: Option<(u64, u64)>) -> WrittenSegment {
+        WrittenSegment {
+            segment_number,
+            range,
+        }
+    }
+
+    #[test]
+    fn restored_ranges_are_claimed() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("r.bin");
+        fs::write(&path, b"AAAA").unwrap();
+        let assembler = FileAssembler::new();
+        let disputed = assembler
+            .register_file_with_written_segments(
+                "j1",
+                "f1",
+                path.clone(),
+                &[1, 2, 3],
+                // Segment 3's place was never recorded.
+                &[written(1, Some((0, 4))), written(3, None)],
+                None,
+            )
+            .unwrap();
+        assert!(disputed.is_empty());
+        assert_eq!(assembler.get_file_progress("j1", "f1"), (2, 3));
+
+        assert!(is_overlap(
+            assembler.assemble_article("j1", "f1", 2, 0, b"BBBB"),
+            2,
+            1
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"AAAA");
+        assert!(
+            assembler
+                .assemble_article("j1", "f1", 2, 4, b"BBBB")
+                .unwrap(),
+            "a segment of unknown range still counts and blocks nothing"
+        );
+    }
+
+    #[test]
+    fn restored_ranges_that_overlap_are_fetched_again() {
+        let tmp = TempDir::new().unwrap();
+        let assembler = FileAssembler::new();
+        let disputed = assembler
+            .register_file_with_written_segments(
+                "j1",
+                "f1",
+                tmp.path().join("r.bin"),
+                &[1, 2, 3],
+                &[
+                    written(1, Some((0, 4))),
+                    written(2, Some((0, 4))),
+                    written(3, Some((8, 4))),
+                    written(3, Some((8, 4))),
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(disputed, vec![1, 2]);
+        assert_eq!(assembler.missing_segments("j1", "f1"), vec![1, 2]);
+        assert!(assembler.segment_overlapped("j1", "f1", 1));
+        assert!(!assembler.segment_overlapped("j1", "f1", 3));
     }
 }
