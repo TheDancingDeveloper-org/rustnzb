@@ -158,6 +158,9 @@ async fn test_stat_article_fatal_codes_mark_connection_error() {
         (400, |e| {
             matches!(e, NntpError::Protocol(_) | NntpError::Connection(_))
         }),
+        (480, |e| matches!(e, NntpError::AuthRequired(_))),
+        // Some providers send 503 while closing an idle session.
+        (503, |e| matches!(e, NntpError::Protocol(_))),
     ] {
         let mut overrides = HashMap::new();
         overrides.insert("doomed".to_string(), code);
@@ -176,6 +179,38 @@ async fn test_stat_article_fatal_codes_mark_connection_error() {
             ConnectionState::Error,
             "{code} must not leave the connection reusable"
         );
+    }
+}
+
+#[tokio::test]
+async fn test_stat_article_unsupported_keeps_connection_usable() {
+    use nzb_nntp::connection::ConnectionState;
+
+    for code in [500u16, 501] {
+        let mut articles = HashMap::new();
+        articles.insert("exists-1".to_string(), b"payload\r\n".to_vec());
+        let mut overrides = HashMap::new();
+        overrides.insert("no-stat".to_string(), code);
+        let server = MockNntpServer::start(MockConfig {
+            articles,
+            article_response_overrides: overrides,
+            ..Default::default()
+        })
+        .await;
+        let mut conn = NntpConnection::new("test".into());
+        conn.connect(&test_config(server.port())).await.unwrap();
+
+        let err = conn.stat_article("no-stat").await.unwrap_err();
+        assert!(
+            matches!(err, NntpError::UnsupportedCommand(_)),
+            "{code}: unexpected error {err:?}"
+        );
+        assert_eq!(conn.state, ConnectionState::Ready, "{code}");
+
+        let article = conn.fetch_article("exists-1").await.unwrap();
+        assert_eq!(article.code, 220, "{code}");
+
+        conn.quit().await.unwrap();
     }
 }
 

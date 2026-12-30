@@ -1211,6 +1211,9 @@ impl NntpConnection {
     /// report STAT is unsupported. This lets dispatchers treat capability
     /// gaps as "this server can't confirm — try another" without flagging
     /// the connection as broken (which a `Protocol` error would imply).
+    ///
+    /// Returns [`NntpError::UnsupportedCommand`] if the server answers `STAT`
+    /// with 500 or 501. The connection stays usable.
     pub async fn stat_article(&mut self, message_id: &str) -> NntpResult<NntpResponse> {
         if !self.capabilities.have_stat {
             return Err(NntpError::ArticleNotFound(normalize_message_id(message_id)));
@@ -1233,9 +1236,9 @@ impl NntpConnection {
             .await
             .inspect_err(|_| self.state = ConnectionState::Error)?;
 
-        // Only 223/430 leave the session healthy; every other code means the
-        // provider refused or is going away, so the connection must not be
-        // returned to the pool as Ready.
+        // Only 223/430/500/501 leave the session healthy; every other code
+        // means the provider refused or is going away, so the connection must
+        // not be returned to the pool as Ready.
         match resp.code {
             223 => {
                 self.state = ConnectionState::Ready;
@@ -1244,6 +1247,13 @@ impl NntpConnection {
             430 => {
                 self.state = ConnectionState::Ready;
                 Err(NntpError::ArticleNotFound(mid))
+            }
+            // The server rejected the command itself (RFC 3977 §3.2.1). 503
+            // is not included: some servers send it when closing idle
+            // sessions.
+            500 | 501 => {
+                self.state = ConnectionState::Ready;
+                Err(NntpError::UnsupportedCommand(resp.message))
             }
             403 => {
                 self.state = ConnectionState::Error;
