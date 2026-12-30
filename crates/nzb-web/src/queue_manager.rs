@@ -3602,7 +3602,12 @@ impl QueueManager {
     ) -> crate::nzb_core::Result<NzbJob> {
         let parse_started = std::time::Instant::now();
         let mut job = tracing::info_span!("nzb_parse", name = %entry.name, bytes = nzb_data.len())
-            .in_scope(|| nzb_parser::parse_nzb(&entry.name, nzb_data))?;
+            .in_scope(|| nzb_parser::parse_nzb(&entry.name, nzb_data))
+            // The NZB was accepted when it was first added, so failing to
+            // parse the stored copy is a server fault (500), not bad input.
+            .map_err(|err| {
+                crate::nzb_core::NzbError::Other(format!("stored NZB is damaged: {err}"))
+            })?;
         crate::record_stage("parse", parse_started.elapsed().as_secs_f64());
         job.category = entry.category.clone();
         job.pp_override = entry.post_processing;
@@ -7824,8 +7829,8 @@ impl QueueManager {
         db.rss_rule_insert(rule)
     }
 
-    /// Update an RSS download rule.
-    pub fn rss_rule_update(&self, rule: &RssRule) -> crate::nzb_core::Result<()> {
+    /// Update an RSS download rule. Returns `false` if no rule has its id.
+    pub fn rss_rule_update(&self, rule: &RssRule) -> crate::nzb_core::Result<bool> {
         let db = self.db.lock();
         db.rss_rule_update(rule)
     }

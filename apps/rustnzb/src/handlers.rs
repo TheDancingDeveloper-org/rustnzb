@@ -1826,12 +1826,23 @@ pub async fn h_history_bulk(
             } else {
                 match qm.history_get(&id)? {
                     None => Some(ApiError::not_found("History entry not found")),
-                    Some(entry) => match qm.retry_history_entry(&entry)? {
-                        HistoryRetryOutcome::Started(_) | HistoryRetryOutcome::InProgress(_) => {
-                            None
-                        }
-                        HistoryRetryOutcome::NoNzbData => {
+                    Some(entry) => match qm.retry_history_entry(&entry) {
+                        Ok(
+                            HistoryRetryOutcome::Started(_) | HistoryRetryOutcome::InProgress(_),
+                        ) => None,
+                        Ok(HistoryRetryOutcome::NoNzbData) => {
                             Some(ApiError::conflict("No NZB data stored for this entry"))
+                        }
+                        // One entry that cannot be retried must not abort the
+                        // batch and hide the retries already admitted.
+                        Err(e) => {
+                            let error = ApiError::from(e);
+                            // A per-id error never becomes the response, so
+                            // log server faults here.
+                            if error.status().is_server_error() {
+                                tracing::error!(id = %id, error = %error, "History retry failed");
+                            }
+                            Some(error)
                         }
                     },
                 }
@@ -4577,16 +4588,6 @@ pub async fn h_rss_rule_update(
     compile_rss_regex(&body.match_regex)?;
     let feed_names = validate_rule_feed_names(body.feed_names)?;
 
-    let exists = state
-        .queue_manager
-        .rss_rule_list()
-        .map_err(ApiError::from)?
-        .iter()
-        .any(|rule| rule.id == id);
-    if !exists {
-        return Err(ApiError::not_found("RSS rule not found"));
-    }
-
     let rule = RssRule {
         id,
         name: body.name,
@@ -4596,10 +4597,13 @@ pub async fn h_rss_rule_update(
         match_regex: body.match_regex,
         enabled: body.enabled.unwrap_or(true),
     };
-    state
+    let updated = state
         .queue_manager
         .rss_rule_update(&rule)
         .map_err(ApiError::from)?;
+    if !updated {
+        return Err(ApiError::not_found("RSS rule not found"));
+    }
     Ok(Json(rss_rule_saved_response(&state, &rule)))
 }
 

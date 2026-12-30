@@ -2137,10 +2137,10 @@ impl Database {
         Ok(rules)
     }
 
-    /// Update an RSS download rule.
-    pub fn rss_rule_update(&self, rule: &RssRule) -> Result<(), NzbError> {
+    /// Update an RSS download rule. Returns `false` if no rule has its id.
+    pub fn rss_rule_update(&self, rule: &RssRule) -> Result<bool, NzbError> {
         let feed_names_str = rule.feed_names.join(",");
-        self.conn.execute(
+        let matched = self.conn.execute(
             "UPDATE rss_rules SET name=?2, feed_name=?3, category=?4, priority=?5,
              match_regex=?6, enabled=?7 WHERE id=?1",
             params![
@@ -2153,7 +2153,7 @@ impl Database {
                 rule.enabled as i32,
             ],
         )?;
-        Ok(())
+        Ok(matched > 0)
     }
 
     /// Delete an RSS download rule.
@@ -3717,13 +3717,21 @@ mod tests {
             match_regex: ".*2160p.*".into(),
             enabled: false,
         };
-        db.rss_rule_update(&updated).unwrap();
+        assert!(db.rss_rule_update(&updated).unwrap());
+        assert!(
+            db.rss_rule_update(&updated).unwrap(),
+            "an identical update still matches the rule"
+        );
 
         let rules = db.rss_rule_list().unwrap();
         assert_eq!(rules[0].name, "Updated");
         assert_eq!(rules[0].feed_names, vec!["feed-a", "feed-c"]);
         assert_eq!(rules[0].category.as_deref(), Some("tv"));
         assert!(!rules[0].enabled);
+
+        db.rss_rule_delete("rule-u").unwrap();
+        assert!(!db.rss_rule_update(&updated).unwrap());
+        assert!(db.rss_rule_list().unwrap().is_empty());
     }
 
     #[test]
