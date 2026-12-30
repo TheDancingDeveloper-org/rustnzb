@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
 use tokio::process::Command;
 use tracing::{info, warn};
@@ -408,6 +409,10 @@ fn reject_symlinked_path(root: &Path, path: &Path) -> anyhow::Result<()> {
 /// often owner-only (0700). That makes extracted media unreadable by a
 /// media server running as another user. `root` itself and symlinks are
 /// left untouched. No-op on non-Unix platforms.
+///
+/// Best effort, see [`normalize_with_umask`]: the files are usable even when
+/// this returns an error, so callers should only log it. Walks the whole tree;
+/// call it from a blocking thread.
 pub fn normalize_extracted_permissions(root: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -420,52 +425,215 @@ pub fn normalize_extracted_permissions(root: &Path) -> std::io::Result<()> {
 
 /// Apply `umask` to the modes of files and directories under `root`.
 ///
+/// Some CIFS, FUSE and NAS mounts refuse `chmod`, so an entry that fails does
+/// not stop the others. The error returned at the end says how many entries
+/// failed and why the first one did.
+///
 /// Split out from [`normalize_extracted_permissions`] so tests can pass an
 /// umask without calling `umask(2)`, which is process-global and would let
 /// another thread create a world-writable file in the window.
 #[cfg(unix)]
 pub fn normalize_with_umask(root: &Path, umask: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    normalize_tree(root, umask, set_mode).into_result()
+}
 
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+/// What a best-effort [`normalize_tree`] pass could not do.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct NormalizeSummary {
+    failures: usize,
+    first_error: Option<std::io::Error>,
+}
+
+#[cfg(unix)]
+impl NormalizeSummary {
+    fn record(&mut self, path: &Path, error: &std::io::Error) {
+        self.failures += 1;
+        self.first_error.get_or_insert_with(|| {
+            std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        });
+    }
+
+    fn into_result(self) -> std::io::Result<()> {
+        match self.first_error {
+            None => Ok(()),
+            Some(first) => Err(std::io::Error::new(
+                first.kind(),
+                format!("{} failed, first error: {first}", self.failures),
+            )),
+        }
+    }
+}
+
+/// Walk `root` and `chmod` every file and directory below it, carrying on
+/// past entries that fail.
+#[cfg(unix)]
+fn normalize_tree(
+    root: &Path,
+    umask: u32,
+    chmod: impl Fn(&Path, u32) -> std::io::Result<()>,
+) -> NormalizeSummary {
     // Always clear other-write, even when the process umask is 0.
     let file_mode = (0o666 & !umask) & !0o002;
     let dir_mode = (0o777 & !umask) & !0o002;
+    let mut summary = NormalizeSummary::default();
     let mut directories = vec![root.to_path_buf()];
     while let Some(directory) = directories.pop() {
-        for entry in std::fs::read_dir(&directory)? {
-            let entry = entry?;
-            let file_type = entry.file_type()?;
-            let path = entry.path();
-            if file_type.is_dir() {
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(dir_mode))?;
-                directories.push(path);
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) => {
+                summary.record(&directory, &error);
+                continue;
+            }
+        };
+        for entry in entries {
+            let (path, file_type) = match entry.and_then(|e| Ok((e.path(), e.file_type()?))) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    summary.record(&directory, &error);
+                    continue;
+                }
+            };
+            let mode = if file_type.is_dir() {
+                dir_mode
             } else if file_type.is_file() {
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(file_mode))?;
+                file_mode
+            } else {
+                continue;
+            };
+            if let Err(error) = chmod(&path, mode) {
+                summary.record(&path, &error);
+            }
+            if file_type.is_dir() {
+                directories.push(path);
             }
         }
     }
-    Ok(())
+    summary
 }
 
-/// The process umask, read from `/proc/self/status` so `umask(2)` is never
-/// called after startup. Falls back to `0o022` when the file is unreadable
-/// or has no `Umask:` line (non-Linux Unix).
+/// The process umask, found without ever calling `umask(2)`: that call sets
+/// the mask for the whole process, so another thread could create a
+/// world-writable file in the window.
 #[cfg(unix)]
 fn read_process_umask() -> u32 {
-    const FALLBACK: u32 = 0o022;
-    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
-        return FALLBACK;
-    };
-    for line in status.lines() {
-        let Some(value) = line.strip_prefix("Umask:") else {
-            continue;
-        };
-        let value = value.trim();
-        if let Ok(mask) = u32::from_str_radix(value, 8) {
-            return mask & 0o777;
+    let status = std::fs::read_to_string("/proc/self/status").ok();
+    resolve_umask(status.as_deref(), probe_umask)
+}
+
+/// Take the umask from the text of `/proc/self/status`, else from `probe`,
+/// else assume the strictest usual one, so that files which should be private
+/// never become readable by others.
+#[cfg(unix)]
+fn resolve_umask(status: Option<&str>, probe: impl FnOnce() -> std::io::Result<u32>) -> u32 {
+    const FAIL_CLOSED: u32 = 0o077;
+    if let Some(umask) = status.and_then(parse_status_umask) {
+        return umask;
+    }
+    probe().unwrap_or_else(|error| {
+        warn!(
+            error = %error,
+            "Could not determine the umask; extracted files will be readable by their owner only"
+        );
+        FAIL_CLOSED
+    })
+}
+
+/// The `Umask:` line of `/proc/self/status`. `None` when it is missing (Linux
+/// before 4.7) or malformed.
+#[cfg(unix)]
+fn parse_status_umask(status: &str) -> Option<u32> {
+    let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Umask:"))?;
+    let umask = u32::from_str_radix(value.trim(), 8).ok()?;
+    Some(umask & 0o777)
+}
+
+/// Find the umask from the modes the kernel gives a new file and directory
+/// inside a private temporary directory. A file is created without execute
+/// bits, so only the directory shows whether the umask masks those.
+#[cfg(unix)]
+fn probe_umask() -> std::io::Result<u32> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    let private = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o666)
+        .open(private.path().join("file"))?;
+    let file_mode = file.metadata()?.permissions().mode();
+    let dir = private.path().join("dir");
+    std::fs::DirBuilder::new().mode(0o777).create(&dir)?;
+    let dir_mode = std::fs::metadata(&dir)?.permissions().mode();
+    Ok((0o666 & !file_mode) | (0o777 & !dir_mode))
+}
+
+type PrepareOutput = dyn Fn(&Path) -> std::io::Result<HashSet<PathBuf>> + Send + Sync;
+type NormalizeOutput = dyn Fn(&Path) -> std::io::Result<()> + Send + Sync;
+
+/// The filesystem work around an external extractor. It walks the whole output
+/// tree, so it runs on the blocking pool. Tests replace the steps to refuse a
+/// `chmod` or to hold one up.
+struct OutputSteps {
+    /// Create the output directory and list the files already in it.
+    prepare: Arc<PrepareOutput>,
+    /// Fix the modes of the extracted files. Failing is only worth a warning.
+    normalize: Arc<NormalizeOutput>,
+}
+
+impl Default for OutputSteps {
+    fn default() -> Self {
+        Self {
+            prepare: Arc::new(prepare_output),
+            normalize: Arc::new(normalize_extracted_permissions),
         }
     }
-    FALLBACK
+}
+
+impl OutputSteps {
+    async fn prepare(&self, output_dir: &Path) -> anyhow::Result<HashSet<PathBuf>> {
+        let prepare = Arc::clone(&self.prepare);
+        let root = output_dir.to_path_buf();
+        Ok(tokio::task::spawn_blocking(move || prepare(&root)).await??)
+    }
+
+    /// Check what the extractor wrote, fix its modes and list the new files.
+    /// The check comes first: `chmod` must not follow a link it would reject.
+    async fn finish(
+        &self,
+        output_dir: &Path,
+        before: HashSet<PathBuf>,
+    ) -> anyhow::Result<Vec<String>> {
+        let normalize = Arc::clone(&self.normalize);
+        let root = output_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            validate_extraction_tree(&root)?;
+            if let Err(error) = normalize(&root) {
+                warn!(
+                    dir = %root.display(),
+                    error = %error,
+                    "Could not set the permissions of some extracted files; keeping them as they are"
+                );
+            }
+            Ok(newly_extracted_files(&root, &before)?)
+        })
+        .await?
+    }
+}
+
+fn prepare_output(output_dir: &Path) -> std::io::Result<HashSet<PathBuf>> {
+    std::fs::create_dir_all(output_dir)?;
+    output_files(output_dir)
 }
 
 /// Extract RAR archives in a directory.
@@ -490,7 +658,15 @@ pub async fn extract_rar(
     } else {
         anyhow::bail!("No RAR extractor found (tried unrar, unrar-free, rar, 7z)");
     };
-    extract_rar_with(&bin, use_7z, rar_file, output_dir, password).await
+    extract_rar_with(
+        &bin,
+        use_7z,
+        rar_file,
+        output_dir,
+        password,
+        &OutputSteps::default(),
+    )
+    .await
 }
 
 async fn extract_rar_with(
@@ -499,11 +675,11 @@ async fn extract_rar_with(
     rar_file: &Path,
     output_dir: &Path,
     password: Option<&str>,
+    steps: &OutputSteps,
 ) -> anyhow::Result<UnpackResult> {
     info!(file = %rar_file.display(), dest = %output_dir.display(), extractor = %bin, "Extracting RAR");
 
-    std::fs::create_dir_all(output_dir)?;
-    let before = output_files(output_dir)?;
+    let before = steps.prepare(output_dir).await?;
 
     let password_arg = password_arg_for(bin, password).await;
     let args = if use_7z {
@@ -521,12 +697,9 @@ async fn extract_rar_with(
     let combined = format!("{stdout}\n{stderr}");
     let success = output.status.success();
 
-    if success {
-        validate_extraction_tree(output_dir)?;
-        normalize_extracted_permissions(output_dir)?;
-    }
-
-    if !success {
+    let files_extracted = if success {
+        steps.finish(output_dir, before).await?
+    } else {
         let is_encrypted = if use_7z {
             sevenz_password_failure(&combined, &password_arg)
         } else {
@@ -545,15 +718,12 @@ async fn extract_rar_with(
             stderr = %stderr,
             "RAR extraction failed"
         );
-    }
+        Vec::new()
+    };
 
     Ok(UnpackResult {
         success,
-        files_extracted: if success {
-            newly_extracted_files(output_dir, &before)?
-        } else {
-            Vec::new()
-        },
+        files_extracted,
         output: stdout,
         error_output: stderr,
     })
@@ -646,7 +816,14 @@ pub async fn extract_7z(
 ) -> anyhow::Result<UnpackResult> {
     let sevenz_bin =
         find_7z().ok_or_else(|| anyhow::anyhow!("7z/7zz/7za binary not found on PATH"))?;
-    extract_7z_with(&sevenz_bin, archive_file, output_dir, password).await
+    extract_7z_with(
+        &sevenz_bin,
+        archive_file,
+        output_dir,
+        password,
+        &OutputSteps::default(),
+    )
+    .await
 }
 
 async fn extract_7z_with(
@@ -654,11 +831,11 @@ async fn extract_7z_with(
     archive_file: &Path,
     output_dir: &Path,
     password: Option<&str>,
+    steps: &OutputSteps,
 ) -> anyhow::Result<UnpackResult> {
     info!(file = %archive_file.display(), dest = %output_dir.display(), "Extracting 7z");
 
-    std::fs::create_dir_all(output_dir)?;
-    let before = output_files(output_dir)?;
+    let before = steps.prepare(output_dir).await?;
 
     let password_arg = password_arg_for(sevenz_bin, password).await;
     let output = run_extractor(
@@ -673,12 +850,9 @@ async fn extract_7z_with(
     let combined = format!("{stdout}\n{stderr}");
     let success = output.status.success();
 
-    if success {
-        validate_extraction_tree(output_dir)?;
-        normalize_extracted_permissions(output_dir)?;
-    }
-
-    if !success {
+    let files_extracted = if success {
+        steps.finish(output_dir, before).await?
+    } else {
         if sevenz_password_failure(&combined, &password_arg) {
             warn!(
                 file = %archive_file.display(),
@@ -691,15 +865,12 @@ async fn extract_7z_with(
             exit_code = ?output.status.code(),
             "7z extraction failed"
         );
-    }
+        Vec::new()
+    };
 
     Ok(UnpackResult {
         success,
-        files_extracted: if success {
-            newly_extracted_files(output_dir, &before)?
-        } else {
-            Vec::new()
-        },
+        files_extracted,
         output: stdout,
         error_output: stderr,
     })
@@ -729,7 +900,14 @@ pub async fn extract_zip_with_password(
     let sevenz = find_7z().ok_or_else(|| {
         anyhow::anyhow!("an encrypted ZIP needs 7-Zip, and 7z/7zz/7za is not on PATH")
     })?;
-    extract_7z_with(&sevenz, zip_file, output_dir, password).await
+    extract_7z_with(
+        &sevenz,
+        zip_file,
+        output_dir,
+        password,
+        &OutputSteps::default(),
+    )
+    .await
 }
 
 /// Whether a ZIP has encrypted entries. If so, its entries are held to the
@@ -1688,9 +1866,16 @@ mod tests {
         fs::write(&rar, b"Rar!").unwrap();
         let out = work.path().join("out");
 
-        let result = extract_rar_with(unrar.to_str().unwrap(), false, &rar, &out, None)
-            .await
-            .unwrap();
+        let result = extract_rar_with(
+            unrar.to_str().unwrap(),
+            false,
+            &rar,
+            &out,
+            None,
+            &OutputSteps::default(),
+        )
+        .await
+        .unwrap();
         assert!(result.success, "{}", result.error_output);
         assert_eq!(result.files_extracted.len(), 2);
 
@@ -1727,6 +1912,259 @@ mod tests {
         normalize_with_umask(&root, 0).unwrap();
         assert_eq!(mode(&root.join("dir/file.bin")), 0o664);
         assert_eq!(mode(&root.join("dir")), 0o775);
+    }
+
+    /// An output tree with one directory, a file in it and a file beside it,
+    /// all with modes no umask in these tests produces.
+    #[cfg(unix)]
+    fn output_tree() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("dir")).unwrap();
+        for file in ["dir/inner.bin", "outer.bin"] {
+            fs::write(root.path().join(file), b"x").unwrap();
+            set_mode(&root.path().join(file), 0o711).unwrap();
+        }
+        set_mode(&root.path().join("dir"), 0o711).unwrap();
+        root
+    }
+
+    #[cfg(unix)]
+    fn refuse_chmod(_: &Path, _: u32) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_chmod_does_not_stop_the_other_entries() {
+        for refused in ["dir", "dir/inner.bin", "outer.bin"] {
+            let root = output_tree();
+            let refused_path = root.path().join(refused);
+            let summary = normalize_tree(root.path(), 0o027, |path, mode| {
+                if path == refused_path {
+                    refuse_chmod(path, mode)
+                } else {
+                    set_mode(path, mode)
+                }
+            });
+
+            assert_eq!(summary.failures, 1, "{refused}");
+            for (entry, expected) in [
+                ("dir", 0o750),
+                ("dir/inner.bin", 0o640),
+                ("outer.bin", 0o640),
+            ] {
+                let expected = if entry == refused { 0o711 } else { expected };
+                assert_eq!(
+                    mode(&root.path().join(entry)),
+                    expected,
+                    "{entry} with {refused} refused"
+                );
+            }
+            let error = summary.into_result().unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(
+                error.to_string().contains(refused_path.to_str().unwrap()),
+                "{error}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_refused_chmod_is_counted() {
+        let root = output_tree();
+        let summary = normalize_tree(root.path(), 0o022, refuse_chmod);
+        assert_eq!(summary.failures, 3);
+        let error = summary.into_result().unwrap_err().to_string();
+        assert!(error.starts_with("3 failed, first error: "), "{error}");
+    }
+
+    /// Run a fake extractor through the RAR path and the 7z path in turn.
+    #[cfg(unix)]
+    async fn extract_with_steps(
+        rar: bool,
+        extractor: &Path,
+        out: &Path,
+        steps: &OutputSteps,
+    ) -> anyhow::Result<UnpackResult> {
+        let bin = extractor.to_str().unwrap();
+        // The fake never opens the archive.
+        let archive = Path::new("release.archive");
+        if rar {
+            extract_rar_with(bin, false, archive, out, None, steps).await
+        } else {
+            extract_7z_with(bin, archive, out, None, steps).await
+        }
+    }
+
+    /// Writes two files into the output directory, given as the last argument
+    /// to unrar and as `-o<dir>` to 7z.
+    #[cfg(unix)]
+    const EXTRACT_TWO_FILES: &str = "#!/bin/sh\n\
+         for a; do case \"$a\" in -o/*) out=${a#-o};; /*) out=$a;; esac; done\n\
+         mkdir -p \"$out/dir\"\nprintf x > \"$out/dir/a.mkv\"\nprintf y > \"$out/b.mkv\"\n";
+
+    /// `Ok` with `success` is also what keeps the pipeline from giving the job
+    /// a failure code.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn extraction_succeeds_when_chmod_is_refused() {
+        let tools = tempfile::tempdir().unwrap();
+        let extractor = tools.path().join("extractor");
+        write_script(&extractor, EXTRACT_TWO_FILES);
+        let steps = OutputSteps {
+            normalize: Arc::new(|root: &Path| {
+                normalize_tree(root, 0o022, refuse_chmod).into_result()
+            }),
+            ..OutputSteps::default()
+        };
+
+        for rar in [true, false] {
+            let work = tempfile::tempdir().unwrap();
+            let out = work.path().join("out");
+            let result = extract_with_steps(rar, &extractor, &out, &steps)
+                .await
+                .unwrap();
+            assert!(result.success, "rar={rar}: {}", result.error_output);
+            let expected = ["b.mkv", "dir/a.mkv"].map(|f| out.join(f).display().to_string());
+            assert_eq!(result.files_extracted, expected, "rar={rar}");
+        }
+    }
+
+    /// The tree check stays fatal and runs before any mode is changed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn extraction_still_fails_on_a_symlink() {
+        let tools = tempfile::tempdir().unwrap();
+        let extractor = tools.path().join("extractor");
+        write_script(
+            &extractor,
+            &format!("{EXTRACT_TWO_FILES}ln -s b.mkv \"$out/link.mkv\"\n"),
+        );
+        let steps = OutputSteps {
+            normalize: Arc::new(|_: &Path| -> std::io::Result<()> {
+                panic!("modes were changed before the tree was checked")
+            }),
+            ..OutputSteps::default()
+        };
+
+        for rar in [true, false] {
+            let work = tempfile::tempdir().unwrap();
+            let error = extract_with_steps(rar, &extractor, &work.path().join("out"), &steps)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "rar={rar}: {error:#}"
+            );
+        }
+    }
+
+    /// Both walks wait until another task on the same single-threaded runtime
+    /// has run. If a walk ran on that thread, the task never could; the thread
+    /// check turns that deadlock into a failure.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn output_walks_leave_the_async_worker_free() {
+        let tools = tempfile::tempdir().unwrap();
+        let extractor = tools.path().join("extractor");
+        write_script(&extractor, EXTRACT_TWO_FILES);
+        let worker = std::thread::current().id();
+
+        for rar in [true, false] {
+            let (started, mut on_started) = tokio::sync::mpsc::unbounded_channel();
+            let (release, on_release) = std::sync::mpsc::channel();
+            let on_release = std::sync::Mutex::new(on_release);
+            let wait_for_other_task = Arc::new(move |walk: &'static str| {
+                assert_ne!(
+                    std::thread::current().id(),
+                    worker,
+                    "{walk} ran on the async worker"
+                );
+                started.send(walk).unwrap();
+                on_release.lock().unwrap().recv().unwrap();
+            });
+            let other_task = tokio::spawn(async move {
+                let mut walks = Vec::new();
+                while let Some(walk) = on_started.recv().await {
+                    walks.push(walk);
+                    release.send(()).unwrap();
+                }
+                walks
+            });
+
+            let before_prepare = Arc::clone(&wait_for_other_task);
+            let steps = OutputSteps {
+                prepare: Arc::new(move |root: &Path| {
+                    before_prepare("prepare");
+                    prepare_output(root)
+                }),
+                normalize: Arc::new(move |root: &Path| {
+                    wait_for_other_task("normalize");
+                    normalize_extracted_permissions(root)
+                }),
+            };
+            let work = tempfile::tempdir().unwrap();
+            let result = extract_with_steps(rar, &extractor, &work.path().join("out"), &steps)
+                .await
+                .unwrap();
+            assert_eq!(result.files_extracted.len(), 2, "rar={rar}");
+            drop(steps);
+            assert_eq!(other_task.await.unwrap(), ["prepare", "normalize"]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn umask_is_parsed_from_proc_status() {
+        let status = |value: &str| format!("Name:\trustnzb\nUmask:\t{value}\nState:\tR\n");
+        assert_eq!(parse_status_umask(&status("0022")), Some(0o022));
+        assert_eq!(parse_status_umask(&status("0077")), Some(0o077));
+        assert_eq!(parse_status_umask("Name:\trustnzb\nState:\tR\n"), None);
+        assert_eq!(parse_status_umask(&status("rw-r--r--")), None);
+        assert_eq!(parse_status_umask(&status("")), None);
+        assert_eq!(parse_status_umask(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unknown_umask_keeps_extracted_files_private() {
+        for status in [None, Some(""), Some("Umask:\tbad\n")] {
+            let umask = resolve_umask(status, || Err(std::io::ErrorKind::PermissionDenied.into()));
+            let root = output_tree();
+            normalize_with_umask(root.path(), umask).unwrap();
+            assert_eq!(mode(&root.path().join("outer.bin")), 0o600);
+            assert_eq!(mode(&root.path().join("dir/inner.bin")), 0o600);
+            assert_eq!(mode(&root.path().join("dir")), 0o700);
+        }
+    }
+
+    /// Runs itself again under `umask 077`, so the umask of this process, which
+    /// every other test thread shares, never changes.
+    #[cfg(unix)]
+    #[test]
+    fn umask_is_probed_when_proc_has_none() {
+        const CHILD: &str = "NZB_POSTPROC_UMASK_PROBE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            println!("probed {:03o}", resolve_umask(None, probe_umask));
+            println!("direct {:03o}", probe_umask().unwrap());
+            return;
+        }
+        for umask in ["077", "022", "033"] {
+            let output = std::process::Command::new("sh")
+                .args(["-c", "umask \"$1\" && shift && exec \"$@\"", "sh", umask])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("unpack::tests::umask_is_probed_when_proc_has_none")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for source in ["probed", "direct"] {
+                assert!(stdout.contains(&format!("{source} {umask}")), "{stdout}");
+            }
+        }
     }
 
     #[test]
@@ -1799,7 +2237,14 @@ mod tests {
         let out = work.path().join("out");
         tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            extract_rar_with(unrar.to_str().unwrap(), use_7z, &rar, &out, password),
+            extract_rar_with(
+                unrar.to_str().unwrap(),
+                use_7z,
+                &rar,
+                &out,
+                password,
+                &OutputSteps::default(),
+            ),
         )
         .await
         .expect("extractor must not hang waiting for a password")
@@ -2111,7 +2556,7 @@ mod tests {
             async move {
                 tokio::time::timeout(
                     std::time::Duration::from_mins(1),
-                    extract_7z_with(&sevenz, &archive, &out, password),
+                    extract_7z_with(&sevenz, &archive, &out, password, &OutputSteps::default()),
                 )
                 .await
                 .expect("7z must not hang waiting for a password")
