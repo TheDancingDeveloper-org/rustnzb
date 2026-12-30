@@ -1148,6 +1148,31 @@ impl Database {
         Ok(())
     }
 
+    /// Update everything a category change touches on a queued job, in one
+    /// statement: the category, the output folder it derives, and the job's
+    /// own post-processing choices (`None` follows the category).
+    pub fn queue_update_category(
+        &self,
+        id: &str,
+        category: &str,
+        output_dir: &std::path::Path,
+        pp_override: Option<u8>,
+        delete_archives: Option<bool>,
+    ) -> Result<(), NzbError> {
+        self.conn.execute(
+            "UPDATE queue SET category=?2, output_dir=?3, pp_override=?4, delete_archives=?5
+             WHERE id=?1",
+            params![
+                id,
+                category,
+                output_dir.to_string_lossy().to_string(),
+                pp_override,
+                delete_archives
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Update job priority in the queue.
     pub fn queue_update_priority(&self, id: &str, priority: i32) -> Result<(), NzbError> {
         self.conn.execute(
@@ -2581,6 +2606,38 @@ mod tests {
         let pp = |id: &str| jobs.iter().find(|job| job.id == id).unwrap().pp_override;
         assert_eq!(pp("pp-job"), Some(1));
         assert_eq!(pp("plain-job"), None);
+    }
+
+    #[test]
+    fn queue_update_category_replaces_folder_and_post_processing_together() {
+        let db = Database::open_memory().unwrap();
+        let mut moved = make_job("moved", "Moved");
+        moved.pp_override = Some(0);
+        moved.delete_archives = Some(false);
+        db.queue_insert(&moved).unwrap();
+        let mut other = make_job("other", "Other");
+        other.pp_override = Some(1);
+        db.queue_insert(&other).unwrap();
+
+        let output_dir = std::path::Path::new("/downloads/tv/Moved");
+        db.queue_update_category("moved", "tv", output_dir, None, None)
+            .unwrap();
+
+        let jobs = db.queue_list().unwrap();
+        let find = |id: &str| jobs.iter().find(|job| job.id == id).unwrap();
+        assert_eq!(find("moved").category, "tv");
+        assert_eq!(find("moved").output_dir, output_dir);
+        assert_eq!(find("moved").pp_override, None);
+        assert_eq!(find("moved").delete_archives, None);
+        assert_eq!(find("other").category, other.category);
+        assert_eq!(find("other").pp_override, Some(1));
+
+        db.queue_update_category("moved", "tv", output_dir, Some(2), Some(false))
+            .unwrap();
+        let jobs = db.queue_list().unwrap();
+        let moved = jobs.iter().find(|job| job.id == "moved").unwrap();
+        assert_eq!(moved.pp_override, Some(2));
+        assert_eq!(moved.delete_archives, Some(false));
     }
 
     #[test]

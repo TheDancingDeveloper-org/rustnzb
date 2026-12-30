@@ -14,6 +14,10 @@
 //!   unrar's `Incorrect password` message and exit code 11.
 //! - On success it writes `<stem>.mkv` into the output directory, holding
 //!   the volumes concatenated in name order.
+//! - With `-vp` (direct unpack) it stops before every volume after the first
+//!   with unrar's `[C]ontinue, [Q]uit` prompt, checks each volume only once it
+//!   is told to go on, and writes nothing until the last one passed. Its
+//!   process ID is recorded, see [`FakeUnrar::direct_unpacks`].
 //!
 //! Archives are keyed by stem: `name.part01.rar` and `name.rar` both have
 //! the stem `name`. Unix only.
@@ -77,6 +81,16 @@ impl FakeUnrar {
         }
     }
 
+    /// Process IDs of the direct unpacks (`-vp` runs) of `stem` so far.
+    pub fn direct_unpacks(&self, stem: &str) -> Vec<u32> {
+        let log = self.dir.join("archives").join(stem).join("direct");
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.parse().ok())
+            .collect()
+    }
+
     /// The file the fake writes for `stem` on success: the volumes joined.
     pub fn expected_output(volumes: &[(&str, &[u8])]) -> Vec<u8> {
         let mut sorted = volumes.to_vec();
@@ -92,9 +106,10 @@ fn script(archives: &Path) -> String {
     format!(
         r#"#!/bin/sh
 if [ $# -eq 0 ]; then printf '%s\n' '{BANNER}'; exit 0; fi
-archive=""; out=""; pflag=""
+archive=""; out=""; pflag=""; direct=""
 for a; do
   case "$a" in
+    -vp) direct=1 ;;
     -p*) pflag="$a" ;;
     *.rar) archive="$a" ;;
   esac
@@ -104,6 +119,7 @@ dir=$(dirname "$archive")
 stem=$(basename "$archive" | sed -E 's/\.part[0-9]+\.rar$//; s/\.rar$//')
 entry='{archives}'/"$stem"
 [ -f "$entry/volumes" ] || {{ echo "Cannot open $archive" >&2; exit 10; }}
+[ -z "$direct" ] || echo $$ >> "$entry/direct"
 if [ -f "$entry/password" ]; then
   case "$pflag" in
     -p-) pw="" ;;
@@ -113,6 +129,19 @@ if [ -f "$entry/password" ]; then
   if [ "$pw" != "$(cat "$entry/password")" ]; then
     echo "Incorrect password for $stem.mkv" >&2; exit 11
   fi
+fi
+if [ -n "$direct" ]; then
+  first=1
+  for volume in $(awk '{{print $2}}' "$entry/volumes" | sort); do
+    if [ -z "$first" ]; then
+      printf 'Insert disk with %s [C]ontinue, [Q]uit ' "$volume"
+      IFS= read -r answer && [ "$answer" = C ] || exit 255
+    fi
+    first=""
+    (cd "$dir" && grep "  $volume\$" "$entry/volumes" | md5sum -c --quiet) >/dev/null 2>&1 || {{
+      echo "$volume - checksum error" >&2; exit 3
+    }}
+  done
 fi
 (cd "$dir" && md5sum -c --quiet "$entry/volumes") >/dev/null 2>&1 || {{
   echo "$stem.mkv - checksum error" >&2; exit 3
