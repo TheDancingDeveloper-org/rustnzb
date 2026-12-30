@@ -109,7 +109,8 @@ pub const UNNAMED_JOB: &str = "unnamed";
 /// - Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`,
 ///   `LPT1`-`LPT9`, case-insensitive, with or without an extension) get a
 ///   `_` prefix.
-/// - The result is truncated to [`MAX_JOB_NAME_BYTES`] on a char boundary.
+/// - The result is truncated to [`MAX_JOB_NAME_BYTES`] on a char boundary,
+///   trimmed again, and checked again for a reserved device name.
 /// - An empty result becomes [`UNNAMED_JOB`].
 ///
 /// The output always passes [`safe_component`] and [`safe_join`], and
@@ -154,6 +155,11 @@ pub fn sanitize_job_name(name: &str) -> String {
         // Truncation may expose a trailing dot or space; the first char is
         // neither, so this can never empty the name.
         out = trim(&out);
+        // Trimming can leave only a device name (`CON`, a long run of
+        // spaces, more text). It is then short, so the prefix still fits.
+        if is_windows_reserved_name(&out) {
+            out.insert(0, '_');
+        }
     }
     out
 }
@@ -388,6 +394,32 @@ mod tests {
             sanitize_job_name(&dotted),
             "b".repeat(MAX_JOB_NAME_BYTES - 1)
         );
+    }
+
+    #[test]
+    fn sanitize_job_name_rechecks_reserved_names_after_truncation() {
+        for device in ["CON", "nul", "COM1", "LPT9"] {
+            // ASCII space, then the three-byte ideographic space.
+            for space in [" ", "\u{3000}"] {
+                let input = format!("{device}{}x", space.repeat(MAX_JOB_NAME_BYTES));
+                let out = sanitize_job_name(&input);
+                assert!(
+                    !is_windows_reserved_name(&out),
+                    "{device} {space:?}: {out:?}"
+                );
+                assert!(out.len() <= MAX_JOB_NAME_BYTES, "{device} {space:?}");
+                assert_eq!(sanitize_job_name(&out), out, "{device} {space:?}");
+                assert_eq!(out, format!("_{device}"), "{space:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_job_name_prefixes_long_dotted_reserved_names_once() {
+        let input = format!("CON.{}", "a".repeat(300));
+        let out = sanitize_job_name(&input);
+        assert_eq!(out, format!("_CON.{}", "a".repeat(MAX_JOB_NAME_BYTES - 5)));
+        assert_eq!(sanitize_job_name(&out), out);
     }
 
     #[test]
