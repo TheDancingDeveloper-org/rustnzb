@@ -23,7 +23,7 @@ jobs:
   changes:
     name: classify changes
     if: github.event_name != 'pull_request' || github.event.pull_request.user.type != 'Bot'
-    runs-on: ci-small
+    runs-on: ubuntu-24.04
     outputs:
       rust: ${{ steps.classify.outputs.rust }}
       rust_full: ${{ steps.classify.outputs.rust_full }}
@@ -96,14 +96,12 @@ jobs:
             "$rust" "$full" "${packages[*]}" "$frontend" "$desktop" | tee -a "$GITHUB_OUTPUT"
 
   rust:
-    # Dependabot PRs update dependency metadata only; avoid consuming a
-    # self-hosted runner for every automated update. Skipped jobs report a
-    # successful check, so required checks do not remain pending.
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: [self-hosted, rust-heavy]
+    runs-on: ubuntu-24.04
     env:
       CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
       # Restore the cache on every run, but only save it from the queue and
       # manual runs. A PR run is untrusted input; letting it write the shared
       # key would let one PR evict or poison what everyone else restores.
@@ -197,7 +195,7 @@ jobs:
   frontend:
     needs: changes
     if: needs.changes.outputs.frontend == 'true'
-    runs-on: [rust-unpriv]
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
