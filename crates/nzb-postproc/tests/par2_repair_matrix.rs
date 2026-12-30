@@ -262,3 +262,24 @@ async fn unrepaired_volume_is_rejected_by_the_extractor() {
     assert!(!result.success, "a damaged volume must not extract");
     assert!(!out.path().join("controlset.mkv").exists());
 }
+
+/// The download may ask for a PAR2 check although no article failed: a
+/// misplaced article passes its CRC and still damages the file.
+#[tokio::test]
+async fn verify_required_checks_a_job_without_failed_articles() {
+    let fixture = DamageScenario::CorruptBody.fixture();
+    for verify_required in [false, true] {
+        let job = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        fixture.write_received(job.path());
+        let config = PostProcConfig {
+            verify_required,
+            cleanup_after_extract: false,
+            ..config(0, out.path())
+        };
+        run_pipeline(job.path(), &config).await;
+        let mkv = &fixture.release.data_files[0];
+        let repaired = std::fs::read(job.path().join(&mkv.filename)).unwrap() == mkv.payload;
+        assert_eq!(repaired, verify_required);
+    }
+}

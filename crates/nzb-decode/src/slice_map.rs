@@ -69,6 +69,11 @@ struct SliceCell {
     filled: u64,
     expected: SliceDigest,
     state: SliceState,
+    /// Read-backs handed out by `mark_written` that `verify` has not seen yet.
+    awaiting: u32,
+    /// What the read-backs since `awaiting` was last 0 showed.
+    matched: bool,
+    mismatched: bool,
 }
 
 /// Tracks slice fill as writes arrive and verifies each slice once complete.
@@ -103,6 +108,9 @@ impl SliceVerifier {
                     filled: 0,
                     expected: *digest,
                     state: SliceState::Unknown,
+                    awaiting: 0,
+                    matched: false,
+                    mismatched: false,
                 });
             }
         }
@@ -117,6 +125,9 @@ impl SliceVerifier {
     /// Record that `len` bytes were written to `file_index` at `offset`.
     /// Returns the global indices of any slices that became fully filled with
     /// this write and are ready to [`verify`](Self::verify).
+    ///
+    /// A write into a slice that is already full changes bytes a verdict was
+    /// based on, so the slice goes back to `Unknown` and is returned again.
     pub fn mark_written(&mut self, file_index: usize, offset: u64, len: u64) -> Vec<usize> {
         let mut completed = Vec::new();
         let Some(&start_g) = self.file_bounds.get(file_index) else {
@@ -125,15 +136,14 @@ impl SliceVerifier {
         let end_g = self.file_bounds[file_index + 1];
         let (w0, w1) = (offset, offset + len);
         for (gi, cell) in self.cells.iter_mut().enumerate().take(end_g).skip(start_g) {
-            if cell.state != SliceState::Unknown {
-                continue;
-            }
             let ov = overlap(cell.start, cell.start + cell.len, w0, w1);
             if ov == 0 {
                 continue;
             }
             cell.filled = (cell.filled + ov).min(cell.len);
             if cell.filled == cell.len && cell.len > 0 {
+                cell.state = SliceState::Unknown;
+                cell.awaiting += 1;
                 completed.push(gi);
             }
         }
@@ -151,6 +161,10 @@ impl SliceVerifier {
     /// Verify a completed slice against its PAR2 checksums. `bytes` is the
     /// slice's actual bytes (`len` from [`slice_range`](Self::slice_range));
     /// they are zero-padded to the slice size before hashing, as PAR2 does.
+    ///
+    /// When the slice was written again while an earlier read-back was still
+    /// out, `bytes` may predate the last write. The slice then stays `Unknown`
+    /// until every read-back is in, and gets a verdict only if they agree.
     pub fn verify(&mut self, global_index: usize, bytes: &[u8]) -> SliceState {
         let slice_size = self.slice_size as usize;
         let Some(cell) = self.cells.get_mut(global_index) else {
@@ -164,11 +178,21 @@ impl SliceVerifier {
         crc.update(&padded);
         let crc = crc.finalize();
 
-        cell.state = if md5 == cell.expected.md5 && crc == cell.expected.crc32 {
-            SliceState::Verified
+        if md5 == cell.expected.md5 && crc == cell.expected.crc32 {
+            cell.matched = true;
         } else {
-            SliceState::Damaged
-        };
+            cell.mismatched = true;
+        }
+        cell.awaiting = cell.awaiting.saturating_sub(1);
+        cell.state = SliceState::Unknown;
+        if cell.awaiting == 0 {
+            cell.state = match (cell.matched, cell.mismatched) {
+                (true, false) => SliceState::Verified,
+                (false, true) => SliceState::Damaged,
+                _ => SliceState::Unknown,
+            };
+            (cell.matched, cell.mismatched) = (false, false);
+        }
         cell.state
     }
 
@@ -337,5 +361,37 @@ mod tests {
         v.mark_damaged(1);
         assert_eq!(v.states()[1], SliceState::Damaged);
         assert_eq!(v.damaged_count(), 1);
+    }
+
+    #[test]
+    fn writing_over_a_verified_slice_drops_the_verdict() {
+        let (layout, payload) = one_file(200, 100);
+        let mut v = SliceVerifier::new(&layout);
+        assert_eq!(v.mark_written(0, 0, 100), vec![0]);
+        assert_eq!(v.verify(0, &payload[..100]), SliceState::Verified);
+
+        // Another write lands on part of the slice.
+        assert_eq!(v.mark_written(0, 90, 20), vec![0]);
+        assert_eq!(v.states()[0], SliceState::Unknown);
+        let mut overwritten = payload[..100].to_vec();
+        overwritten[95] ^= 0xff;
+        assert_eq!(v.verify(0, &overwritten), SliceState::Damaged);
+
+        // The right bytes land again: the slice recovers.
+        assert_eq!(v.mark_written(0, 0, 100), vec![0]);
+        assert_eq!(v.verify(0, &payload[..100]), SliceState::Verified);
+    }
+
+    #[test]
+    fn a_stale_read_back_does_not_verify_an_overwritten_slice() {
+        let (layout, payload) = one_file(100, 100);
+        let mut v = SliceVerifier::new(&layout);
+        v.mark_written(0, 0, 100);
+        let stale = payload.clone();
+        // The slice is overwritten before the first read-back is checked.
+        v.mark_written(0, 0, 100);
+        let overwritten = vec![0xffu8; 100];
+        assert_eq!(v.verify(0, &overwritten), SliceState::Unknown);
+        assert_eq!(v.verify(0, &stale), SliceState::Unknown);
     }
 }

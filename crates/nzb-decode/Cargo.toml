@@ -1,6 +1,6 @@
 [package]
 name = "nzb-decode"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 rust-version.workspace = true
 description = "yEnc decoding, file assembly, and article cache for NZB download clients"

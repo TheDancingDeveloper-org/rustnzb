@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "nzb-decode"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "crc32fast",
  "md-5",
