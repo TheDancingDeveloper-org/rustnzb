@@ -10,7 +10,7 @@ readme = "README.md"
 
 [dependencies]
 nzb-nntp = { version = "0.2.29", path = "../nzb-nntp" }
-nzb-core = { version = "0.2.24", path = "../nzb-core" }
+nzb-core = { version = "0.2.25", path = "../nzb-core" }
 nzb-decode = { version = "0.1.10", path = "../nzb-decode" }
 
 tokio = { version = "1", features = ["full"] }

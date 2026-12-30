@@ -143,6 +143,10 @@ pub struct HistoryQuery {
     /// Only entries completed at or before this RFC 3339 timestamp.
     /// Used by multi-page exports to paginate against a stable upper bound.
     pub before: Option<String>,
+    /// Cursor tie-breaker, requires `before`. Pass the `completed_at` and `id`
+    /// of the last row received as `before` and `before_id` to get the rows
+    /// that follow it, even if earlier rows have been deleted since.
+    pub before_id: Option<String>,
     /// Include the detail-only `stages` and `server_stats` arrays on every
     /// row. Off by default: they are most of the bytes on a page, the history
     /// table never renders them, and the expanded row fetches them from
@@ -1272,6 +1276,10 @@ pub async fn h_history_list(
         ),
         None => None,
     };
+    let before_id = q.before_id.clone().filter(|id| !id.is_empty());
+    if before_id.is_some() && completed_before.is_none() {
+        return Err(ApiError::bad_request("before_id requires before"));
+    }
     let limit = q.limit.unwrap_or(50);
     let offset = q.offset.unwrap_or(0);
     let completed_since = q
@@ -1286,6 +1294,7 @@ pub async fn h_history_list(
     let status_filter = status.map(parse_history_status);
     let filter = HistoryFilter {
         completed_before,
+        before_id,
         status: status_filter.flatten(),
         category: q.category.clone().filter(|c| !c.is_empty()),
         search: q
@@ -1773,6 +1782,7 @@ pub async fn h_history_bulk(
             .days
             .map(|d| chrono::Utc::now() - chrono::Duration::days(i64::from(d))),
         completed_before: None,
+        before_id: None,
         status,
         category: body.category.filter(|c| !c.is_empty()),
         search: body
