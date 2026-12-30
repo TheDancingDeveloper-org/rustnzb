@@ -38,6 +38,49 @@ use nzb_dispatch::{
     BandwidthConfig, BandwidthLimiter, DispatchEngine, DispatchHandle, ProgressUpdate,
 };
 
+/// Marks a work directory that may hold the only copy of a completed download.
+/// The marker outlives the history row, so neither history cleanup nor the
+/// startup sweep removes the directory once nothing else refers to it.
+const RETAINED_OUTPUT_MARKER: &str = ".rustnzb-retained-output";
+
+/// Write [`RETAINED_OUTPUT_MARKER`] into `work_dir`. The file is empty so it
+/// can still be created on a full volume, a common reason for a failed move.
+/// `create_new` never follows a symlink that a download left under that name.
+fn mark_retained_work_dir(work_dir: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(work_dir.join(RETAINED_OUTPUT_MARKER))
+    {
+        Ok(marker) => marker.sync_all(),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// [`mark_retained_work_dir`] for callers that keep the directory either way.
+fn mark_retained_work_dir_or_log(work_dir: &std::path::Path) {
+    match mark_retained_work_dir(work_dir) {
+        Ok(()) => info!(
+            work_dir = %work_dir.display(),
+            "Marked retained output of a completed job"
+        ),
+        Err(e) => error!(
+            work_dir = %work_dir.display(),
+            "Failed to mark retained completed work directory: {e}"
+        ),
+    }
+}
+
+/// Whether `work_dir` carries [`RETAINED_OUTPUT_MARKER`]. Callers decide
+/// deletion with this, so a marker that cannot be inspected counts as present.
+fn is_retained_work_dir(work_dir: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(work_dir.join(RETAINED_OUTPUT_MARKER)) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 fn cleanup_terminal_work_dir(
     job_id: &str,
     work_dir: &std::path::Path,
@@ -74,6 +117,7 @@ fn cleanup_terminal_work_dir(
                         work_dir = %work_dir.display(),
                         "Retaining non-empty completed work directory after output move"
                     );
+                    mark_retained_work_dir_or_log(work_dir);
                     return;
                 }
             }
@@ -83,6 +127,7 @@ fn cleanup_terminal_work_dir(
                     work_dir = %work_dir.display(),
                     "Unable to inspect completed work directory for safe cleanup: {e}"
                 );
+                mark_retained_work_dir_or_log(work_dir);
                 return;
             }
         },
@@ -2178,6 +2223,23 @@ fn terminal_notification(job: &NzbJob, final_status: JobStatus) -> Option<Notifi
 /// notifying, so a disk stop is reported once, as a disk event.
 const POSTPROC_DISK_FULL_MESSAGE: &str = "Insufficient free disk space for post-processing";
 
+/// Points where a test can pause a history retry or a delete that races it.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryTestPoint {
+    /// A retry has picked its work directory and is about to enter the queue.
+    RetryPrepared,
+    /// A delete found a work directory unused and is about to remove it.
+    WorkDirUnreferenced,
+    /// A removed job left the queue; its work directory still exists.
+    JobUnlisted,
+    /// The caller is about to block on `history_retries`.
+    LockContended,
+}
+
+#[cfg(test)]
+type RetryTestHook = Arc<dyn Fn(RetryTestPoint) + Send + Sync>;
+
 pub struct QueueManager {
     /// Active jobs keyed by job ID.
     jobs: Mutex<HashMap<String, JobState>>,
@@ -2238,8 +2300,13 @@ pub struct QueueManager {
     max_active_downloads: AtomicUsize,
     /// History retries in flight: history entry id -> id of the job the
     /// retry enqueued. Held from the in-flight check through the enqueue so
-    /// concurrent retries of one entry admit exactly one job.
+    /// concurrent retries of one entry admit exactly one job. Everything that
+    /// deletes a work directory a retry could adopt holds it too.
+    ///
+    /// Lock order: `history_retries`, then `jobs`, then `db`.
     history_retries: Mutex<HashMap<String, String>>,
+    #[cfg(test)]
+    retry_test_hook: Mutex<Option<RetryTestHook>>,
     /// Automatically keep the queue ordered by remaining percentage.
     auto_sort_remaining_pct: AtomicBool,
     /// What admission does with an NZB matching a queued or history job.
@@ -2420,6 +2487,8 @@ impl QueueManager {
             add_tx,
             max_active_downloads: AtomicUsize::new(max_active_downloads),
             history_retries: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            retry_test_hook: Mutex::new(None),
             auto_sort_remaining_pct: AtomicBool::new(false),
             duplicate_policy: Mutex::new(DuplicatePolicy::default()),
             postproc_scripts: Mutex::new(PostProcScriptConfig::default()),
@@ -3442,7 +3511,7 @@ impl QueueManager {
         entry: &HistoryEntry,
         password: Option<String>,
     ) -> crate::nzb_core::Result<HistoryRetryOutcome> {
-        let mut retries = self.history_retries.lock();
+        let mut retries = self.lock_history_retries();
         {
             let jobs = self.jobs.lock();
             retries.retain(|_, job_id| jobs.contains_key(job_id));
@@ -3466,17 +3535,41 @@ impl QueueManager {
             original_id = %entry.id,
             "Retrying NZB from history"
         );
+        #[cfg(test)]
+        self.fire_retry_test_hook(RetryTestPoint::RetryPrepared);
         self.admit_job(job, Some(nzb_data), false)?;
         retries.insert(entry.id.clone(), job_id.clone());
         Ok(HistoryRetryOutcome::Started(job_id))
+    }
+
+    /// Serialize with history retries. A retry holds this from the moment it
+    /// picks a work directory until its job is in the queue, so whoever holds
+    /// it can check for users of a directory and delete it in one step.
+    fn lock_history_retries(&self) -> parking_lot::MutexGuard<'_, HashMap<String, String>> {
+        #[cfg(test)]
+        {
+            if let Some(guard) = self.history_retries.try_lock() {
+                return guard;
+            }
+            self.fire_retry_test_hook(RetryTestPoint::LockContended);
+        }
+        self.history_retries.lock()
+    }
+
+    #[cfg(test)]
+    fn fire_retry_test_hook(&self, point: RetryTestPoint) {
+        let hook = self.retry_test_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook(point);
+        }
     }
 
     /// Rebuild a history job for retry. Newer history rows carry a checkpoint
     /// and retain a partial work directory when at least one article was
     /// written, so the dispatcher can enqueue only unresolved articles and
     /// append them to the existing assembled files. Older rows, and rows
-    /// whose partial directory is gone, deliberately fall back to a full
-    /// retry.
+    /// whose partial directory is gone or holds the retained output of a
+    /// completed job, deliberately fall back to a full retry.
     pub fn prepare_retry_job(
         &self,
         entry: &HistoryEntry,
@@ -3514,6 +3607,7 @@ impl QueueManager {
             && std::fs::symlink_metadata(work_dir)
                 .map(|metadata| metadata.file_type().is_dir())
                 .unwrap_or(false)
+            && !is_retained_work_dir(work_dir)
         {
             apply_checkpoint(&mut job, &checkpoint);
             job.articles_failed = 0;
@@ -5016,13 +5110,6 @@ impl QueueManager {
 
         self.finalize_queue_after_history(&db, &state.job.id, history_persisted);
         prune_damage_ledger(&db);
-
-        // Enforce retention
-        if let Some(max) = *self.history_retention.lock()
-            && let Err(e) = db.history_enforce_retention(max)
-        {
-            warn!("Failed to enforce history retention: {e}");
-        }
         drop(db);
 
         if history_persisted {
@@ -5047,6 +5134,16 @@ impl QueueManager {
             });
             state.unwritten_history = Some(Box::new(history_entry));
         }
+
+        // Enforce retention only after the cleanup above: it can drop the row
+        // just written, and by then a retained directory must carry its marker.
+        let db = self.db.lock();
+        if let Some(max) = *self.history_retention.lock()
+            && let Err(e) = db.history_enforce_retention(max)
+        {
+            warn!("Failed to enforce history retention: {e}");
+        }
+        drop(db);
         history_persisted
     }
 
@@ -5653,6 +5750,9 @@ impl QueueManager {
         id: &str,
         require_existing: bool,
     ) -> crate::nzb_core::Result<()> {
+        // The job leaves the map before its work directory is deleted. A retry
+        // starting in between would see the directory as unused and adopt it.
+        let _retries = self.lock_history_retries();
         // Post-processing owns the work directory and JobState until its
         // terminal history transaction completes. Treat an external queue
         // cleanup request during this window as deferred view cleanup; do
@@ -5720,6 +5820,8 @@ impl QueueManager {
             return Err(crate::nzb_core::NzbError::JobNotFound(id.to_string()));
         }
         if let Some(state) = removed {
+            #[cfg(test)]
+            self.fire_retry_test_hook(RetryTestPoint::JobUnlisted);
             // Removing the last active job drains the queue. Checked under the
             // same lock as the removal, so only the removal that empties it
             // sees the drain.
@@ -7047,6 +7149,7 @@ impl QueueManager {
 
     /// Remove a history entry.
     pub fn history_remove(&self, id: &str) -> crate::nzb_core::Result<()> {
+        let _retries = self.lock_history_retries();
         let retained = {
             let db = self.db.lock();
             let entry = db.history_get(id)?;
@@ -7074,6 +7177,7 @@ impl QueueManager {
         removed_by: &str,
         files_deleted: bool,
     ) -> crate::nzb_core::Result<usize> {
+        let _retries = self.lock_history_retries();
         let (marked, leftovers) = {
             let db = self.db.lock();
             let leftovers: Vec<std::path::PathBuf> = ids
@@ -7142,6 +7246,7 @@ impl QueueManager {
     /// Purge every trashed entry whose undo window has closed, then reclaim
     /// the work directories only those rows still referenced.
     pub fn history_purge_expired(&self, now: DateTime<Utc>) -> crate::nzb_core::Result<usize> {
+        let _retries = self.lock_history_retries();
         let (purged, retained) = {
             let db = self.db.lock();
             let purged = db.history_purge_expired(now)?;
@@ -7163,6 +7268,7 @@ impl QueueManager {
 
     /// Clear all history.
     pub fn history_clear(&self) -> crate::nzb_core::Result<()> {
+        let _retries = self.lock_history_retries();
         let retained = {
             let db = self.db.lock();
             let had_entries = db.history_count()? != 0;
@@ -7183,15 +7289,20 @@ impl QueueManager {
         Ok(())
     }
 
-    /// Incomplete work directories a history row may have retained: its own
-    /// `incomplete/<id>` and, for a failed row, the directory its retry
-    /// checkpoint names (a retry reuses an earlier attempt's directory).
+    /// Incomplete work directories to reclaim with a history row: its own
+    /// `incomplete/<id>` and the directory its retry checkpoint names (a retry
+    /// reuses an earlier attempt's directory). None for a completed row: its
+    /// directory exists only when the output could not be moved, and may hold
+    /// the only copy.
     fn history_work_dirs(
         &self,
         db: &Database,
         id: &str,
         status: JobStatus,
     ) -> Vec<std::path::PathBuf> {
+        if status == JobStatus::Completed {
+            return Vec::new();
+        }
         let mut dirs = vec![self.incomplete_dir().join(id)];
         if status == JobStatus::Failed
             && let Ok(Some(data)) = db.history_get_retry_data(id)
@@ -7248,8 +7359,10 @@ impl QueueManager {
     }
 
     /// Remove one retained incomplete work directory once nothing references
-    /// it. Removal is confined to direct child directories of the incomplete
-    /// root and never follows a symlink out of it.
+    /// it. The caller holds `history_retries`, so no retry can adopt the
+    /// directory between the check and the removal. Removal is confined to
+    /// direct child directories of the incomplete root and never follows a
+    /// symlink out of it.
     fn remove_unreferenced_work_dir(&self, candidate: &std::path::Path, reason: &str) {
         let Ok(root) = std::fs::canonicalize(self.incomplete_dir()) else {
             return;
@@ -7268,6 +7381,14 @@ impl QueueManager {
             debug!(work_dir = %work_dir.display(), "Keeping work directory still in use");
             return;
         }
+        // A failed row can name a directory that a later, completed retry
+        // reused and could not empty.
+        if is_retained_work_dir(&work_dir) {
+            info!(work_dir = %work_dir.display(), "Keeping retained output of a completed job");
+            return;
+        }
+        #[cfg(test)]
+        self.fire_retry_test_hook(RetryTestPoint::WorkDirUnreferenced);
         let size_bytes = tree_size(&work_dir);
         match std::fs::remove_dir_all(&work_dir) {
             Ok(()) => info!(
@@ -7283,16 +7404,84 @@ impl QueueManager {
         }
     }
 
+    /// Mark the work directories that completed history rows retained before
+    /// the marker existed, or whose marker could not be written. Returns every
+    /// such directory, so the sweep keeps one even if marking it fails again.
+    /// Directories a queue job uses are left to that job.
+    fn mark_completed_work_dirs(
+        &self,
+        root: &std::path::Path,
+    ) -> crate::nzb_core::Result<HashSet<std::path::PathBuf>> {
+        let mut unmarked = HashSet::new();
+        for entry in std::fs::read_dir(root)? {
+            let Some(work_dir) = incomplete_child_dir(root, &entry?.path()) else {
+                continue;
+            };
+            let is_empty =
+                std::fs::read_dir(&work_dir).is_ok_and(|mut entries| entries.next().is_none());
+            if !is_empty && !is_retained_work_dir(&work_dir) {
+                unmarked.insert(work_dir);
+            }
+        }
+
+        let mut retained = HashSet::new();
+        if !unmarked.is_empty() {
+            let db = self.db.lock();
+            for job in db.queue_list()? {
+                if let Some(work_dir) = incomplete_child_dir(root, &job.work_dir) {
+                    unmarked.remove(&work_dir);
+                }
+            }
+            let mut completed = db.history_summaries(&HistoryFilter::default())?;
+            completed.extend(db.history_trashed_summaries()?);
+            completed.retain(|entry| entry.status == JobStatus::Completed);
+            for entry in &completed {
+                if let Some(work_dir) = incomplete_child_dir(root, &root.join(&entry.id))
+                    && unmarked.remove(&work_dir)
+                {
+                    retained.insert(work_dir);
+                }
+            }
+            // A completed retry may have used an earlier attempt's directory,
+            // which only its checkpoint names.
+            for entry in &completed {
+                if unmarked.is_empty() {
+                    break;
+                }
+                if let Some(data) = db.history_get_retry_data(&entry.id)?
+                    && let Some(work_dir) = retry_checkpoint_work_dir(&data)
+                    && let Some(work_dir) = incomplete_child_dir(root, &work_dir)
+                    && unmarked.remove(&work_dir)
+                {
+                    retained.insert(work_dir);
+                }
+            }
+        }
+        for work_dir in &retained {
+            mark_retained_work_dir_or_log(work_dir);
+        }
+        Ok(retained)
+    }
+
     /// Remove incomplete work directories that no queue job or history row
     /// references, such as partial downloads whose history was deleted while
     /// the process was down. Only direct child directories of the incomplete
     /// root whose names are job ids are considered; files, symlinks, other
-    /// directories, and the root itself are kept. Runs at startup, before any
-    /// job can create a new work directory.
+    /// directories, the root itself, and the marked output of completed jobs
+    /// are kept. Runs at startup, before any job can create a new work
+    /// directory.
     fn sweep_orphaned_work_dirs(&self) {
         let incomplete = self.incomplete_dir();
         let Ok(root) = std::fs::canonicalize(&incomplete) else {
             return;
+        };
+        // Before anything is deleted, and while the rows still exist.
+        let completed = match self.mark_completed_work_dirs(&root) {
+            Ok(completed) => completed,
+            Err(e) => {
+                warn!("Skipping orphan sweep: completed work directories are unknown: {e}");
+                return;
+            }
         };
         let Ok(entries) = std::fs::read_dir(&root) else {
             return;
@@ -7308,7 +7497,10 @@ impl QueueManager {
             let Some(work_dir) = incomplete_child_dir(&root, &entry.path()) else {
                 continue;
             };
-            if referenced.contains(&work_dir) {
+            if referenced.contains(&work_dir)
+                || completed.contains(&work_dir)
+                || is_retained_work_dir(&work_dir)
+            {
                 continue;
             }
             let size_bytes = tree_size(&work_dir);
@@ -11715,6 +11907,340 @@ mod global_pause_tests {
             std::fs::read_to_string(&marker).expect("hook should have run and written marker");
         let files: Vec<String> = serde_json::from_str(&saw).expect("SAB_FILES json");
         assert_eq!(files, vec!["payload.rar".to_string()]);
+    }
+
+    const RETAINED_ID: &str = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+    const RETRIED_ID: &str = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f";
+
+    /// Finish a job in `work_dir` whose output cannot be moved: a regular file
+    /// stands where the complete root belongs.
+    fn finish_with_failed_move(
+        manager: &QueueManager,
+        dir: &std::path::Path,
+        id: &str,
+        work_dir: &std::path::Path,
+    ) {
+        let mut completed = job(id, JobStatus::Completed, dir);
+        completed.work_dir = work_dir.to_path_buf();
+        std::fs::create_dir_all(work_dir).unwrap();
+        std::fs::write(work_dir.join("video.mkv"), b"only copy").unwrap();
+        std::fs::write(dir.join("complete"), b"not a directory").unwrap();
+        insert_job(manager, completed);
+        manager.move_to_history(manager.jobs.lock().get_mut(id).unwrap(), Vec::new());
+        manager.jobs.lock().remove(id);
+        std::fs::remove_file(dir.join("complete")).unwrap();
+    }
+
+    fn restart(manager: Arc<QueueManager>, dir: &std::path::Path) -> Arc<QueueManager> {
+        drop(manager);
+        let restarted = file_manager(dir);
+        restarted.restore_from_db().unwrap();
+        restarted
+    }
+
+    /// GH #448: `cleanup` drops a completed row whose output could not be
+    /// moved. The files must outlive both the row and later restarts, also
+    /// when the directory predates the retention marker.
+    fn assert_retained_output_survives(cleanup: fn(&QueueManager, &std::path::Path)) {
+        for pre_upgrade in [false, true] {
+            let tempdir = tempfile::tempdir().unwrap();
+            let dir = tempdir.path();
+            let work_dir = dir.join("incomplete").join(RETAINED_ID);
+            let marker = work_dir.join(".rustnzb-retained-output");
+            let mut manager = file_manager(dir);
+            finish_with_failed_move(&manager, dir, RETAINED_ID, &work_dir);
+            if pre_upgrade {
+                let _ = std::fs::remove_file(&marker);
+                manager = restart(manager, dir);
+            }
+
+            cleanup(&manager, dir);
+            assert!(manager.history_get(RETAINED_ID).unwrap().is_none());
+            assert!(
+                work_dir.join("video.mkv").exists(),
+                "history cleanup removed the only copy (pre_upgrade: {pre_upgrade})"
+            );
+            for _ in 0..2 {
+                manager = restart(manager, dir);
+                assert!(
+                    work_dir.join("video.mkv").exists(),
+                    "a restart removed the only copy (pre_upgrade: {pre_upgrade})"
+                );
+            }
+            assert!(marker.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_output_survives_history_remove_and_restart() {
+        assert_retained_output_survives(|manager, _| manager.history_remove(RETAINED_ID).unwrap());
+    }
+
+    #[tokio::test]
+    async fn retained_output_survives_history_clear_and_restart() {
+        assert_retained_output_survives(|manager, _| manager.history_clear().unwrap());
+    }
+
+    #[tokio::test]
+    async fn retained_output_survives_trash_expiry_and_restart() {
+        assert_retained_output_survives(|manager, _| {
+            let now = Utc::now();
+            let trashed = manager.history_trash(&[RETAINED_ID.into()], now).unwrap();
+            assert_eq!(trashed.len(), 1);
+            let later = now + chrono::Duration::hours(1);
+            assert_eq!(manager.history_purge_expired(later).unwrap(), 1);
+        });
+    }
+
+    #[tokio::test]
+    async fn retained_output_survives_retention_and_restart() {
+        assert_retained_output_survives(|manager, dir| {
+            manager.set_history_retention(Some(1));
+            let mut newer = job("newer", JobStatus::Completed, dir);
+            newer.completed_at = Some(Utc::now() + chrono::Duration::hours(1));
+            insert_job(manager, newer);
+            manager.move_to_history(manager.jobs.lock().get_mut("newer").unwrap(), Vec::new());
+            manager.jobs.lock().remove("newer");
+        });
+    }
+
+    /// A retry reuses the failed attempt's directory. When it completes but
+    /// cannot move its output, that directory is named by the failed row too.
+    #[tokio::test]
+    async fn deleting_a_failed_entry_keeps_the_output_its_completed_retry_retained() {
+        for pre_upgrade in [false, true] {
+            let tempdir = tempfile::tempdir().unwrap();
+            let dir = tempdir.path();
+            let mut manager = file_manager(dir);
+            let (failed, work_dir) = password_failure(&manager, dir, RETAINED_ID);
+            finish_with_failed_move(&manager, dir, RETRIED_ID, &work_dir);
+            if pre_upgrade {
+                let _ = std::fs::remove_file(work_dir.join(".rustnzb-retained-output"));
+                manager = restart(manager, dir);
+            }
+
+            // Retrying the failed entry must not write into the retained output.
+            manager.pause_all();
+            let HistoryRetryOutcome::Started(retry) = manager.retry_history_entry(&failed).unwrap()
+            else {
+                panic!("retry did not start");
+            };
+            assert_ne!(manager.get_job(&retry).unwrap().work_dir, work_dir);
+
+            manager.history_remove(RETAINED_ID).unwrap();
+            manager.history_remove(RETRIED_ID).unwrap();
+            restart(manager, dir);
+            assert!(work_dir.join("video.mkv").exists());
+        }
+    }
+
+    /// A failed history entry that only lacks its archive password, and the
+    /// downloaded files kept for its retry.
+    fn password_failure(
+        manager: &QueueManager,
+        dir: &std::path::Path,
+        id: &str,
+    ) -> (HistoryEntry, std::path::PathBuf) {
+        let mut failed = nzb_parser::parse_nzb("Locked", DUPLICATE_NZB).unwrap();
+        failed.id = id.to_string();
+        failed.category = "Default".into();
+        failed.status = JobStatus::Failed;
+        failed.error_message = Some("Password required".into());
+        failed.work_dir = dir.join("incomplete").join(id);
+        failed.output_dir = dir.join("complete").join("Locked");
+        failed.files[0].articles[0].downloaded = true;
+        failed.articles_downloaded = 1;
+        failed.downloaded_bytes = 100;
+        let work_dir = failed.work_dir.clone();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(work_dir.join("show.rar"), b"downloaded").unwrap();
+        insert_job(manager, failed);
+        {
+            let mut jobs = manager.jobs.lock();
+            let state = jobs.get_mut(id).unwrap();
+            state.nzb_data = Some(DUPLICATE_NZB.to_vec());
+            state.failure_code = Some(JobFailureCode::ArchivePasswordRequired);
+            manager.move_to_history(state, Vec::new());
+            jobs.remove(id);
+        }
+        assert!(work_dir.join("show.rar").exists());
+        (manager.history_get(id).unwrap().unwrap(), work_dir)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Second {
+        WaitedForFirst,
+        RanDuringFirst,
+    }
+
+    /// Run `first` and pause it at `point`. Start `second` on another thread
+    /// and resume `first` as soon as `second` either blocks on
+    /// `history_retries` or finishes, so no outcome depends on timing.
+    fn race<A, B: Send + 'static>(
+        manager: &Arc<QueueManager>,
+        point: RetryTestPoint,
+        first: impl FnOnce(&Arc<QueueManager>) -> A,
+        second: impl FnOnce(&Arc<QueueManager>) -> B + Send + 'static,
+    ) -> (A, B, Second) {
+        let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+        let progress_rx = Mutex::new(progress_rx);
+        let second = Mutex::new(Some(second));
+        let started = Arc::new(Mutex::new(None));
+        let runtime = tokio::runtime::Handle::current();
+        let hook: RetryTestHook = {
+            let (manager, started) = (Arc::downgrade(manager), Arc::clone(&started));
+            Arc::new(move |at| {
+                if at == RetryTestPoint::LockContended {
+                    progress_tx.send(Second::WaitedForFirst).unwrap();
+                    return;
+                }
+                if at != point {
+                    return;
+                }
+                let Some(second) = second.lock().take() else {
+                    return;
+                };
+                let (manager, runtime) = (manager.upgrade().unwrap(), runtime.clone());
+                let done = progress_tx.clone();
+                let thread = std::thread::spawn(move || {
+                    let _runtime = runtime.enter();
+                    let result = second(&manager);
+                    let _ = done.send(Second::RanDuringFirst);
+                    result
+                });
+                // The timeout only turns a deadlock into a failure.
+                let progress = progress_rx
+                    .lock()
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("the second operation neither blocked nor finished");
+                *started.lock() = Some((thread, progress));
+            })
+        };
+        *manager.retry_test_hook.lock() = Some(hook);
+        let first = first(manager);
+        let (thread, progress) = started.lock().take().expect("the pause point was reached");
+        let second = thread.join().unwrap();
+        *manager.retry_test_hook.lock() = None;
+        (first, second, progress)
+    }
+
+    type HistoryDelete = fn(&Arc<QueueManager>);
+
+    /// Every history operation that deletes work directories, and whether it
+    /// also drops the row.
+    const HISTORY_DELETES: [(&str, bool, HistoryDelete); 4] = [
+        ("remove", true, |manager| {
+            manager.history_remove(RETAINED_ID).unwrap();
+        }),
+        ("clear", true, |manager| manager.history_clear().unwrap()),
+        ("purge", true, |manager| {
+            let now = Utc::now();
+            manager.history_trash(&[RETAINED_ID.into()], now).unwrap();
+            let later = now + chrono::Duration::hours(1);
+            assert_eq!(manager.history_purge_expired(later).unwrap(), 1);
+        }),
+        ("client removal", false, |manager| {
+            let ids = [RETAINED_ID.to_string()];
+            let marked = manager.history_mark_client_removed(&ids, "Sonarr", true);
+            assert_eq!(marked.unwrap(), 1);
+        }),
+    ];
+
+    /// GH #449: a delete that arrives after a retry picked the retained
+    /// directory waits until the retry is queued, then leaves it alone.
+    #[tokio::test]
+    async fn history_delete_waits_for_a_retry_that_adopted_the_work_dir() {
+        for (name, _, delete) in HISTORY_DELETES {
+            let (manager, tempdir) = manager();
+            manager.pause_all();
+            let (entry, work_dir) = password_failure(&manager, tempdir.path(), RETAINED_ID);
+
+            let (retry, (), order) = race(
+                &manager,
+                RetryTestPoint::RetryPrepared,
+                |manager| manager.retry_history_entry(&entry).unwrap(),
+                delete,
+            );
+
+            let HistoryRetryOutcome::Started(retry) = retry else {
+                panic!("{name}: retry did not start: {retry:?}");
+            };
+            let retry = manager.get_job(&retry).unwrap();
+            assert_eq!(retry.work_dir, work_dir, "{name}");
+            assert_eq!(retry.articles_downloaded, 1, "{name}");
+            assert!(
+                work_dir.join("show.rar").exists(),
+                "{name}: the files the retry counts as downloaded are gone"
+            );
+            assert_eq!(order, Second::WaitedForFirst, "{name}");
+        }
+    }
+
+    /// GH #449: a retry that arrives while a delete is removing the directory
+    /// waits, and then sees neither the row nor the directory.
+    #[tokio::test]
+    async fn history_retry_waits_for_a_delete_in_progress() {
+        for (name, drops_row, delete) in HISTORY_DELETES {
+            let (manager, tempdir) = manager();
+            manager.pause_all();
+            let (entry, work_dir) = password_failure(&manager, tempdir.path(), RETAINED_ID);
+
+            let ((), retry, order) = race(
+                &manager,
+                RetryTestPoint::WorkDirUnreferenced,
+                delete,
+                move |manager| manager.retry_history_entry(&entry).unwrap(),
+            );
+
+            assert!(!work_dir.exists(), "{name}");
+            match retry {
+                HistoryRetryOutcome::NoNzbData if drops_row => {
+                    assert_eq!(manager.queue_size(), 0, "{name}");
+                }
+                // The row stays, so the retry starts over in a new directory.
+                HistoryRetryOutcome::Started(retry) if !drops_row => {
+                    let retry = manager.get_job(&retry).unwrap();
+                    assert_ne!(retry.work_dir, work_dir, "{name}");
+                    assert_eq!(retry.articles_downloaded, 0, "{name}");
+                    assert!(retry.work_dir.is_dir(), "{name}");
+                }
+                other => panic!("{name}: unexpected outcome {other:?}"),
+            }
+            assert_eq!(order, Second::WaitedForFirst, "{name}");
+        }
+    }
+
+    /// Removing a queued retry deletes the directory it adopted. A second
+    /// retry of the same entry must not adopt that directory in between.
+    #[tokio::test]
+    async fn history_retry_waits_for_a_queue_removal_in_progress() {
+        let (manager, tempdir) = manager();
+        manager.pause_all();
+        let (entry, work_dir) = password_failure(&manager, tempdir.path(), RETAINED_ID);
+        let HistoryRetryOutcome::Started(first) = manager.retry_history_entry(&entry).unwrap()
+        else {
+            panic!("first retry did not start");
+        };
+        assert_eq!(manager.get_job(&first).unwrap().work_dir, work_dir);
+
+        let ((), retry, order) = race(
+            &manager,
+            RetryTestPoint::JobUnlisted,
+            |manager| manager.remove_job(&first).unwrap(),
+            move |manager| manager.retry_history_entry(&entry).unwrap(),
+        );
+
+        let HistoryRetryOutcome::Started(retry) = retry else {
+            panic!("second retry did not start: {retry:?}");
+        };
+        let retry = manager.get_job(&retry).unwrap();
+        assert!(!work_dir.exists());
+        assert!(
+            retry.work_dir.is_dir(),
+            "the second retry's work directory was deleted under it"
+        );
+        assert_eq!(retry.articles_downloaded, 0);
+        assert_eq!(order, Second::WaitedForFirst);
     }
 }
 
