@@ -113,42 +113,61 @@ impl DirWatcher {
             let path = entry.path();
             if Self::is_nzb_file(&path) {
                 self.process_file(&path).await;
-            } else if path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().ends_with(LEGACY_CLAIM_SUFFIX))
-            {
-                warn!(
-                    file = %path.display(),
-                    "Found a claimed NZB left by an interrupted run of an earlier version; it may already be queued, so it is not imported again. Remove the {LEGACY_CLAIM_SUFFIX} suffix from its name to retry."
-                );
             }
         }
     }
 
-    /// Report files that an interrupted run, or a failed final move, left in
-    /// `processing/`. They may already be queued, so they are not imported.
-    fn warn_about_leftover_claims(&self) {
+    /// Log a warning for each file that an interrupted run, or a failed final
+    /// move, left claimed in `processing/`, or beside the watched files by an
+    /// earlier version. They may already be queued, so they are not imported.
+    /// Returns the files found.
+    fn warn_about_leftover_claims(&self) -> Vec<PathBuf> {
+        let mut leftovers = Vec::new();
+
         let claim_root = self.watch_dir.join(CLAIM_DIR);
-        let claims = match std::fs::read_dir(&claim_root) {
-            Ok(claims) => claims,
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    warn!(error = %e, dir = %claim_root.display(), "Failed to check for claimed NZBs left by an interrupted run");
+        match std::fs::read_dir(&claim_root) {
+            Ok(claims) => {
+                for claim in claims.flatten() {
+                    let Ok(files) = std::fs::read_dir(claim.path()) else {
+                        continue;
+                    };
+                    for file in files.flatten() {
+                        let path = file.path();
+                        warn!(
+                            file = %path.display(),
+                            "Found a claimed NZB left by an interrupted run; it may already be queued, so it is not imported again. Move it back into the watch folder to retry."
+                        );
+                        leftovers.push(path);
+                    }
                 }
-                return;
             }
-        };
-        for claim in claims.flatten() {
-            let Ok(files) = std::fs::read_dir(claim.path()) else {
-                continue;
-            };
-            for file in files.flatten() {
-                warn!(
-                    file = %file.path().display(),
-                    "Found a claimed NZB left by an interrupted run; it may already be queued, so it is not imported again. Move it back into the watch folder to retry."
-                );
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                warn!(error = %e, dir = %claim_root.display(), "Failed to check for claimed NZBs left by an interrupted run");
             }
         }
+
+        // An unreadable watch folder is reported by the caller.
+        for entry in std::fs::read_dir(&self.watch_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(LEGACY_CLAIM_SUFFIX)
+            {
+                let path = entry.path();
+                warn!(
+                    file = %path.display(),
+                    "Found a claimed NZB left by an interrupted run of an earlier version; it may already be queued, so it is not imported again. Remove the {LEGACY_CLAIM_SUFFIX} suffix from its name to retry."
+                );
+                leftovers.push(path);
+            }
+        }
+
+        leftovers
     }
 
     /// Wait until `path` stops changing: its size and modification time
@@ -704,37 +723,26 @@ mod tests {
     }
 
     /// #450: leftovers of an interrupted run, in the current and the earlier
-    /// layout, are reported at startup but neither imported nor touched.
+    /// layout, are found at startup but neither imported nor touched.
     #[tokio::test]
     async fn leftover_claims_are_reported_and_not_imported_again() {
-        use tracing_subscriber::layer::SubscriberExt as _;
-
         let fixture = Fixture::new();
         let claim = "processing/6f1c2a52-6d0e-4f7e-9d43-0f6b0a3f7a11";
         let current = fixture.put(claim, "left.nzb", &nzb("left"));
         let legacy = fixture.put("", "old.nzb.processing", &nzb("old"));
 
-        let logs = crate::log_buffer::LogBuffer::new();
-        let subscriber = tracing_subscriber::registry()
-            .with(crate::log_buffer::LogBufferLayer::new(logs.clone()));
-        let guard = tracing::subscriber::set_default(subscriber);
-        fixture.scan().await;
-        drop(guard);
+        // The returned paths, not captured logs: tracing caches per process
+        // whether a callsite is enabled, so parallel tests would interfere.
+        let watcher = DirWatcher::new(fixture.watch_dir.clone(), fixture.queue.clone());
+        assert_eq!(
+            watcher.warn_about_leftover_claims(),
+            [current.clone(), legacy.clone()]
+        );
 
+        fixture.scan().await;
         assert_eq!(fixture.queue.queue_size(), 0);
         assert_eq!(std::fs::read(&current).unwrap(), nzb("left"));
         assert_eq!(std::fs::read(&legacy).unwrap(), nzb("old"));
-        let warnings: Vec<_> = logs.warnings(10).into_iter().map(|w| w.message).collect();
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        for advice in [
-            "Move it back into the watch folder",
-            "Remove the .processing suffix",
-        ] {
-            assert!(
-                warnings.iter().any(|warning| warning.contains(advice)),
-                "{warnings:?}"
-            );
-        }
     }
 
     /// #419: names up to the filesystem limit are imported and kept.
