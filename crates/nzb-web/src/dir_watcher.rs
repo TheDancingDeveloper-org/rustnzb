@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
-use crate::nzb_archive::extract_nzbs;
+use crate::nzb_archive::{extract_nzbs, run_extraction};
 use crate::nzb_core::models::NzbJob;
 use crate::queue_manager::QueueManager;
 
@@ -321,7 +321,7 @@ impl DirWatcher {
 
         let parsed = {
             let (path, name) = (path.clone(), name.to_os_string());
-            tokio::task::spawn_blocking(move || Self::read_nzbs(&path, &name))
+            run_extraction(move || Self::read_nzbs(&path, &name))
                 .await
                 .unwrap_or_else(|e| Err(format!("reading it was interrupted: {e}")))
         };
@@ -893,6 +893,34 @@ mod tests {
             fixture.scan().await;
             assert_eq!(fixture.job_names(), [expected], "{member}");
         }
+    }
+
+    /// #409: a watched archive is unpacked off the async worker. On this
+    /// single-threaded runtime, unpacking inline would starve `other`.
+    #[tokio::test]
+    async fn unpacking_does_not_block_other_tasks() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let started_tx = parking_lot::Mutex::new(Some(started_tx));
+        let release_rx = parking_lot::Mutex::new(release_rx);
+        crate::nzb_archive::test_hooks::on_extract("watch-blocking.zip", move || {
+            if let Some(started) = started_tx.lock().take() {
+                let _ = started.send(());
+            }
+            release_rx
+                .lock()
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("no other task ran while the archive was unpacked");
+        });
+
+        let fixture = Fixture::new();
+        fixture.put("", "watch-blocking.zip", &zip_of(&["Watched.nzb"]));
+        let other = async {
+            started_rx.await.expect("extraction started");
+            release_tx.send(()).expect("extraction is waiting");
+        };
+        tokio::join!(fixture.scan(), other);
+        assert_eq!(fixture.job_names(), ["Watched"]);
     }
 
     /// #415: a name that is not valid UTF-8 is imported, in every supported
