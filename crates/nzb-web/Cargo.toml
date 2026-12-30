@@ -1,6 +1,6 @@
 [package]
 name = "nzb-web"
-version = "0.4.26"
+version = "0.4.27"
 edition = "2024"
 rust-version.workspace = true
 description = "Usenet download engine: queue management, download orchestration, and background services"

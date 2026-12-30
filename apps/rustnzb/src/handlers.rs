@@ -452,8 +452,10 @@ pub struct StatusResponse {
     pub speed_limit_bps: u64,
     pub queue_size: usize,
     pub post_processing: PostProcessingStatus,
+    /// Free space on the completed-downloads volume. Also 0 if unknown, in
+    /// which case `disk_space_total` is 0 too.
     pub disk_space_free: u64,
-    /// Total filesystem capacity, 0 if unknown (see `get_disk_space_total`).
+    /// Total filesystem capacity, 0 if unknown.
     pub disk_space_total: u64,
     pub min_free_space_bytes: u64,
     pub pause_remaining_secs: Option<i64>,
@@ -1878,6 +1880,10 @@ pub async fn h_status(
     let qm = &state.queue_manager;
     let config = state.config();
     let postproc = qm.postproc_resource_snapshot();
+    // A failed query is reported as (0, 0): clients read a zero total as
+    // "unknown" rather than as a full disk.
+    let (disk_space_free, disk_space_total) =
+        nzb_web::disk_space::disk_space(&config.general.complete_dir).unwrap_or_default();
     Ok(Json(StatusResponse {
         version: env!("RUSTNZB_BUILD_VERSION"),
         paused: qm.is_paused(),
@@ -1896,8 +1902,8 @@ pub async fn h_status(
             max_repairs: config.general.max_repair_workers.max(1),
             max_extractions: config.general.max_extract_workers.max(1),
         },
-        disk_space_free: get_disk_space_free(&config.general.complete_dir),
-        disk_space_total: get_disk_space_total(&config.general.complete_dir),
+        disk_space_free,
+        disk_space_total,
         min_free_space_bytes: qm.min_free_space(),
         pause_remaining_secs: qm.pause_remaining_secs(),
         #[cfg(feature = "webdav")]
@@ -5518,64 +5524,6 @@ pub async fn h_global_statistics(
 ) -> Result<Json<nzb_web::GlobalStatisticsData>, ApiError> {
     let servers = state.config().servers.clone();
     Ok(Json(state.queue_manager.global_statistics(&servers)))
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Get free disk space for a path (returns 0 on error).
-fn get_disk_space_free(path: &std::path::Path) -> u64 {
-    get_disk_space(path).0
-}
-
-/// Get total disk space for a path's filesystem (returns 0 on error or
-/// unsupported platform — the UI treats 0 as "unknown" and hides any
-/// usage bar derived from it rather than showing a bogus percentage).
-fn get_disk_space_total(path: &std::path::Path) -> u64 {
-    get_disk_space(path).1
-}
-
-/// Get (free, total) disk space in bytes for the filesystem containing
-/// `path`. Returns `(0, 0)` on error or on platforms without a `statvfs`
-/// equivalent wired up (currently: everything but Unix).
-// Deliberate exception, kept as `allow` rather than `expect`. The attribute is
-// live only on `cfg(not(unix))`, where `path` is unused because the body is the
-// `(0, 0)` stub; on Unix the same variable is read by the statvfs branch, so the
-// lint does not fire. An `expect` cannot be verified from Linux: it would be
-// unfulfilled on Unix and break the non-Unix build under `-D warnings`.
-#[cfg_attr(not(unix), allow(unused_variables))]
-fn get_disk_space(path: &std::path::Path) -> (u64, u64) {
-    #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::mem::MaybeUninit;
-        let c_path = match CString::new(path.to_string_lossy().as_bytes()) {
-            Ok(p) => p,
-            Err(_) => return (0, 0),
-        };
-        unsafe {
-            let mut stat = MaybeUninit::<libc::statvfs>::uninit();
-            if libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) == 0 {
-                let stat = stat.assume_init();
-                #[expect(
-                    clippy::unnecessary_cast,
-                    reason = "statvfs fields are u32 on macOS and u64 on Linux, so the cast to u64 is required on one platform and a no-op clippy flags on the other"
-                )]
-                let frsize = stat.f_frsize as u64;
-                #[expect(
-                    clippy::unnecessary_cast,
-                    reason = "same cross-platform statvfs width difference as f_frsize above"
-                )]
-                return (stat.f_bavail as u64 * frsize, stat.f_blocks as u64 * frsize);
-            }
-        }
-        (0, 0)
-    }
-    #[cfg(not(unix))]
-    {
-        (0, 0)
-    }
 }
 
 // ---------------------------------------------------------------------------

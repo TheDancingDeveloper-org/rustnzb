@@ -1598,10 +1598,11 @@ fn sab_speedlimit_percent(speed_limit_bps: u64) -> &'static str {
 
 /// SABnzbd's disk-space values for the filesystem holding `dir`: free and
 /// total space in GiB formatted `%.2f` (`diskspaceN` / `diskspacetotalN`),
-/// and the free space in human units (`diskspaceN_norm`).
+/// and the free space in human units (`diskspaceN_norm`). All are zero when
+/// the space cannot be read.
 fn sab_disk_space(dir: &std::path::Path) -> (String, String, String) {
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let (free, total) = crate::queue_manager::disk_space(dir);
+    let (free, total) = crate::disk_space::disk_space(dir).unwrap_or_default();
     (
         format!("{:.2}", free as f64 / GIB),
         format!("{:.2}", total as f64 / GIB),
