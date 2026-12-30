@@ -37,6 +37,7 @@ use crate::log_buffer::LogBuffer;
 use crate::notifications::{NotificationEvent, NotificationKind, Notifier};
 use nzb_dispatch::{
     BandwidthConfig, BandwidthLimiter, DispatchEngine, DispatchHandle, ProgressUpdate,
+    ServerHealthSnapshot,
 };
 
 #[cfg(test)]
@@ -2622,6 +2623,11 @@ impl QueueManager {
     /// is `<= limit` by construction.
     pub fn connection_snapshot(&self) -> Vec<(String, usize, usize)> {
         self.dispatch.connection_snapshot()
+    }
+
+    /// Circuit-breaker state by server id; unlisted servers are healthy.
+    pub(crate) fn server_health_snapshot(&self) -> Vec<(String, ServerHealthSnapshot)> {
+        self.dispatch.server_health_snapshot()
     }
 
     /// Per-server `(server_id, transferring, limit)` triples: sockets in the
