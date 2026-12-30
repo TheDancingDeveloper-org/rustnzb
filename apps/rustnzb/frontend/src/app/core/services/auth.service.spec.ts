@@ -90,6 +90,53 @@ describe('AuthService', () => {
     expect(received).toEqual(['access-1', 'access-1']);
   });
 
+  it.each(['logout', 'clearTokens'] as const)(
+    'discards a refresh response that arrives after %s',
+    (endSession) => {
+      service.login('alice', 'secret').subscribe();
+      expect(service.authenticated()).toBe(true);
+      const response = new Subject<TokenResponse>();
+      http.post.mockReturnValueOnce(response);
+      const received = vi.fn();
+      const failed = vi.fn();
+      service.refresh().subscribe({ next: received, error: failed });
+
+      service[endSession]();
+      response.next({ ...TOKENS, access_token: 'access-2', refresh_token: 'refresh-2' });
+      response.complete();
+
+      expect(localStorage.length).toBe(0);
+      expect(service.isLoggedIn()).toBe(false);
+      expect(service.authenticated()).toBe(false);
+      expect(received).not.toHaveBeenCalled();
+      expect(failed).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('does not share a refresh across sessions', () => {
+    const before = new Subject<TokenResponse>();
+    const after = new Subject<TokenResponse>();
+    http.post.mockReturnValueOnce(before);
+    localStorage.setItem('refresh_token', 'refresh-before');
+    service.refresh().subscribe({ error: () => undefined });
+    service.clearTokens();
+
+    http.post.mockReturnValueOnce(after);
+    localStorage.setItem('refresh_token', 'refresh-after');
+    service.refresh().subscribe();
+    before.next({ ...TOKENS, refresh_token: 'refresh-stale' });
+    before.complete();
+    expect(localStorage.getItem('refresh_token')).toBe('refresh-after');
+
+    // The second request is still the one in flight, and its result counts.
+    service.refresh().subscribe();
+    expect(http.post).toHaveBeenCalledTimes(2);
+    after.next(TOKENS);
+    after.complete();
+    expect(localStorage.getItem('refresh_token')).toBe('refresh-1');
+    expect(service.authenticated()).toBe(true);
+  });
+
   it('does not treat a stored token as authenticated until the server confirms it', async () => {
     localStorage.setItem('access_token', 'stored');
     service = new AuthService(http as unknown as HttpClient);

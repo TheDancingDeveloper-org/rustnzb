@@ -12,7 +12,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -27,11 +27,25 @@ struct TokenEntry {
     session: u64,
 }
 
+/// Every token the store knows about. One lock guards all of it, so an
+/// operation that touches several maps is a single critical section.
+#[derive(Default)]
+struct Tokens {
+    access: HashMap<String, TokenEntry>,
+    refresh: HashMap<String, TokenEntry>,
+    /// Refresh tokens already redeemed, kept until their original expiry. They
+    /// cannot be redeemed again but still identify their login session.
+    spent_refresh: HashMap<String, TokenEntry>,
+}
+
 #[derive(Default)]
 pub struct TokenStore {
-    access_tokens: RwLock<HashMap<String, TokenEntry>>,
-    refresh_tokens: RwLock<HashMap<String, TokenEntry>>,
+    tokens: Mutex<Tokens>,
     next_session: AtomicU64,
+    /// Runs once inside [`TokenStore::refresh`], after the old token is spent
+    /// and before the new pair is issued, so tests can pause it there.
+    #[cfg(test)]
+    mid_refresh: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -64,34 +78,20 @@ fn generate_token() -> String {
     hex::encode(bytes)
 }
 
-impl TokenStore {
-    pub fn new() -> Self {
-        Self {
-            access_tokens: RwLock::new(HashMap::new()),
-            refresh_tokens: RwLock::new(HashMap::new()),
-            next_session: AtomicU64::new(0),
-        }
-    }
-
-    /// Issue tokens for a new login session.
-    pub fn create_tokens(&self) -> TokenResponse {
-        let session = self.next_session.fetch_add(1, Ordering::Relaxed);
-        self.issue_tokens(session)
-    }
-
-    fn issue_tokens(&self, session: u64) -> TokenResponse {
+impl Tokens {
+    fn issue_tokens(&mut self, session: u64) -> TokenResponse {
         let access_token = generate_token();
         let refresh_token = generate_token();
         let now = Instant::now();
 
-        self.access_tokens.write().insert(
+        self.access.insert(
             access_token.clone(),
             TokenEntry {
                 expires_at: now + ACCESS_TOKEN_TTL,
                 session,
             },
         );
-        self.refresh_tokens.write().insert(
+        self.refresh.insert(
             refresh_token.clone(),
             TokenEntry {
                 expires_at: now + REFRESH_TOKEN_TTL,
@@ -107,79 +107,91 @@ impl TokenStore {
         }
     }
 
+    /// Login session of an access token or of a live or spent refresh token.
+    fn session_of_any(&self, token: &str) -> Option<u64> {
+        self.access
+            .get(token)
+            .or_else(|| self.refresh.get(token))
+            .or_else(|| self.spent_refresh.get(token))
+            .map(|entry| entry.session)
+    }
+
+    fn retain(&mut self, keep: impl Fn(&TokenEntry) -> bool) {
+        self.access.retain(|_, entry| keep(entry));
+        self.refresh.retain(|_, entry| keep(entry));
+        self.spent_refresh.retain(|_, entry| keep(entry));
+    }
+}
+
+impl TokenStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Issue tokens for a new login session.
+    pub fn create_tokens(&self) -> TokenResponse {
+        let session = self.next_session.fetch_add(1, Ordering::Relaxed);
+        self.tokens.lock().issue_tokens(session)
+    }
+
     pub fn validate_access_token(&self, token: &str) -> bool {
         self.session_of(token).is_some()
     }
 
     /// Login session of a live access token, if it has not expired.
     pub fn session_of(&self, token: &str) -> Option<u64> {
-        let tokens = self.access_tokens.read();
+        let tokens = self.tokens.lock();
         tokens
+            .access
             .get(token)
             .and_then(|entry| (entry.expires_at > Instant::now()).then_some(entry.session))
     }
 
+    /// Redeem a refresh token once for a new token pair of the same session.
+    ///
+    /// Spending the old token and issuing the new pair happen under one lock,
+    /// so a revocation sees the session either before or after the rotation.
+    /// Presenting a spent token is refused but leaves the session alone:
+    /// browser tabs share a refresh token and may redeem it at the same time.
     pub fn refresh(&self, refresh_token: &str) -> Option<TokenResponse> {
-        // Remove the old refresh token (rotation) under the same lock that
-        // checks it, so it can be redeemed only once.
-        let session = {
-            let mut tokens = self.refresh_tokens.write();
-            let entry = tokens.remove(refresh_token)?;
-            if entry.expires_at <= Instant::now() {
-                return None;
-            }
-            entry.session
-        };
+        let mut tokens = self.tokens.lock();
+        let (token, entry) = tokens.refresh.remove_entry(refresh_token)?;
+        if entry.expires_at <= Instant::now() {
+            return None;
+        }
+        let session = entry.session;
+        tokens.spent_refresh.insert(token, entry);
 
-        Some(self.issue_tokens(session))
+        #[cfg(test)]
+        if let Some(hook) = self.mid_refresh.lock().take() {
+            hook();
+        }
+
+        Some(tokens.issue_tokens(session))
     }
 
     pub fn revoke_refresh_token(&self, refresh_token: &str) {
-        self.refresh_tokens.write().remove(refresh_token);
+        self.tokens.lock().refresh.remove(refresh_token);
     }
 
-    /// End the login session that `token` (an access or refresh token)
-    /// belongs to: every access and refresh token issued for that session,
-    /// including earlier rotations, stops working.
+    /// End the login session that `token` (an access token, or a live or
+    /// spent refresh token) belongs to: every access and refresh token issued
+    /// for that session stops working. An unknown token is a no-op.
     pub fn revoke_session_of(&self, token: &str) {
-        let session = self
-            .access_tokens
-            .read()
-            .get(token)
-            .map(|entry| entry.session)
-            .or_else(|| {
-                self.refresh_tokens
-                    .read()
-                    .get(token)
-                    .map(|entry| entry.session)
-            });
-        // Always drop the presented token itself, even if it is unknown.
-        self.access_tokens.write().remove(token);
-        self.refresh_tokens.write().remove(token);
-        if let Some(session) = session {
-            self.access_tokens
-                .write()
-                .retain(|_, entry| entry.session != session);
-            self.refresh_tokens
-                .write()
-                .retain(|_, entry| entry.session != session);
+        let mut tokens = self.tokens.lock();
+        if let Some(session) = tokens.session_of_any(token) {
+            tokens.retain(|entry| entry.session != session);
         }
     }
 
     /// Revoke every session after credentials change.
     pub fn revoke_all(&self) {
-        self.access_tokens.write().clear();
-        self.refresh_tokens.write().clear();
+        *self.tokens.lock() = Tokens::default();
     }
 
     pub fn cleanup_expired(&self) {
         let now = Instant::now();
-        self.access_tokens
-            .write()
-            .retain(|_, entry| entry.expires_at > now);
-        self.refresh_tokens
-            .write()
-            .retain(|_, entry| entry.expires_at > now);
+        self.tokens.lock().retain(|entry| entry.expires_at > now);
     }
 }
 
@@ -1193,6 +1205,127 @@ mod tests {
         assert!(store.refresh(&tokens.refresh_token).is_none());
         // Unknown tokens are a no-op.
         store.revoke_session_of("not-a-token");
+    }
+
+    #[test]
+    fn revoking_by_a_rotated_refresh_token_ends_the_session() {
+        let store = TokenStore::new();
+        let first = store.create_tokens();
+        let rotated = store.refresh(&first.refresh_token).unwrap();
+        let other = store.create_tokens();
+
+        store.revoke_session_of(&first.refresh_token);
+
+        assert!(!store.validate_access_token(&first.access_token));
+        assert!(!store.validate_access_token(&rotated.access_token));
+        assert!(store.refresh(&rotated.refresh_token).is_none());
+        // Another login is unaffected.
+        assert!(store.validate_access_token(&other.access_token));
+        assert!(store.refresh(&other.refresh_token).is_some());
+    }
+
+    #[test]
+    fn a_spent_refresh_token_is_refused_without_ending_the_session() {
+        let store = TokenStore::new();
+        let first = store.create_tokens();
+        let rotated = store.refresh(&first.refresh_token).unwrap();
+
+        assert!(store.refresh(&first.refresh_token).is_none());
+
+        assert!(store.validate_access_token(&rotated.access_token));
+        assert!(store.refresh(&rotated.refresh_token).is_some());
+    }
+
+    #[test]
+    fn cleanup_removes_spent_refresh_tokens_at_their_original_expiry() {
+        let store = TokenStore::new();
+        let first = store.create_tokens();
+        let expires_at = store.tokens.lock().refresh[&first.refresh_token].expires_at;
+        let rotated = store.refresh(&first.refresh_token).unwrap();
+        assert_eq!(
+            store.tokens.lock().spent_refresh[&first.refresh_token].expires_at,
+            expires_at
+        );
+
+        store.cleanup_expired();
+        assert_eq!(store.tokens.lock().spent_refresh.len(), 1);
+
+        store
+            .tokens
+            .lock()
+            .spent_refresh
+            .get_mut(&first.refresh_token)
+            .unwrap()
+            .expires_at = Instant::now();
+        store.cleanup_expired();
+        assert!(store.tokens.lock().spent_refresh.is_empty());
+        assert!(store.validate_access_token(&rotated.access_token));
+        assert!(store.refresh(&rotated.refresh_token).is_some());
+    }
+
+    #[test]
+    fn revoking_all_sessions_clears_every_token_record() {
+        let store = TokenStore::new();
+        let first = store.create_tokens();
+        let rotated = store.refresh(&first.refresh_token).unwrap();
+
+        store.revoke_all();
+
+        assert!(!store.validate_access_token(&rotated.access_token));
+        assert!(store.refresh(&rotated.refresh_token).is_none());
+        assert!(store.tokens.lock().spent_refresh.is_empty());
+    }
+
+    /// Pause a refresh between spending the old token and issuing the new
+    /// pair, start `revoke` on another thread, then let both finish. No token
+    /// of the session may survive.
+    fn revoke_during_refresh(revoke: impl FnOnce(&TokenStore, &str) + Send) {
+        use std::sync::Barrier;
+
+        let store = TokenStore::new();
+        let first = store.create_tokens();
+        let paused = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        *store.mid_refresh.lock() = Some(Box::new({
+            let (paused, resume) = (paused.clone(), resume.clone());
+            move || {
+                paused.wait();
+                resume.wait();
+            }
+        }));
+
+        let (locked, rotated) = std::thread::scope(|scope| {
+            let refreshing = scope.spawn(|| store.refresh(&first.refresh_token));
+            paused.wait();
+            // Nothing else may touch the tokens until the rotation completes.
+            let locked = store.tokens.try_lock().is_none();
+            let revoking = scope.spawn(|| revoke(&store, &first.refresh_token));
+            if locked {
+                resume.wait();
+                revoking.join().unwrap();
+            } else {
+                // Not excluded: let the revocation finish inside the gap.
+                revoking.join().unwrap();
+                resume.wait();
+            }
+            (locked, refreshing.join().unwrap())
+        });
+
+        let rotated = rotated.expect("the refresh started first");
+        assert!(!store.validate_access_token(&first.access_token));
+        assert!(!store.validate_access_token(&rotated.access_token));
+        assert!(store.refresh(&rotated.refresh_token).is_none());
+        assert!(locked, "refresh must hold the lock across the rotation");
+    }
+
+    #[test]
+    fn refresh_is_atomic_with_session_revocation() {
+        revoke_during_refresh(|store, token| store.revoke_session_of(token));
+    }
+
+    #[test]
+    fn refresh_is_atomic_with_revoking_all_sessions() {
+        revoke_during_refresh(|store, _| store.revoke_all());
     }
 
     #[cfg(unix)]
