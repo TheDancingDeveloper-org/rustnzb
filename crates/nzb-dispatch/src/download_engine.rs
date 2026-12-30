@@ -21,7 +21,10 @@
 //!    times, reconnecting on transient errors.
 //! 2. On `ArticleNotFound` (430) — requeue with the current server added to
 //!    `tried_servers`; another worker on a different server picks it up.
-//! 3. On connection loss — requeue and reconnect.
+//! 3. On a stall, read timeout or connection loss — requeue and reconnect.
+//!    After [`MAX_OUTAGE_TRIES_PER_SERVER`] of them the article moves on to
+//!    another server. When pipelining, only the oldest unanswered request is
+//!    charged.
 //! 4. On decode error — treated like "not available on this server", try
 //!    another.
 //! 5. An article is missing only when every enabled provider explicitly
@@ -66,11 +69,12 @@ fn increment_counter(name: &'static str) {
 
 /// Max times to retry an article on the SAME server before trying the next.
 const MAX_TRIES_PER_SERVER: u32 = 3;
-/// How many timeouts, dropped connections or unclassified errors one article
-/// absorbs on a server that is otherwise up, before the error counts as that
-/// server's definitive outcome. A server-wide outage (502, 480, 403) is not
-/// counted: the circuit breaker handles those.
-const MAX_OUTAGE_TRIES_PER_SERVER: u32 = 10;
+/// How many stalls, timeouts, dropped connections or unclassified errors one
+/// article absorbs on a server that is otherwise up, before the error counts as
+/// that server's definitive outcome. The same limit applies with and without
+/// pipelining. A server-wide outage (502, 480, 403) is not counted: the circuit
+/// breaker handles those.
+const MAX_OUTAGE_TRIES_PER_SERVER: u32 = 3;
 /// Delay between reconnection attempts.
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 /// Max reconnect attempts before giving up on a server for this session.
@@ -2835,7 +2839,7 @@ async fn run_worker_serial(
 
         let Some(result) = fetched else {
             send_outcome(&ctx, &item, transport(primary_server));
-            if retry_or_fail_over(
+            if charge_outage(
                 item,
                 primary_server,
                 pool,
@@ -2909,7 +2913,17 @@ async fn run_worker_serial(
                     article = %item.message_id,
                     "Connection lost: {msg}"
                 );
-                pool.work_queue.push_front(item);
+                if charge_outage(
+                    item,
+                    primary_server,
+                    pool,
+                    &ctx,
+                    worker_id,
+                    crate::article_failure::ArticleFailureKind::ConnectionClosed,
+                    &msg,
+                ) {
+                    last_progress.store(pool.elapsed_ms(), Ordering::Relaxed);
+                }
                 if consecutive_errors > MAX_RECONNECT_ATTEMPTS {
                     warn!(
                         worker = %worker_id,
@@ -2941,7 +2955,12 @@ async fn run_worker_serial(
             }
             Err(ArticleError::ServerError { kind, message }) => {
                 send_outcome(&ctx, &item, transport(primary_server));
-                if retry_or_fail_over(item, primary_server, pool, &ctx, worker_id, kind, &message) {
+                let resolve = if is_article_outage(kind) {
+                    charge_outage
+                } else {
+                    retry_or_fail_over
+                };
+                if resolve(item, primary_server, pool, &ctx, worker_id, kind, &message) {
                     last_progress.store(pool.elapsed_ms(), Ordering::Relaxed);
                 }
                 if conn.state != ConnectionState::Ready {
@@ -3142,7 +3161,16 @@ async fn run_worker_pipelined(
                 in_flight = in_flight_items.len(),
                 "Pipeline send error — re-queuing all in-flight items"
             );
-            requeue_all(&mut in_flight_items, &pool.work_queue);
+            if charge_oldest_in_flight(
+                &mut in_flight_items,
+                primary_server,
+                pool,
+                worker_id,
+                crate::article_failure::ArticleFailureKind::ConnectionClosed,
+                &e.to_string(),
+            ) {
+                last_progress.store(pool.elapsed_ms(), Ordering::Relaxed);
+            }
             consecutive_errors += 1;
             if consecutive_errors > MAX_RECONNECT_ATTEMPTS {
                 warn!(
@@ -3186,7 +3214,16 @@ async fn run_worker_pipelined(
                             send_outcome(&ctx, item, transport(primary_server));
                         }
                     }
-                    requeue_all(&mut in_flight_items, &pool.work_queue);
+                    if charge_oldest_in_flight(
+                        &mut in_flight_items,
+                        primary_server,
+                        pool,
+                        worker_id,
+                        crate::article_failure::ArticleFailureKind::Timeout,
+                        "connection stalled",
+                    ) {
+                        last_progress.store(pool.elapsed_ms(), Ordering::Relaxed);
+                    }
                     return WorkerExit::Reconnect;
                 }
             }
@@ -3385,7 +3422,7 @@ async fn run_worker_pipelined(
                             last_progress.store(pool.elapsed_ms(), Ordering::Relaxed);
                         }
                     }
-                    Err(NntpError::Connection(_) | NntpError::Io(_)) => {
+                    Err(e @ (NntpError::Connection(_) | NntpError::Io(_))) => {
                         send_outcome(&ctx, &item, transport(primary_server));
                         increment_counter("nntp.transient_reconnects");
                         warn!(
@@ -3400,8 +3437,19 @@ async fn run_worker_pipelined(
                             consecutive_errors,
                             "Pipeline: connection lost during receive — re-queuing all"
                         );
-                        pool.work_queue.push_front(item);
+                        // The requests behind this one go back uncharged.
                         requeue_all(&mut in_flight_items, &pool.work_queue);
+                        if charge_outage(
+                            item,
+                            primary_server,
+                            pool,
+                            &ctx,
+                            worker_id,
+                            crate::article_failure::ArticleFailureKind::ConnectionClosed,
+                            &e.to_string(),
+                        ) {
+                            last_progress.store(pool.elapsed_ms(), Ordering::Relaxed);
+                        }
                         consecutive_errors += 1;
                         if consecutive_errors > MAX_RECONNECT_ATTEMPTS {
                             return WorkerExit::Reconnect;
@@ -3460,19 +3508,18 @@ async fn run_worker_pipelined(
                                 | crate::article_failure::ArticleFailureKind::AuthFailed
                                 | crate::article_failure::ArticleFailureKind::PermissionDenied
                         );
-                        let article_outage = matches!(
-                            failure.kind,
-                            crate::article_failure::ArticleFailureKind::Timeout
-                                | crate::article_failure::ArticleFailureKind::ConnectionClosed
-                                | crate::article_failure::ArticleFailureKind::Other
-                        );
+                        // Requeue the others first so the failed item stays at
+                        // the head of the queue.
+                        requeue_all(&mut in_flight_items, &pool.work_queue);
                         if server_wide {
                             pool.work_queue.push_front(item);
-                        } else if article_outage {
-                            item.outage_tries += 1;
-                            if item.outage_tries < MAX_OUTAGE_TRIES_PER_SERVER {
-                                pool.work_queue.push_front(item);
-                            } else if retry_or_fail_over(
+                        } else {
+                            let resolve = if is_article_outage(failure.kind) {
+                                charge_outage
+                            } else {
+                                retry_or_fail_over
+                            };
+                            if resolve(
                                 item,
                                 primary_server,
                                 pool,
@@ -3483,18 +3530,7 @@ async fn run_worker_pipelined(
                             ) {
                                 last_progress.store(pool.elapsed_ms(), Ordering::Relaxed);
                             }
-                        } else if retry_or_fail_over(
-                            item,
-                            primary_server,
-                            pool,
-                            &ctx,
-                            worker_id,
-                            failure.kind,
-                            &e.to_string(),
-                        ) {
-                            last_progress.store(pool.elapsed_ms(), Ordering::Relaxed);
                         }
-                        requeue_all(&mut in_flight_items, &pool.work_queue);
                         return WorkerExit::Reconnect;
                     }
                 }
@@ -3512,7 +3548,16 @@ async fn run_worker_pipelined(
                     consecutive_errors,
                     "Pipeline receive error"
                 );
-                requeue_all(&mut in_flight_items, &pool.work_queue);
+                if charge_oldest_in_flight(
+                    &mut in_flight_items,
+                    primary_server,
+                    pool,
+                    worker_id,
+                    crate::article_failure::ArticleFailure::from_nntp(&e, "").kind,
+                    &e.to_string(),
+                ) {
+                    last_progress.store(pool.elapsed_ms(), Ordering::Relaxed);
+                }
                 consecutive_errors += 1;
                 if consecutive_errors > MAX_RECONNECT_ATTEMPTS {
                     return WorkerExit::Reconnect;
@@ -3808,6 +3853,86 @@ fn retry_or_fail_over(
     )
 }
 
+/// Errors that may be caused by this one article on a server that is otherwise
+/// up, and so are capped by [`charge_outage`].
+fn is_article_outage(kind: crate::article_failure::ArticleFailureKind) -> bool {
+    matches!(
+        kind,
+        crate::article_failure::ArticleFailureKind::Timeout
+            | crate::article_failure::ArticleFailureKind::ConnectionClosed
+            | crate::article_failure::ArticleFailureKind::Other
+    )
+}
+
+/// Charge `item` one stall, read timeout or disconnect on `primary_server`.
+/// Below [`MAX_OUTAGE_TRIES_PER_SERVER`] it goes back to the head of the queue.
+/// At the limit the error becomes this server's outcome straight away, without
+/// the further attempts [`retry_or_fail_over`] would allow.
+///
+/// Returns `true` when the article was resolved as failed.
+fn charge_outage(
+    mut item: WorkItem,
+    primary_server: &ServerConfig,
+    pool: &Arc<WorkerPool>,
+    ctx: &Arc<JobContext>,
+    worker_id: &str,
+    kind: crate::article_failure::ArticleFailureKind,
+    message: &str,
+) -> bool {
+    item.outage_tries += 1;
+    if item.outage_tries < MAX_OUTAGE_TRIES_PER_SERVER {
+        pool.work_queue.push_front(item);
+        return false;
+    }
+    handle_article_not_available(
+        &mut item,
+        primary_server,
+        &pool.servers,
+        &pool.server_health,
+        ctx,
+        &pool.work_queue,
+        worker_id,
+        kind,
+        &format!(
+            "Article failed on every server; last error after {MAX_OUTAGE_TRIES_PER_SERVER} attempts: {message}"
+        ),
+    )
+}
+
+/// Re-queue a failed pipeline, charging only the oldest unanswered request: the
+/// ones queued behind it never had a chance to be answered.
+///
+/// Returns `true` when that article was resolved as failed.
+fn charge_oldest_in_flight(
+    in_flight: &mut HashMap<u64, WorkItem>,
+    primary_server: &ServerConfig,
+    pool: &Arc<WorkerPool>,
+    worker_id: &str,
+    kind: crate::article_failure::ArticleFailureKind,
+    message: &str,
+) -> bool {
+    let oldest = in_flight
+        .keys()
+        .min()
+        .copied()
+        .and_then(|tag| in_flight.remove(&tag));
+    requeue_all(in_flight, &pool.work_queue);
+    let Some(item) = oldest else {
+        return false;
+    };
+    let ctx = pool.job_contexts.lock().get(&item.job_id).cloned();
+    match ctx {
+        Some(ctx) if !ctx.cancelled.load(Ordering::Relaxed) => {
+            charge_outage(item, primary_server, pool, &ctx, worker_id, kind, message)
+        }
+        // The next worker to pop it drops it.
+        _ => {
+            pool.work_queue.push_front(item);
+            false
+        }
+    }
+}
+
 /// Resolve an article as failed: every required provider has given a
 /// definitive outcome. `server_id` is the provider that answered last.
 fn fail_article_everywhere(
@@ -3917,8 +4042,10 @@ fn counts_against_circuit_breaker(e: &NntpError) -> bool {
 
 /// Re-queue all in-flight items back to the work queue (on connection loss).
 fn requeue_all(in_flight: &mut HashMap<u64, WorkItem>, work_queue: &Arc<SharedWorkQueue>) {
-    let items: Vec<WorkItem> = in_flight.drain().map(|(_, item)| item).collect();
-    for item in items {
+    let mut items: Vec<(u64, WorkItem)> = in_flight.drain().collect();
+    // Newest first, so pushing to the front restores the submission order.
+    items.sort_unstable_by_key(|(tag, _)| std::cmp::Reverse(*tag));
+    for (_, item) in items {
         work_queue.push_front(item);
     }
 }
@@ -7782,5 +7909,278 @@ mod tests {
             .map(|w| w.handle.id())
             .collect();
         assert_eq!(before, after, "a no-op update must keep the same workers");
+    }
+
+    // -----------------------------------------------------------------------
+    // Stall / timeout / disconnect cap
+    // -----------------------------------------------------------------------
+
+    /// One job on a `main` server (and optionally a `backup` one), with the
+    /// workers driven by hand, one connection at a time.
+    struct CapRig {
+        pool: Arc<WorkerPool>,
+        ctx: Arc<JobContext>,
+        progress_rx: mpsc::Receiver<ProgressUpdate>,
+        _temp: tempfile::TempDir,
+    }
+
+    impl CapRig {
+        fn new(servers: Vec<ServerConfig>, message_ids: &[&str]) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let pool = WorkerPool::new(
+                Arc::new(Mutex::new(servers.clone())),
+                Arc::new(BandwidthLimiter::new(Default::default())),
+                Arc::new(ConnectionTracker::new()),
+                1,
+            );
+            pool.set_idle_release(Duration::from_millis(100));
+            for server in &servers {
+                pool.conn_tracker.set_limit(&server.id, &server.name, 1);
+            }
+            let job = test_job("cap", temp.path());
+            let assembler = Arc::new(FileAssembler::new());
+            assembler
+                .register_file("cap", "f1", temp.path().join("out.bin"), 1)
+                .unwrap();
+            let (progress_tx, progress_rx) = mpsc::channel(64);
+            let ctx = Arc::new(JobContext::new(
+                &job,
+                assembler,
+                progress_tx,
+                message_ids.len(),
+            ));
+            pool.job_contexts.lock().insert(job.id.clone(), ctx.clone());
+            for id in message_ids {
+                pool.work_queue.push_back(make_item("cap", id, "out.bin"));
+            }
+            Self {
+                pool,
+                ctx,
+                progress_rx,
+                _temp: temp,
+            }
+        }
+
+        /// Connect to `server` and run its worker until the connection is done.
+        async fn run_once(&self, server: &ServerConfig) -> WorkerExit {
+            let mut slot = self.pool.conn_tracker.acquire(&server.id).await.unwrap();
+            let mut conn = NntpConnection::new(server.id.clone());
+            conn.connect(server).await.unwrap();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let progress = Arc::new(AtomicU64::new(0));
+            let run = async {
+                if server.pipelining <= 1 {
+                    run_worker_serial(
+                        &self.pool, server, "w0", &shutdown, &mut conn, &mut slot, &progress,
+                    )
+                    .await
+                } else {
+                    run_worker_pipelined(
+                        &self.pool,
+                        server,
+                        "w0",
+                        server.pipelining,
+                        &shutdown,
+                        &mut conn,
+                        &mut slot,
+                        &progress,
+                    )
+                    .await
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), run)
+                .await
+                .expect("worker did not return")
+        }
+
+        /// `(message_id, outage_tries, tries_on_current, tried_servers)`.
+        fn queued(&self) -> Vec<(String, u32, u32, usize)> {
+            self.pool
+                .work_queue
+                .inner
+                .lock()
+                .items
+                .iter()
+                .map(|i| {
+                    (
+                        i.message_id.clone(),
+                        i.outage_tries,
+                        i.tries_on_current,
+                        i.tried_servers.len(),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    fn cap_server(id: &str, port: u16, pipelining: u8) -> ServerConfig {
+        let mut config = nzb_nntp::testutil::test_config(port);
+        config.id = id.into();
+        config.name = id.into();
+        config.connections = 1;
+        config.pipelining = pipelining;
+        config
+    }
+
+    /// A server that never answers for `poison@test`. While the returned sender
+    /// is alive the request stalls; once dropped, the server disconnects.
+    async fn poison_server() -> (
+        nzb_nntp::testutil::MockNntpServer,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        use nzb_nntp::testutil::{MockConfig, MockNntpServer};
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let server = MockNntpServer::start(MockConfig {
+            article_holds: HashMap::from([("poison@test".to_string(), gate_rx)]),
+            ..MockConfig::default()
+        })
+        .await;
+        (server, gate_tx)
+    }
+
+    fn untouched(id: &str) -> (String, u32, u32, usize) {
+        (id.to_string(), 0, 0, 0)
+    }
+
+    async fn stall_fails_over_after_three(pipelining: u8) {
+        use nzb_nntp::testutil::{MockConfig, MockNntpServer};
+
+        let (main_mock, _gate) = poison_server().await;
+        let (encoded, _) = yenc_simd::encode_article(b"payload", "out.bin", 1, 1, 0, 7);
+        let backup_mock = MockNntpServer::start(MockConfig {
+            articles: HashMap::from([("poison@test".to_string(), encoded)]),
+            ..MockConfig::default()
+        })
+        .await;
+        let main = cap_server("main", main_mock.port(), pipelining);
+        let mut backup = cap_server("backup", backup_mock.port(), pipelining);
+        backup.priority = main.priority + 1;
+        let mut rig = CapRig::new(vec![main.clone(), backup.clone()], &["poison@test"]);
+
+        for attempt in 1..MAX_OUTAGE_TRIES_PER_SERVER {
+            assert!(matches!(rig.run_once(&main).await, WorkerExit::Reconnect));
+            assert_eq!(rig.queued(), [("poison@test".into(), attempt, 0, 0)]);
+        }
+        assert!(matches!(rig.run_once(&main).await, WorkerExit::Reconnect));
+        assert_eq!(MAX_OUTAGE_TRIES_PER_SERVER, 3);
+        assert_eq!(rig.queued(), [("poison@test".into(), 0, 0, 1)]);
+
+        assert!(matches!(rig.run_once(&backup).await, WorkerExit::Idle));
+        assert_eq!(rig.ctx.articles_failed.load(Ordering::Relaxed), 0);
+        assert_eq!(rig.ctx.articles_remaining.load(Ordering::Relaxed), 0);
+        assert!(
+            std::iter::from_fn(|| rig.progress_rx.try_recv().ok()).any(|u| matches!(
+                u,
+                ProgressUpdate::ArticleComplete { server_id: Some(id), .. } if id == "backup"
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn serial_stall_fails_over_after_three_attempts() {
+        stall_fails_over_after_three(1).await;
+    }
+
+    #[tokio::test]
+    async fn pipelined_stall_fails_over_after_three_attempts() {
+        stall_fails_over_after_three(4).await;
+    }
+
+    #[tokio::test]
+    async fn pipelined_stall_charges_only_the_oldest_request() {
+        let (mock, _gate) = poison_server().await;
+        let main = cap_server("main", mock.port(), 4);
+        let backup = cap_server("backup", mock.port(), 4);
+        let ids = ["poison@test", "b@test", "c@test", "d@test"];
+        let rig = CapRig::new(vec![main.clone(), backup], &ids);
+
+        for attempt in 1..=2 {
+            rig.run_once(&main).await;
+            assert_eq!(
+                rig.queued(),
+                [
+                    ("poison@test".into(), attempt, 0, 0),
+                    untouched("b@test"),
+                    untouched("c@test"),
+                    untouched("d@test"),
+                ]
+            );
+        }
+        rig.run_once(&main).await;
+        assert_eq!(
+            rig.queued(),
+            [
+                ("poison@test".into(), 0, 0, 1),
+                untouched("b@test"),
+                untouched("c@test"),
+                untouched("d@test"),
+            ]
+        );
+    }
+
+    async fn single_server_fails_after_three(pipelining: u8, disconnect: bool) {
+        let (mock, gate) = poison_server().await;
+        // Dropping the sender turns the stall into a disconnect.
+        let _gate = (!disconnect).then_some(gate);
+        let main = cap_server("main", mock.port(), pipelining);
+        let mut rig = CapRig::new(vec![main.clone()], &["poison@test"]);
+
+        for attempt in 1..MAX_OUTAGE_TRIES_PER_SERVER {
+            rig.run_once(&main).await;
+            assert_eq!(rig.queued(), [("poison@test".into(), attempt, 0, 0)]);
+            assert_eq!(rig.ctx.articles_failed.load(Ordering::Relaxed), 0);
+        }
+        rig.run_once(&main).await;
+        assert!(rig.queued().is_empty());
+        assert_eq!(rig.ctx.articles_failed.load(Ordering::Relaxed), 1);
+        assert_eq!(article_failures(&mut rig.progress_rx), 1);
+    }
+
+    #[tokio::test]
+    async fn serial_single_server_stall_fails_the_article_after_three() {
+        single_server_fails_after_three(1, false).await;
+    }
+
+    #[tokio::test]
+    async fn pipelined_single_server_stall_fails_the_article_after_three() {
+        single_server_fails_after_three(4, false).await;
+    }
+
+    #[tokio::test]
+    async fn serial_disconnects_are_capped_at_three() {
+        single_server_fails_after_three(1, true).await;
+    }
+
+    #[tokio::test]
+    async fn pipelined_disconnects_are_capped_at_three() {
+        single_server_fails_after_three(4, true).await;
+    }
+
+    #[tokio::test]
+    async fn server_wide_errors_do_not_consume_article_attempts() {
+        use nzb_nntp::testutil::{MockConfig, MockNntpServer};
+
+        for code in [502, 480, 403] {
+            for pipelining in [1, 4] {
+                let mock = MockNntpServer::start(MockConfig {
+                    article_response_overrides: HashMap::from([("poison@test".to_string(), code)]),
+                    ..MockConfig::default()
+                })
+                .await;
+                let main = cap_server("main", mock.port(), pipelining);
+                let rig = CapRig::new(vec![main.clone()], &["poison@test"]);
+
+                for _ in 0..=MAX_OUTAGE_TRIES_PER_SERVER {
+                    // Close the circuit breaker again so the article is retried.
+                    rig.pool.server_health.lock().clear();
+                    assert!(matches!(rig.run_once(&main).await, WorkerExit::Reconnect));
+                    assert_eq!(
+                        rig.queued(),
+                        [untouched("poison@test")],
+                        "code {code}, pipelining {pipelining}"
+                    );
+                }
+            }
+        }
     }
 }
