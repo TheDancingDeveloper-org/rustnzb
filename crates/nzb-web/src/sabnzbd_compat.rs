@@ -8187,6 +8187,36 @@ mod tests {
         assert_eq!(active_ids, vec!["mid-low", "dst-high", "src-normal"]);
     }
 
+    /// A finished job stays in the internal order for a moment but is not in
+    /// the list clients see, so it must not shift the target position.
+    #[tokio::test]
+    async fn handle_switch_ignores_a_finished_job_ahead_of_the_target() {
+        for destination in ["SABnzbd_nzo_job-b", "1"] {
+            let test_state = test_state();
+            let general = test_state.state.config().general.clone();
+            let qm = &test_state.state.queue_manager;
+            for id in ["finished", "job-a", "job-b", "job-c"] {
+                let mut job = queue_job(id, id, "tv", JobStatus::Paused);
+                job.work_dir = general.incomplete_dir.join(id);
+                job.output_dir = general.complete_dir.join(id);
+                qm.add_job(job, None).expect("add job");
+            }
+            qm.set_job_status_for_test("finished", JobStatus::Completed);
+
+            let req = SabApiRequest {
+                value: Some("SABnzbd_nzo_job-c".into()),
+                value2: Some(destination.into()),
+                ..SabApiRequest::default()
+            };
+            let resp = handle_switch(&test_state.state, &req).0;
+
+            assert_eq!(resp["status"], serde_json::json!(true), "resp={resp}");
+            assert_eq!(resp["result"]["position"], serde_json::json!(1));
+            let active: Vec<String> = qm.get_active_jobs().into_iter().map(|j| j.id).collect();
+            assert_eq!(active, ["job-a", "job-c", "job-b"], "value2={destination}");
+        }
+    }
+
     #[tokio::test]
     async fn post_form_queue_sort_forwards_sort_and_dir() {
         let test_state = test_state();

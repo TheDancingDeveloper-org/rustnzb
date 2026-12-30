@@ -390,8 +390,9 @@ async fn same_priority_peers_both_serve_job() {
 }
 
 /// Reordering within the same numeric priority must still have immediate
-/// scheduling effect. Moving a queued job above the active one should pause
-/// the active download and start the reordered job right away.
+/// scheduling effect. Moving a queued job above the active one should requeue
+/// the active download and start the reordered job right away. The preempted
+/// job then resumes by itself once the slot is free.
 #[tokio::test]
 async fn moving_queued_job_to_top_preempts_active_download() {
     let (xml_a, yenc_a, _mids_a) = make_fixture("drag-a", 12);
@@ -456,7 +457,7 @@ async fn moving_queued_job_to_top_preempts_active_download() {
             let second = snap.job(&second_id);
             matches!(
                 (first.map(|j| j.status), second.map(|j| j.status)),
-                (Some(JobStatus::Paused), Some(JobStatus::Downloading))
+                (Some(JobStatus::Queued), Some(JobStatus::Downloading))
             )
         })
         .await;
@@ -468,6 +469,15 @@ async fn moving_queued_job_to_top_preempts_active_download() {
         "reorder did not preempt immediately: first={} second={}",
         first.status, second.status
     );
+
+    for id in [&second_id, &first_id] {
+        assert!(
+            engine
+                .wait_for_status(id, Duration::from_secs(15), &[JobStatus::Completed])
+                .await,
+            "job {id} did not complete after the preemption"
+        );
+    }
 }
 
 /// A priority change must reorder only — it must never pause an
@@ -540,7 +550,7 @@ async fn raising_queued_priority_does_not_preempt_active_download() {
     let preempted = engine
         .wait_for(Duration::from_secs(2), |snap| {
             snap.job(&first_id)
-                .map(|j| j.status == JobStatus::Paused)
+                .map(|j| matches!(j.status, JobStatus::Paused | JobStatus::Queued))
                 .unwrap_or(false)
         })
         .await;

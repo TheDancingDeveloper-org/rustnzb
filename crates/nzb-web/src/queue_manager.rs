@@ -1946,12 +1946,15 @@ struct JobState {
     /// Post-processing level captured when the job entered post-processing,
     /// so category edits mid-run cannot change the reported or recorded level.
     frozen_pp_level: Option<u8>,
-    /// Whether the scheduler paused this job to make room for a higher-priority
-    /// download (distinct from a user-initiated manual pause).
-    preempted: bool,
     /// The terminal history row, when it could not be written. The job stays
     /// in the queue and the write is tried again until it succeeds.
     unwritten_history: Option<Box<HistoryEntry>>,
+}
+
+/// Whether a job with this status belongs in the queue clients see. Finished
+/// jobs stay in the internal order briefly, but only history shows them.
+fn is_active_status(status: JobStatus) -> bool {
+    !matches!(status, JobStatus::Completed | JobStatus::Failed)
 }
 
 /// Shown on a finished job while its history row cannot be written.
@@ -2763,28 +2766,39 @@ impl QueueManager {
                 max_downloads = max,
                 "Requeueing active download: concurrent-jobs limit lowered"
             );
-            // Pause first so workers stop pulling this job's articles. The
-            // context stays in the dispatcher; resume unpauses it.
-            self.dispatch.pause_job(&id);
-            let mut jobs = self.jobs.lock();
-            let Some(state) = jobs.get_mut(&id) else {
-                continue;
-            };
-            if state.job.status != JobStatus::Downloading {
-                continue;
-            }
-            state.job.status = JobStatus::Queued;
-            state.persisted_status = Some(JobStatus::Queued);
-            let db = self.db.lock();
-            let _ = db.queue_update_progress(
-                &id,
-                JobStatus::Queued,
-                state.job.downloaded_bytes,
-                state.job.articles_downloaded,
-                state.job.articles_failed,
-                state.job.files_completed,
-            );
+            self.requeue_active_download(&id);
         }
+    }
+
+    /// Take the download slot from a running job and put it back to `Queued`,
+    /// in memory and in the database. It starts again through the normal slot
+    /// claim, including after a restart.
+    ///
+    /// The caller picked the job under a lock it has since released, so the
+    /// status is checked again here: a job that finished downloading or was
+    /// paused in between keeps the state it moved to.
+    fn requeue_active_download(&self, id: &str) {
+        // Pause first so workers stop pulling this job's articles. The
+        // context stays in the dispatcher; resume unpauses it.
+        self.dispatch.pause_job(id);
+        let mut jobs = self.jobs.lock();
+        let Some(state) = jobs.get_mut(id) else {
+            return;
+        };
+        if state.job.status != JobStatus::Downloading {
+            return;
+        }
+        state.job.status = JobStatus::Queued;
+        state.persisted_status = Some(JobStatus::Queued);
+        let db = self.db.lock();
+        let _ = db.queue_update_progress(
+            id,
+            JobStatus::Queued,
+            state.job.downloaded_bytes,
+            state.job.articles_downloaded,
+            state.job.articles_failed,
+            state.job.files_completed,
+        );
     }
 
     /// Set what admission does with an NZB that matches a queued or history
@@ -3175,7 +3189,6 @@ impl QueueManager {
         // Mark as Downloading while still holding the lock
         if let Some(state) = jobs.get_mut(&id) {
             state.job.status = JobStatus::Downloading;
-            state.preempted = false;
             info!(job_id = %id, name = %state.job.name, "Starting queued job");
         }
         Some(id)
@@ -3204,7 +3217,6 @@ impl QueueManager {
             if let Some(state) = jobs.get_mut(job_id) {
                 state.job.error_message = None;
                 state.failure_code = None;
-                state.preempted = false;
                 // The paused interval must not count toward the no-progress
                 // watchdog (GH #123).
                 if let Some(tracker) = state.hopeless_tracker.as_mut() {
@@ -3463,7 +3475,6 @@ impl QueueManager {
                 encryption_abort: false,
                 last_progress_at: None,
                 frozen_pp_level: None,
-                preempted: false,
                 unwritten_history: None,
             };
             self.jobs.lock().insert(job_id.clone(), state);
@@ -3497,7 +3508,6 @@ impl QueueManager {
             encryption_abort: false,
             last_progress_at: None,
             frozen_pp_level: None,
-            preempted: false,
             unwritten_history: None,
         };
         self.jobs.lock().insert(job_id.clone(), state);
@@ -5595,7 +5605,7 @@ impl QueueManager {
     }
 
     /// Check whether a queued job has higher priority than a running download,
-    /// and if so, pause the lower-priority download to make room.
+    /// and if so, requeue the lower-priority download to make room.
     fn preempt_if_needed(self: &Arc<Self>) {
         let max = self.max_active_downloads.load(Ordering::Relaxed);
 
@@ -5661,26 +5671,7 @@ impl QueueManager {
                         "Preempting active download for queued job with higher effective priority"
                     );
 
-                    // Pause the lower-priority download via the worker pool.
-                    self.dispatch.pause_job(d_id);
-                    {
-                        let mut jobs = self.jobs.lock();
-                        if let Some(state) = jobs.get_mut(d_id.as_str()) {
-                            state.job.status = JobStatus::Paused;
-                            state.preempted = true;
-                            // Persist to DB
-                            state.persisted_status = Some(JobStatus::Paused);
-                            let db = self.db.lock();
-                            let _ = db.queue_update_progress(
-                                d_id,
-                                JobStatus::Paused,
-                                state.job.downloaded_bytes,
-                                state.job.articles_downloaded,
-                                state.job.articles_failed,
-                                state.job.files_completed,
-                            );
-                        }
-                    }
+                    self.requeue_active_download(d_id);
                     // Loop back — active count decreased, start_next_queued will run
                 }
                 _ => {
@@ -5713,7 +5704,6 @@ impl QueueManager {
             }
 
             state.job.status = JobStatus::Paused;
-            state.preempted = false;
             // An explicit pause supersedes a disk-space hold, so the disk
             // guard must not resume this job when space frees up.
             let cleared_storage_hold =
@@ -5751,6 +5741,10 @@ impl QueueManager {
     }
 
     /// Resume a specific job.
+    ///
+    /// Only a paused or queued job has anything to resume. A job that is
+    /// already downloading, in post-processing or finished is left unchanged,
+    /// and the call still succeeds.
     pub fn resume_job(self: &Arc<Self>, id: &str) -> crate::nzb_core::Result<()> {
         let _transition = self.pause_transition.lock();
         if self.globally_paused.load(Ordering::SeqCst) {
@@ -5769,6 +5763,18 @@ impl QueueManager {
             if jobs[id].unwritten_history.is_some() {
                 return Ok(());
             }
+            // Check before the limit: a running job counts towards `active`,
+            // so at the limit it would requeue itself while still downloading.
+            match jobs[id].job.status {
+                JobStatus::Paused | JobStatus::Queued => {}
+                JobStatus::Downloading
+                | JobStatus::Verifying
+                | JobStatus::Repairing
+                | JobStatus::Extracting
+                | JobStatus::PostProcessing
+                | JobStatus::Completed
+                | JobStatus::Failed => return Ok(()),
+            }
 
             let active = jobs
                 .values()
@@ -5785,7 +5791,6 @@ impl QueueManager {
                 // paused in the pool; `start_next_queued` resumes it once a
                 // slot frees up.
                 state.job.status = JobStatus::Queued;
-                state.preempted = false;
                 let cleared_storage_hold =
                     state.failure_code == Some(JobFailureCode::StorageUnavailable);
                 if cleared_storage_hold {
@@ -5816,7 +5821,6 @@ impl QueueManager {
                 let cleared_storage_hold =
                     state.failure_code == Some(JobFailureCode::StorageUnavailable);
                 state.failure_code = None;
-                state.preempted = false;
                 // The no-progress watchdog measures wall-clock idle time and
                 // does not stop while paused, so restart its clock here or the
                 // paused interval counts toward the article timeout and aborts
@@ -5845,7 +5849,6 @@ impl QueueManager {
                 let cleared_storage_hold =
                     state.failure_code == Some(JobFailureCode::StorageUnavailable);
                 state.failure_code = None;
-                state.preempted = false;
                 if cleared_storage_hold {
                     let db = self.db.lock();
                     clear_checkpoint_storage_hold(&db, id);
@@ -6138,15 +6141,29 @@ impl QueueManager {
     }
 
     /// Move a job to a new position in the queue order.
+    ///
+    /// `position` is a zero-based index among the active jobs, the list
+    /// [`Self::get_active_jobs`] returns and clients see, counted without the
+    /// job being moved. Finished jobs that are still listed internally do not
+    /// count. An index past the end moves the job last.
     pub fn move_job(self: &Arc<Self>, id: &str, position: usize) -> crate::nzb_core::Result<()> {
         {
+            let jobs = self.jobs.lock();
             let mut order = self.job_order.lock();
             let current_pos = order
                 .iter()
                 .position(|x| x == id)
                 .ok_or_else(|| crate::nzb_core::NzbError::JobNotFound(id.to_string()))?;
             let id_str = order.remove(current_pos);
-            let new_pos = position.min(order.len());
+            let new_pos = order
+                .iter()
+                .enumerate()
+                .filter(|(_, other)| {
+                    jobs.get(other.as_str())
+                        .is_some_and(|state| is_active_status(state.job.status))
+                })
+                .nth(position)
+                .map_or(order.len(), |(index, _)| index);
             order.insert(new_pos, id_str);
         }
         self.preempt_if_needed();
@@ -6774,7 +6791,7 @@ impl QueueManager {
     pub fn get_active_jobs(&self) -> Vec<NzbJob> {
         self.get_jobs()
             .into_iter()
-            .filter(|job| !matches!(job.status, JobStatus::Completed | JobStatus::Failed))
+            .filter(|job| is_active_status(job.status))
             .collect()
     }
 
@@ -6822,10 +6839,10 @@ impl QueueManager {
         self.resume_hold(|holds| holds.disk = None);
     }
 
-    /// Why a queued job is paused, or `None` when it is not paused (or was
-    /// paused by scheduler preemption rather than a manual/global/error hold).
+    /// Why a queued job is paused, or `None` when it is not paused. A job that
+    /// lost its slot to another download is `Queued`, so it has no reason.
     pub fn pause_reason(&self, job_id: &str) -> Option<PauseReason> {
-        let (storage_hold, server_error, preempted) = {
+        let (storage_hold, server_error) = {
             let jobs = self.jobs.lock();
             let state = jobs.get(job_id)?;
             if state.job.status != JobStatus::Paused {
@@ -6834,7 +6851,6 @@ impl QueueManager {
             (
                 state.failure_code == Some(JobFailureCode::StorageUnavailable),
                 state.job.error_message.is_some(),
-                state.preempted,
             )
         };
         if storage_hold {
@@ -6845,9 +6861,6 @@ impl QueueManager {
         }
         if server_error {
             return Some(PauseReason::Server);
-        }
-        if preempted {
-            return None;
         }
         Some(PauseReason::Manual)
     }
@@ -6905,7 +6918,6 @@ impl QueueManager {
                 {
                     state.job.error_message = None;
                     state.failure_code = None;
-                    state.preempted = false;
                     state.job.status = JobStatus::Queued;
                     state.persisted_status = Some(JobStatus::Queued);
                     resumed_ids.push((
@@ -8126,7 +8138,6 @@ impl QueueManager {
                 encryption_abort: false,
                 last_progress_at,
                 frozen_pp_level: None,
-                preempted: false,
                 unwritten_history: None,
             };
             self.jobs.lock().insert(job_id.clone(), state);
@@ -8899,7 +8910,6 @@ mod global_pause_tests {
                 encryption_abort: false,
                 last_progress_at: None,
                 frozen_pp_level: None,
-                preempted: false,
                 unwritten_history: None,
             },
         );
@@ -12128,25 +12138,229 @@ mod global_pause_tests {
         assert_eq!(retried.delete_archives, Some(false));
     }
 
-    #[tokio::test]
-    async fn preempted_job_is_not_reported_as_manual_pause() {
-        let (manager, tempdir) = manager();
-        let j = job("victim", JobStatus::Paused, tempdir.path());
-        insert_job(&manager, j);
-        manager.jobs.lock().get_mut("victim").unwrap().preempted = true;
+    fn queue_ids(manager: &QueueManager) -> Vec<String> {
+        manager.get_jobs().into_iter().map(|job| job.id).collect()
+    }
 
-        assert_eq!(
-            manager.pause_reason("victim"),
-            None,
-            "scheduler preemption must not report PauseReason::Manual"
-        );
+    fn active_ids(manager: &QueueManager) -> Vec<String> {
+        manager
+            .get_active_jobs()
+            .into_iter()
+            .map(|job| job.id)
+            .collect()
+    }
+
+    fn memory_status(manager: &QueueManager, id: &str) -> JobStatus {
+        manager.get_job(id).expect("job in memory").status
+    }
+
+    #[tokio::test]
+    async fn preempted_job_is_queued_and_not_reported_as_paused() {
+        let (manager, tempdir) = manager();
+        let mut victim = job("victim", JobStatus::Downloading, tempdir.path());
+        victim.downloaded_bytes = 70;
+        victim.articles_downloaded = 7;
+        insert_job(&manager, victim);
+        insert_job(&manager, job("urgent", JobStatus::Queued, tempdir.path()));
+
+        manager.move_job("urgent", 0).unwrap();
+
+        assert_eq!(memory_status(&manager, "urgent"), JobStatus::Downloading);
+        let victim = manager.get_job("victim").unwrap();
+        assert_eq!(victim.status, JobStatus::Queued);
+        assert_eq!(victim.downloaded_bytes, 70);
+        assert_eq!(victim.articles_downloaded, 7);
+        assert_eq!(db_status(&manager, "victim"), JobStatus::Queued);
+        assert_eq!(manager.pause_reason("victim"), None);
 
         manager.pause_job("victim").expect("explicit pause");
-        assert_eq!(
-            manager.pause_reason("victim"),
-            Some(PauseReason::Manual),
-            "explicit user pause clears preemption and reports Manual"
+        assert_eq!(manager.pause_reason("victim"), Some(PauseReason::Manual));
+    }
+
+    #[tokio::test]
+    async fn requeueing_leaves_a_job_that_stopped_downloading_alone() {
+        let (manager, tempdir) = manager();
+        for status in [
+            JobStatus::Paused,
+            JobStatus::PostProcessing,
+            JobStatus::Completed,
+        ] {
+            let id = status.to_string();
+            insert_job(&manager, job(&id, status, tempdir.path()));
+
+            manager.requeue_active_download(&id);
+
+            assert_eq!(memory_status(&manager, &id), status);
+            assert_eq!(db_status(&manager, &id), status);
+        }
+    }
+
+    #[tokio::test]
+    async fn preempted_job_resumes_after_a_restart_and_a_manual_pause_does_not() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let first = file_manager(tempdir.path());
+        insert_job(
+            &first,
+            job("victim", JobStatus::Downloading, tempdir.path()),
         );
+        insert_job(&first, job("manual", JobStatus::Paused, tempdir.path()));
+        let mut urgent = job("urgent", JobStatus::Queued, tempdir.path());
+        urgent.priority = Priority::High;
+        insert_job(&first, urgent);
+        first.move_job("urgent", 0).unwrap();
+        assert_eq!(memory_status(&first, "victim"), JobStatus::Queued);
+        drop(first);
+
+        let second = file_manager(tempdir.path());
+        second.restore_from_db().unwrap();
+
+        // The single slot goes to the higher-priority job again.
+        assert_eq!(memory_status(&second, "urgent"), JobStatus::Downloading);
+        assert_eq!(memory_status(&second, "victim"), JobStatus::Queued);
+        assert_eq!(second.pause_reason("victim"), None);
+        assert_eq!(memory_status(&second, "manual"), JobStatus::Paused);
+        assert_eq!(second.pause_reason("manual"), Some(PauseReason::Manual));
+
+        // Freeing the slot starts the preempted job, not the paused one.
+        second.pause_job("urgent").unwrap();
+        assert_eq!(memory_status(&second, "victim"), JobStatus::Downloading);
+        assert_eq!(memory_status(&second, "manual"), JobStatus::Paused);
+    }
+
+    #[tokio::test]
+    async fn resuming_a_downloading_job_at_the_limit_changes_nothing() {
+        let (manager, tempdir) = manager();
+        insert_job(
+            &manager,
+            job("running", JobStatus::Downloading, tempdir.path()),
+        );
+        insert_job(&manager, job("waiting", JobStatus::Queued, tempdir.path()));
+        // Progress the database has not seen yet, so any write would show.
+        manager
+            .jobs
+            .lock()
+            .get_mut("running")
+            .unwrap()
+            .job
+            .downloaded_bytes = 99;
+
+        for _ in 0..2 {
+            manager.resume_job("running").unwrap();
+
+            assert_eq!(memory_status(&manager, "running"), JobStatus::Downloading);
+            assert_eq!(memory_status(&manager, "waiting"), JobStatus::Queued);
+        }
+
+        let rows = manager.db.lock().queue_list().unwrap();
+        let row = rows.iter().find(|row| row.id == "running").unwrap();
+        assert_eq!(row.status, JobStatus::Downloading);
+        assert_eq!(row.downloaded_bytes, 0);
+        assert_eq!(db_status(&manager, "waiting"), JobStatus::Queued);
+        assert!(!manager.dispatch.has_job("running"));
+        assert!(!manager.dispatch.has_job("waiting"));
+    }
+
+    #[tokio::test]
+    async fn resuming_a_job_past_downloading_changes_nothing() {
+        // With no active download the slot is free; with one the limit is
+        // reached. Neither path may touch the job.
+        for at_limit in [false, true] {
+            let (manager, tempdir) = manager();
+            if at_limit {
+                insert_job(
+                    &manager,
+                    job("running", JobStatus::Downloading, tempdir.path()),
+                );
+            }
+            for status in [
+                JobStatus::Verifying,
+                JobStatus::Repairing,
+                JobStatus::Extracting,
+                JobStatus::PostProcessing,
+                JobStatus::Completed,
+                JobStatus::Failed,
+            ] {
+                let id = status.to_string();
+                let mut past = job(&id, status, tempdir.path());
+                past.error_message = Some("kept".to_string());
+                insert_job(&manager, past);
+
+                manager.resume_job(&id).unwrap();
+
+                let after = manager.get_job(&id).unwrap();
+                assert_eq!(after.status, status, "at_limit={at_limit}");
+                assert_eq!(after.error_message.as_deref(), Some("kept"));
+                assert_eq!(db_status(&manager, &id), status);
+                assert!(!manager.dispatch.has_job(&id));
+                assert!(manager.jobs.lock()[&id].progress_handle.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn move_job_counts_active_jobs_only() {
+        // (initial order, moved job, position, order afterwards). Jobs named
+        // `done*` are finished; the others are paused.
+        for (initial, moved, position, expected) in [
+            ("done a b c", "c", 1, "done a c b"),
+            ("done a b c", "c", 0, "done c a b"),
+            // Downward: the index is where the job ends up.
+            ("done a b c", "a", 1, "done b a c"),
+            ("a done b c", "c", 1, "a done c b"),
+            ("a done b c", "a", 2, "done b c a"),
+            ("done1 a done2 b", "b", 0, "done1 b a done2"),
+            // Past the end: last.
+            ("done a b c", "a", 99, "done b c a"),
+        ] {
+            let (manager, tempdir) = manager();
+            for id in initial.split(' ') {
+                let status = if id.starts_with("done") {
+                    JobStatus::Completed
+                } else {
+                    JobStatus::Paused
+                };
+                insert_job(&manager, job(id, status, tempdir.path()));
+            }
+
+            manager.move_job(moved, position).unwrap();
+
+            assert_eq!(
+                queue_ids(&manager).join(" "),
+                expected,
+                "{moved} to {position} in {initial}"
+            );
+            let active = active_ids(&manager);
+            assert_eq!(active[position.min(active.len() - 1)], moved);
+        }
+    }
+
+    #[tokio::test]
+    async fn move_job_rejects_an_unknown_job_and_keeps_the_order() {
+        let (manager, tempdir) = manager();
+        insert_job(&manager, job("a", JobStatus::Paused, tempdir.path()));
+        insert_job(&manager, job("b", JobStatus::Paused, tempdir.path()));
+
+        assert!(matches!(
+            manager.move_job("missing", 0),
+            Err(crate::nzb_core::NzbError::JobNotFound(_))
+        ));
+        assert_eq!(queue_ids(&manager), ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn moving_a_job_behind_the_active_download_does_not_preempt_it() {
+        let (manager, tempdir) = manager();
+        insert_job(&manager, job("done", JobStatus::Completed, tempdir.path()));
+        insert_job(&manager, job("a", JobStatus::Downloading, tempdir.path()));
+        insert_job(&manager, job("b", JobStatus::Queued, tempdir.path()));
+        insert_job(&manager, job("c", JobStatus::Queued, tempdir.path()));
+
+        manager.move_job("c", 1).unwrap();
+
+        assert_eq!(active_ids(&manager), ["a", "c", "b"]);
+        assert_eq!(memory_status(&manager, "a"), JobStatus::Downloading);
+        assert_eq!(memory_status(&manager, "b"), JobStatus::Queued);
+        assert_eq!(memory_status(&manager, "c"), JobStatus::Queued);
     }
 
     #[tokio::test]

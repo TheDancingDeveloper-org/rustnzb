@@ -9,6 +9,7 @@ use arc_swap::ArcSwap;
 use nzb_web::auth::{CredentialStore, StoredCredentials, TokenStore};
 use nzb_web::nzb_core::config::AppConfig;
 use nzb_web::nzb_core::db::Database;
+use nzb_web::nzb_core::models::{JobStatus, NzbJob, Priority};
 use nzb_web::{AppState, LogBuffer, QueueManager};
 use rustnzb::server::{build_router, into_make_service};
 
@@ -1219,6 +1220,78 @@ async fn call(request: reqwest::RequestBuilder) -> (u16, serde_json::Value) {
         status,
         serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
     )
+}
+
+/// `position` indexes the list `GET /api/queue` returns, which leaves out a
+/// finished job that is still held internally ahead of the others.
+#[tokio::test]
+async fn queue_move_position_ignores_finished_jobs() {
+    let app = start_app(true).await;
+    let client = reqwest::Client::new();
+    let (access, _) = login(&app, &client).await;
+    let base = &app.base_url;
+    let queue = &app.state.queue_manager;
+
+    // Restoring a finished row records it in history and lists it briefly.
+    let root = app._temp.path();
+    let added = chrono::Utc::now() - chrono::Duration::hours(1);
+    for (minutes, id, status) in [
+        (0, "finished", JobStatus::Completed),
+        (1, "job-a", JobStatus::Paused),
+        (2, "job-b", JobStatus::Paused),
+        (3, "job-c", JobStatus::Paused),
+    ] {
+        let job = NzbJob {
+            slice_map: None,
+            held_par2_bytes: 0,
+            id: id.into(),
+            name: id.into(),
+            category: "Default".into(),
+            status,
+            priority: Priority::Normal,
+            total_bytes: 1,
+            downloaded_bytes: 0,
+            file_count: 0,
+            files_completed: 0,
+            article_count: 0,
+            articles_downloaded: 0,
+            articles_failed: 0,
+            added_at: added + chrono::Duration::minutes(minutes),
+            completed_at: None,
+            work_dir: root.join("incomplete").join(id),
+            output_dir: root.join("complete").join(id),
+            password: None,
+            error_message: None,
+            speed_bps: 0,
+            server_stats: Vec::new(),
+            pp_override: None,
+            files: Vec::new(),
+            delete_archives: None,
+        };
+        queue.with_db(|db| db.queue_insert(&job)).unwrap();
+    }
+    queue.restore_from_db().unwrap();
+    assert_eq!(queue.get_jobs()[0].id, "finished");
+
+    let (status, body) = call(
+        client
+            .post(format!("{base}/api/queue/job-c/move"))
+            .bearer_auth(&access)
+            .json(&serde_json::json!({"position": 1})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let request = client.get(format!("{base}/api/queue")).bearer_auth(&access);
+    let (status, body) = call(request).await;
+    assert_eq!(status, 200, "{body}");
+    let ids: Vec<&str> = body["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| job["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["job-a", "job-c", "job-b"]);
 }
 
 #[tokio::test]
