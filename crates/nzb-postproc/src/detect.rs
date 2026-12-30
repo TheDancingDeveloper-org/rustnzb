@@ -3,7 +3,7 @@
 //! Scans a completed download directory to find par2 files, RAR archives,
 //! 7z archives, TAR archives, ZIP archives, and cleanup candidates.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -437,26 +437,56 @@ pub fn find_archives(dir: &Path) -> Vec<(ArchiveType, PathBuf)> {
     archives
 }
 
-/// Find files that are safe to delete after successful extraction.
-/// This includes par2 files, RAR volumes (old-style and new-style), and
-/// other recovery/split files.
-pub fn find_cleanup_files(dir: &Path) -> Vec<PathBuf> {
-    let mut cleanup: Vec<PathBuf> = Vec::new();
+/// `(parent directory, lowercased set name)` for every regular `.rar` file in
+/// a directory tree.
+type RarSets = HashSet<(PathBuf, String)>;
+
+/// The files of a directory tree and the RAR sets among them, gathered in one
+/// walk so that classifying a file never has to read its directory again.
+struct ScannedDir {
+    /// Each file's path and lowercased name.
+    files: Vec<(PathBuf, String)>,
+    rar_sets: RarSets,
+}
+
+fn scan_dir(dir: &Path) -> ScannedDir {
+    let mut files = Vec::new();
+    let mut rar_sets = RarSets::new();
 
     for entry in WalkDir::new(dir).into_iter().flatten() {
         let path = entry.path();
         if !path.is_file() {
             continue;
         }
-        let name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n.to_lowercase(),
-            None => continue,
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
         };
+        let name = name.to_lowercase();
 
-        if is_cleanup_candidate_at(path, &name) {
-            cleanup.push(path.to_path_buf());
+        // Only regular files open a set: a symlinked `.rar` does not count.
+        if entry.file_type().is_file()
+            && name.ends_with(".rar")
+            && let Some(info) = parse_rar_volume(&name)
+            && let Some(parent) = path.parent()
+        {
+            rar_sets.insert((parent.to_path_buf(), info.set_name));
         }
+        files.push((path.to_path_buf(), name));
     }
+
+    ScannedDir { files, rar_sets }
+}
+
+/// Find files that are safe to delete after successful extraction.
+/// This includes par2 files, RAR volumes (old-style and new-style), and
+/// other recovery/split files.
+pub fn find_cleanup_files(dir: &Path) -> Vec<PathBuf> {
+    let ScannedDir { files, rar_sets } = scan_dir(dir);
+    let mut cleanup: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|(path, name)| is_cleanup_candidate_in(path, name, &rar_sets))
+        .map(|(path, _)| path)
+        .collect();
 
     cleanup.sort();
     cleanup
@@ -467,17 +497,12 @@ pub fn find_cleanup_files(dir: &Path) -> Vec<PathBuf> {
 /// conservative final-status check: a job made solely of raw recovery and
 /// archive files is not a usable completed download.
 pub fn has_usable_output(dir: &Path) -> std::io::Result<bool> {
-    for entry in WalkDir::new(dir).into_iter().flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if !is_cleanup_candidate_at(path, &name.to_ascii_lowercase()) {
-            return Ok(true);
-        }
+    let ScannedDir { files, rar_sets } = scan_dir(dir);
+    if files
+        .iter()
+        .any(|(path, name)| !is_cleanup_candidate_in(path, name, &rar_sets))
+    {
+        return Ok(true);
     }
 
     // Distinguish an empty, readable output directory from a missing one.
@@ -513,7 +538,8 @@ fn is_split_7z_volume(name_lower: &str) -> bool {
 /// extraction, using its name and — where the name is uninformative — its
 /// content.
 ///
-/// `name_lower` must be the lowercased file name of `path`.
+/// `name_lower` must be the lowercased file name of `path`, and `rar_sets`
+/// must come from a [`scan_dir`] that covered its parent directory.
 ///
 /// An obfuscated `<hash>.NN` volume is indistinguishable by name from an
 /// ordinary file that happens to end in digits, so the RAR signature is what
@@ -521,7 +547,7 @@ fn is_split_7z_volume(name_lower: &str) -> bool {
 /// direction is costly: treating payload as junk deletes it, and treating an
 /// archive volume as payload lets a job report Completed with nothing usable
 /// in it (issue #87).
-fn is_cleanup_candidate_at(path: &Path, name_lower: &str) -> bool {
+fn is_cleanup_candidate_in(path: &Path, name_lower: &str, rar_sets: &RarSets) -> bool {
     if is_cleanup_candidate(name_lower) {
         return true;
     }
@@ -531,35 +557,28 @@ fn is_cleanup_candidate_at(path: &Path, name_lower: &str) -> bool {
     if !name_lower.ends_with(".rar")
         && let Some(info) = parse_rar_volume(name_lower)
     {
-        return has_rar_first_volume(path, &info.set_name) || has_rar_signature(path);
+        let in_set = path
+            .parent()
+            .is_some_and(|parent| rar_sets.contains(&(parent.to_path_buf(), info.set_name)));
+        return in_set || has_rar_signature(path);
     }
     split_numeric_volume(name_lower).is_some() && has_rar_signature(path)
 }
 
-/// Returns true if the directory containing `path` holds the first volume
-/// (`<set>.rar` or `<set>.partNN.rar`) of the RAR set named `set_lower`.
-/// Matching is case-insensitive; `set_lower` must already be lowercased.
-fn has_rar_first_volume(path: &Path, set_lower: &str) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let Some(name) = entry.file_name().to_str().map(str::to_lowercase) else {
-            return false;
-        };
-        name.ends_with(".rar")
-            && parse_rar_volume(&name).is_some_and(|info| info.set_name == set_lower)
-            && entry.file_type().is_ok_and(|t| t.is_file())
-    })
+/// [`is_cleanup_candidate_in`] for a single file, scanning its directory.
+#[cfg(test)]
+fn is_cleanup_candidate_at(path: &Path, name_lower: &str) -> bool {
+    let rar_sets = path
+        .parent()
+        .map(|parent| scan_dir(parent).rar_sets)
+        .unwrap_or_default();
+    is_cleanup_candidate_in(path, name_lower, &rar_sets)
 }
 
 /// Determine whether a file (by its lowercased name alone) is safe to clean up
 /// after successful extraction.
 ///
-/// Name-only: prefer [`is_cleanup_candidate_at`] wherever a path is available,
+/// Name-only: prefer [`is_cleanup_candidate_in`] wherever a path is available,
 /// so obfuscated volumes are caught too.
 fn is_cleanup_candidate(name: &str) -> bool {
     // Par2 files: .par2
@@ -579,7 +598,7 @@ fn is_cleanup_candidate(name: &str) -> bool {
 
     // Old-style RAR split volumes (.r00, .s00, ...) are deliberately not
     // matched here: the same name shape is used by unrelated payload, so they
-    // need on-disk evidence — see `is_cleanup_candidate_at`.
+    // need on-disk evidence — see `is_cleanup_candidate_in`.
 
     // Split 7z volumes: .7z.001, .7z.002, etc.
     if is_split_7z_volume(name) {
@@ -800,6 +819,40 @@ mod tests {
         fs::write(dir.path().join("movie.r00"), b"Rar!\x1a\x07\x00rest").unwrap();
         let results = find_cleanup_files(dir.path());
         assert_eq!(results.len(), 1, "{results:?}");
+    }
+
+    #[test]
+    fn test_cleanup_rar_set_is_scoped_to_its_folder() {
+        let dir = make_test_dir(&["a/movie.rar", "a/movie.r00", "b/movie.r00"]);
+        assert_eq!(
+            find_cleanup_files(dir.path()),
+            [
+                dir.path().join("a/movie.r00"),
+                dir.path().join("a/movie.rar")
+            ]
+        );
+        assert!(has_usable_output(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn test_cleanup_directory_named_rar_is_not_a_first_volume() {
+        let dir = make_test_dir(&["movie.r00"]);
+        fs::create_dir(dir.path().join("movie.rar")).unwrap();
+        assert!(find_cleanup_files(dir.path()).is_empty());
+        assert!(has_usable_output(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn test_cleanup_classifies_from_the_scan_without_rereading_the_folder() {
+        let dir = make_test_dir(&["movie.rar", "movie.r00"]);
+        let scanned = scan_dir(dir.path());
+        // With the first volume gone from disk, only the scan can know of it.
+        fs::remove_file(dir.path().join("movie.rar")).unwrap();
+        assert!(is_cleanup_candidate_in(
+            &dir.path().join("movie.r00"),
+            "movie.r00",
+            &scanned.rar_sets
+        ));
     }
 
     // -----------------------------------------------------------------------
