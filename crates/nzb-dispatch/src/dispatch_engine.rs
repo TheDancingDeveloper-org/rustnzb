@@ -68,6 +68,13 @@ pub trait DispatchEngine: Send + Sync {
         None
     }
 
+    /// When `job_id` last had an article waiting on the bandwidth limiter, or
+    /// `None` if it never has. Lets the queue tell a configured speed limit
+    /// from a stall.
+    fn job_throttled_at(&self, _job_id: &str) -> Option<std::time::Instant> {
+        None
+    }
+
     /// NZB file ids of `job_id`'s PAR2 recovery volumes held back by
     /// `par2.defer_volumes` and not yet released, or `None` when the job is
     /// not registered. Queue sizes leave these out, as SABnzbd does.
@@ -240,6 +247,10 @@ impl DispatchEngine for DispatchHandle {
 
     fn job_active_secs(&self, job_id: &str) -> Option<f64> {
         self.0.job_active_secs(job_id)
+    }
+
+    fn job_throttled_at(&self, job_id: &str) -> Option<std::time::Instant> {
+        self.0.job_throttled_at(job_id)
     }
 
     fn held_par2_files(&self, job_id: &str) -> Option<Vec<String>> {

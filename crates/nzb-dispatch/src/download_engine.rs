@@ -836,6 +836,9 @@ pub(crate) struct JobContext {
     incomplete_nzb: Option<String>,
     /// Ensures JobFinished/JobAborted is only emitted once.
     finished: AtomicBool,
+    /// When a worker holding one of this job's articles was last seen waiting
+    /// on the bandwidth limiter.
+    throttled_at: Mutex<Option<Instant>>,
     /// Avoid repeatedly reporting the same all-provider outage while the
     /// workers wait for circuit-breaker cooldown.
     waiting_for_providers_reported: AtomicBool,
@@ -900,6 +903,7 @@ impl JobContext {
             pinned_file_sizes: Arc::new(Mutex::new(HashMap::new())),
             incomplete_nzb: incomplete_nzb_reason(job),
             finished: AtomicBool::new(false),
+            throttled_at: Mutex::new(None),
             waiting_for_providers_reported: AtomicBool::new(false),
             slices: Arc::new(crate::slice_tracker::JobSlices::new(job)),
             par2_volumes: deferrable_volumes(job),
@@ -2006,6 +2010,14 @@ impl WorkerPool {
         }
     }
 
+    /// When `job_id` last had an article waiting on the bandwidth limiter, or
+    /// `None` if it never has (or is not registered). Such a wait is the
+    /// configured speed limit at work, not a stall.
+    pub fn job_throttled_at(&self, job_id: &str) -> Option<Instant> {
+        let ctx = self.job_contexts.lock().get(job_id).cloned()?;
+        *ctx.throttled_at.lock()
+    }
+
     /// Abort a job with a reason. Drains queued items, sets the abort flag,
     /// and emits JobAborted via the job's progress channel.
     pub fn abort_job(&self, job_id: &str, reason: String) -> bool {
@@ -2685,6 +2697,43 @@ async fn wait_unless_exiting<F: std::future::Future>(
     }
 }
 
+/// Charge `decoded_bytes` to the bandwidth limiter.
+///
+/// At a low limit one article can wait for minutes. That is not a stall, so
+/// while it waits this keeps the worker's heartbeat fresh and marks the job as
+/// throttled for the no-progress scan. It stops waiting once the job is
+/// cancelled or the worker should exit; the article has already been received
+/// and written, so the caller records it as usual either way.
+async fn wait_for_bandwidth(
+    decoded_bytes: u64,
+    pool: &Arc<WorkerPool>,
+    ctx: &JobContext,
+    worker_shutdown: &Arc<AtomicBool>,
+    last_progress: &Arc<AtomicU64>,
+) {
+    let Some(n) = std::num::NonZeroU32::new(decoded_bytes as u32) else {
+        return;
+    };
+    // Pinned once: recreating the acquire would charge the same bytes again.
+    let acquire = pool.bandwidth.acquire_download(n);
+    tokio::pin!(acquire);
+    loop {
+        tokio::select! {
+            _ = &mut acquire => return,
+            _ = tokio::time::sleep(WORKER_IDLE_POLL) => {
+                if ctx.cancelled.load(Ordering::Relaxed)
+                    || worker_shutdown.load(Ordering::Relaxed)
+                    || pool.shutdown.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                last_progress.store(pool.elapsed_ms(), Ordering::Relaxed);
+                *ctx.throttled_at.lock() = Some(Instant::now());
+            }
+        }
+    }
+}
+
 /// Wait without a socket until `server` has workable items. Returns false if
 /// the worker should exit instead.
 async fn wait_for_workable(
@@ -2934,9 +2983,14 @@ async fn run_worker_serial(
                         .entry(item.file_id.clone())
                         .or_insert_with(|| crate::util::normalize_nfc(yname));
                 }
-                if let Some(n) = std::num::NonZeroU32::new(process_result.decoded_bytes as u32) {
-                    let _ = pool.bandwidth.acquire_download(n).await;
-                }
+                wait_for_bandwidth(
+                    process_result.decoded_bytes,
+                    pool,
+                    &ctx,
+                    worker_shutdown,
+                    last_progress,
+                )
+                .await;
                 ctx.slices
                     .record_write(
                         &item.file_id,
@@ -3356,11 +3410,14 @@ async fn run_worker_pipelined(
                                         .or_insert_with(|| crate::util::normalize_nfc(yname));
                                 }
                                 let bw_t = Instant::now();
-                                if let Some(n) =
-                                    std::num::NonZeroU32::new(process_result.decoded_bytes as u32)
-                                {
-                                    let _ = pool.bandwidth.acquire_download(n).await;
-                                }
+                                wait_for_bandwidth(
+                                    process_result.decoded_bytes,
+                                    pool,
+                                    &ctx,
+                                    worker_shutdown,
+                                    last_progress,
+                                )
+                                .await;
                                 perf_bandwidth_us += bw_t.elapsed().as_micros() as u64;
                                 ctx.slices
                                     .record_write(
@@ -4951,6 +5008,51 @@ mod tests {
             Arc::new(ConnectionTracker::new()),
             0,
         )
+    }
+
+    /// GH #423: a limiter wait marks the job throttled and keeps the worker's
+    /// heartbeat fresh, and ends promptly when the job is cancelled or the
+    /// worker is told to exit.
+    #[tokio::test]
+    async fn bandwidth_wait_reports_activity_and_stops_on_cancel_or_exit() {
+        let temp = tempfile::tempdir().unwrap();
+        for cancel_job in [true, false] {
+            let pool = worker_pool_without_servers();
+            pool.bandwidth
+                .set_download_bps(std::num::NonZeroU32::new(20));
+            let job = test_job("bw-wait", temp.path());
+            let (progress_tx, _progress_rx) = mpsc::channel(1);
+            let ctx = Arc::new(JobContext::new(
+                &job,
+                Arc::new(FileAssembler::new()),
+                progress_tx,
+                1,
+            ));
+            let worker_shutdown = Arc::new(AtomicBool::new(false));
+            let last_progress = Arc::new(AtomicU64::new(0));
+            let wait = tokio::spawn({
+                let (pool, ctx) = (Arc::clone(&pool), Arc::clone(&ctx));
+                let (worker_shutdown, last_progress) =
+                    (Arc::clone(&worker_shutdown), Arc::clone(&last_progress));
+                async move {
+                    wait_for_bandwidth(750_000, &pool, &ctx, &worker_shutdown, &last_progress).await
+                }
+            });
+            tokio::time::sleep(WORKER_IDLE_POLL * 3).await;
+            assert!(!wait.is_finished(), "20 B/s must hold the wait");
+            assert!(ctx.throttled_at.lock().is_some());
+            assert!(last_progress.load(Ordering::Relaxed) > 0);
+
+            if cancel_job {
+                ctx.cancelled.store(true, Ordering::Relaxed);
+            } else {
+                worker_shutdown.store(true, Ordering::Relaxed);
+            }
+            tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .expect("limiter wait ignored the stop signal")
+                .unwrap();
+        }
     }
 
     #[tokio::test(start_paused = true)]

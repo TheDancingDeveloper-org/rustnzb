@@ -26,6 +26,17 @@ async fn engine_with_job(
     connections: u16,
     speed_limit_bps: u64,
 ) -> (TestEngine, String, Vec<u8>) {
+    engine_with_pipelined_job(name, segments, connections, 1, speed_limit_bps).await
+}
+
+/// [`engine_with_job`] with an explicit pipeline depth.
+async fn engine_with_pipelined_job(
+    name: &str,
+    segments: usize,
+    connections: u16,
+    pipelining: u8,
+    speed_limit_bps: u64,
+) -> (TestEngine, String, Vec<u8>) {
     let ids: Vec<String> = (0..segments).map(|i| format!("{name}-{i}@test")).collect();
     let bodies: Vec<Vec<u8>> = (0..segments)
         .map(|i| vec![(i % 251) as u8; SEGMENT_BYTES])
@@ -41,7 +52,7 @@ async fn engine_with_job(
         .iter()
         .map(|(m, b, f)| (*m, *b, f.as_str()))
         .collect();
-    let server = ServerProfile::start(
+    let mut server = ServerProfile::start(
         name,
         MockConfig {
             articles: yenc_articles(&triples),
@@ -50,6 +61,7 @@ async fn engine_with_job(
         connections,
     )
     .await;
+    server.config.pipelining = pipelining;
     let engine = HarnessBuilder::new()
         .with_server(server)
         .article_timeout(30)
@@ -181,4 +193,90 @@ async fn mid_download_changes_throttle_and_unthrottle() {
 
     engine.queue_manager.set_speed_limit(0);
     assert_completes_after_limit_change(&engine, &job_id).await;
+}
+
+/// A limit low enough that each article waits far longer than the no-progress
+/// timeout and the worker watchdog must neither abort the job nor evict a
+/// worker (GH #423).
+async fn assert_throttled_job_survives(name: &str, pipelining: u8, connections: u16) {
+    // Four 64 KiB articles at 16 KiB/s: about 15 s of waiting, with ~4 s
+    // between completions.
+    let (engine, name, xml) = engine_with_pipelined_job(name, 4, connections, pipelining, 0).await;
+    engine.queue_manager.set_speed_limit(16 * 1024);
+    engine
+        .queue_manager
+        .set_no_progress_timeout(Duration::from_secs(2));
+    engine
+        .queue_manager
+        .set_max_worker_idle(Duration::from_millis(1_200));
+    let job_id = engine.submit_nzb_xml(&name, xml).expect("submit");
+
+    let start = Instant::now();
+    while !finished(&engine, &job_id) {
+        let status = engine.job(&job_id).map(|j| j.status);
+        assert_ne!(status, Some(JobStatus::Failed), "throttled job was aborted");
+        assert!(
+            start.elapsed() < Duration::from_mins(2),
+            "job never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_ne!(
+        engine.history_status(&job_id),
+        Some(JobStatus::Failed),
+        "throttled job was aborted"
+    );
+    assert_eq!(
+        engine.queue_manager.worker_eviction_count(),
+        0,
+        "a worker waiting on the limiter is not stalled"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn throttled_serial_job_is_not_aborted_or_evicted() {
+    assert_throttled_job_survives("bw-serial", 1, 1).await;
+    assert_throttled_job_survives("bw-serial-multi", 1, 3).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn throttled_pipelined_job_is_not_aborted_or_evicted() {
+    assert_throttled_job_survives("bw-piped", 4, 1).await;
+    assert_throttled_job_survives("bw-piped-multi", 4, 3).await;
+}
+
+/// A speed limit must not switch the no-progress abort off: a server that
+/// never answers still fails the job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hanging_server_with_speed_limit_still_aborts() {
+    let fixture = NzbFixture::new("bw-hang")
+        .add_file("hang.bin", &[("bw-hang-1@test", b"body".as_slice())])
+        .build();
+    let server = ServerProfile::start(
+        "bw-hang",
+        MockConfig {
+            hang_after_command: Some("ARTICLE".into()),
+            ..Default::default()
+        },
+        2,
+    )
+    .await;
+    let engine = HarnessBuilder::new()
+        .with_server(server)
+        .article_timeout(2)
+        .speed_limit_bps(1_000)
+        .build();
+    engine
+        .queue_manager
+        .set_no_progress_timeout(Duration::from_secs(6));
+    let job_id = engine
+        .submit_nzb_xml("bw-hang", fixture.xml)
+        .expect("submit");
+
+    assert!(
+        engine
+            .wait_for_status(&job_id, Duration::from_secs(25), &[JobStatus::Failed])
+            .await,
+        "a hanging server must still trip the no-progress abort"
+    );
 }
