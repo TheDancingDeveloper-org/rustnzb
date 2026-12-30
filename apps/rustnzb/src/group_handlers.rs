@@ -11,12 +11,15 @@ use axum::http::request::Parts;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 
 use nzb_web::QueueManager;
 use nzb_web::error::{ApiError, WithStatusError};
 use nzb_web::nzb_core::NzbError;
 use nzb_web::nzb_core::config::ServerConfig;
 use nzb_web::nzb_core::db::Database;
+use nzb_web::nzb_core::nzb_nntp::connection::{NntpConnection, NntpResponse};
+use nzb_web::nzb_core::nzb_nntp::error::NntpError;
 use nzb_web::state::AppState;
 
 /// Largest page any group/header/thread listing returns.
@@ -121,6 +124,14 @@ fn browse_server(state: &AppState) -> Result<ServerConfig, ApiError> {
     select_browse_server(&servers)
         .cloned()
         .ok_or_else(|| ApiError::bad_request("No enabled servers configured"))
+}
+
+/// Every server [`select_browse_server`] could pick from, in the order to try
+/// them: by priority, ties keeping config order.
+fn eligible_browse_servers(mut servers: Vec<ServerConfig>) -> Vec<ServerConfig> {
+    servers.retain(|server| server.enabled && server.connections > 0);
+    servers.sort_by_key(|server| server.priority);
+    servers
 }
 
 /// How long a browse request waits for the server's browse connection
@@ -760,26 +771,98 @@ pub async fn h_header_mark_all_read(
     Ok(Json(serde_json::json!({ "marked": count })))
 }
 
+/// Overall time one article request may spend across all servers.
+const ARTICLE_FETCH_DEADLINE: Duration = Duration::from_secs(90);
+
+/// Fetch an article from the first server, in priority order, that has it.
+///
+/// "Not found" is only reported when every eligible server said so: one that
+/// was busy, failing or not reached in time might still have the article.
+async fn fetch_article_with_failover(
+    servers: &[ServerConfig],
+    message_id: &str,
+) -> Result<NntpResponse, ApiError> {
+    let deadline = Instant::now() + ARTICLE_FETCH_DEADLINE;
+    let mut provider_failed = false;
+    let mut unanswered = false;
+
+    for server in servers {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            unanswered = true;
+            break;
+        }
+
+        // Dropped at the end of the iteration, before the next server.
+        let permit_wait = remaining.min(BROWSE_CONNECTION_WAIT);
+        let Ok(Some(_permit)) =
+            tokio::time::timeout(permit_wait, acquire_browse_connection(server)).await
+        else {
+            tracing::warn!(server = %server.id, "Article fetch: browse connection is busy");
+            unanswered = true;
+            continue;
+        };
+
+        let mut conn = NntpConnection::new("article-fetch".to_string());
+        let attempt = tokio::time::timeout_at(deadline, async {
+            conn.connect(server).await?;
+            conn.fetch_article(message_id).await
+        })
+        .await;
+
+        match attempt {
+            Ok(Ok(response)) => {
+                let _ = conn.quit().await;
+                return Ok(response);
+            }
+            Ok(Err(NntpError::ArticleNotFound(_))) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(server = %server.id, error = %e, "Article fetch failed");
+                provider_failed = true;
+            }
+            Err(_) => {
+                tracing::warn!(server = %server.id, "Article fetch ran out of time");
+                provider_failed = true;
+            }
+        }
+    }
+
+    Err(if provider_failed {
+        status_error(
+            StatusCode::BAD_GATEWAY,
+            "The article could not be fetched: a provider call failed",
+        )
+    } else if unanswered {
+        status_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "A server's browse connection is busy; try again shortly",
+        )
+    } else {
+        ApiError::not_found("Article not found")
+    })
+}
+
 /// GET /api/articles/{message_id} — Fetch from NNTP.
 #[utoipa::path(
     get,
     path = "/api/articles/{message_id}",
     tag = "articles",
     summary = "Fetch one article",
+    description = "Asks each enabled server in priority order until one has the article.",
     params(("message_id" = String, Path, description = "Article message id")),
     responses(
         (status = 200, description = "Decoded article headers and body", body = serde_json::Value),
         (status = 401, description = "Not authenticated", body = ApiError),
-        (status = 404, description = "Article not found", body = ApiError),
-        (status = 502, description = "The provider call failed", body = ApiError),
+        (status = 400, description = "No enabled servers configured", body = ApiError),
+        (status = 404, description = "No enabled server has the article", body = ApiError),
+        (status = 502, description = "A provider call failed and no other server had the article", body = ApiError),
+        (status = 503, description = "A server was too busy to ask and no other server had the article", body = ApiError),
     ),
 )]
 pub async fn h_article_get(
     State(state): State<Arc<AppState>>,
     Path(message_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    use nzb_web::nzb_core::nzb_nntp::connection::NntpConnection;
-
     // Auto-mark as read
     state.queue_manager.with_db(|db| {
         if let Ok(Some(h)) = db.header_get_by_message_id(&message_id) {
@@ -787,21 +870,11 @@ pub async fn h_article_get(
         }
     });
 
-    let server = browse_server(&state)?;
-    let _connection = acquire_browse_connection_bounded(&server).await?;
-
-    let mut conn = NntpConnection::new("article-fetch".to_string());
-    conn.connect(&server)
-        .await
-        .map_err(|e| ApiError::from(anyhow::anyhow!("Connect failed: {e}")))?;
-
-    let response = conn.fetch_article(&message_id).await.map_err(|e| match e {
-        nzb_web::nzb_core::nzb_nntp::error::NntpError::ArticleNotFound(_) => {
-            ApiError::not_found("Article not found")
-        }
-        e => ApiError::from(anyhow::anyhow!("ARTICLE failed: {e}")),
-    })?;
-    let _ = conn.quit().await;
+    let servers = eligible_browse_servers(state.queue_manager.get_servers());
+    if servers.is_empty() {
+        return Err(ApiError::bad_request("No enabled servers configured"));
+    }
+    let response = fetch_article_with_failover(&servers, &message_id).await?;
 
     let body = response
         .data
