@@ -1410,20 +1410,26 @@ impl SharedWorkQueue {
         drained
     }
 
-    /// Remove and return every queued item matching `predicate`.
     /// Remove and return the items matching `predicate`, leaving the rest in
     /// place and in order.
     fn take_where(&self, mut predicate: impl FnMut(&WorkItem) -> bool) -> Vec<WorkItem> {
         let mut q = self.inner.lock();
-        let mut taken = Vec::new();
-        let mut index = 0;
-        while index < q.items.len() {
-            if predicate(&q.items[index]) {
-                taken.push(q.items.remove(index).expect("index < len"));
+        // With no match there is nothing to move, so don't allocate.
+        let Some(first) = q.items.iter().position(&mut predicate) else {
+            return Vec::new();
+        };
+        let mut kept = VecDeque::with_capacity(q.items.len());
+        kept.extend(q.items.drain(..first));
+        // `position` already matched the new front item.
+        let mut taken: Vec<_> = q.items.pop_front().into_iter().collect();
+        while let Some(item) = q.items.pop_front() {
+            if predicate(&item) {
+                taken.push(item);
             } else {
-                index += 1;
+                kept.push_back(item);
             }
         }
+        q.items = kept;
         taken
     }
 
@@ -2007,14 +2013,26 @@ impl WorkerPool {
                 return;
             }
         }
+        // A paused job's items stay queued, so it records no failures until it
+        // is resumed. Snapshot the IDs first: `job_contexts` must not be locked
+        // while the queue lock is held.
+        let paused: HashSet<String> = self
+            .job_contexts
+            .lock()
+            .iter()
+            .filter(|(_, ctx)| ctx.paused.load(Ordering::Relaxed))
+            .map(|(job_id, _)| job_id.clone())
+            .collect();
         let taken = {
             let servers = self.servers.lock();
             let health = self.server_health.lock();
             self.work_queue.take_where(|item| {
-                !item.provider_outcomes.is_empty()
+                !paused.contains(&item.job_id)
+                    && !item.provider_outcomes.is_empty()
                     && all_enabled_providers_definitive(&servers, &health, &item.provider_outcomes)
             })
         };
+        let mut newly_paused = Vec::new();
         for item in taken {
             let ctx = self.job_contexts.lock().get(&item.job_id).cloned();
             let Some(ctx) = ctx else {
@@ -2022,6 +2040,11 @@ impl WorkerPool {
             };
             if ctx.cancelled.load(Ordering::Relaxed) {
                 ctx.resolve_one();
+                continue;
+            }
+            // Paused after the snapshot above.
+            if ctx.paused.load(Ordering::Relaxed) {
+                newly_paused.push(item);
                 continue;
             }
             let last_server = item.tried_servers.last().cloned().unwrap_or_default();
@@ -2038,6 +2061,10 @@ impl WorkerPool {
                 last_kind,
                 "Article unavailable on every required server (optional servers unavailable)",
             );
+        }
+        // Reverse order, so the front of the queue keeps their original order.
+        for item in newly_paused.into_iter().rev() {
+            self.work_queue.push_front(item);
         }
     }
 
@@ -6174,6 +6201,195 @@ mod tests {
             saw_failure |= matches!(update, ProgressUpdate::ArticleFailed { .. });
         }
         assert!(saw_failure);
+    }
+
+    /// A pool with a required `main` server and an optional `fill` server.
+    fn pool_with_optional_fill_server() -> Arc<WorkerPool> {
+        let pool = worker_pool_without_servers();
+        let mut optional = ServerConfig::new("fill", "fill.invalid");
+        optional.optional = true;
+        *pool.servers.lock() = vec![ServerConfig::new("main", "main.invalid"), optional];
+        pool
+    }
+
+    fn take_fill_server_down(pool: &WorkerPool) {
+        let mut down = ServerHealth::new();
+        down.record_failure(true, "502 on connect");
+        pool.server_health.lock().insert("fill".into(), down);
+    }
+
+    fn register_sweep_job(
+        pool: &WorkerPool,
+        job_id: &str,
+        root: &std::path::Path,
+        articles: usize,
+    ) -> (Arc<JobContext>, mpsc::Receiver<ProgressUpdate>) {
+        let job = test_job(job_id, root);
+        let (progress_tx, progress_rx) = mpsc::channel(8);
+        let ctx = Arc::new(JobContext::new(
+            &job,
+            Arc::new(FileAssembler::new()),
+            progress_tx,
+            articles,
+        ));
+        pool.job_contexts.lock().insert(job.id.clone(), ctx.clone());
+        (ctx, progress_rx)
+    }
+
+    /// An item the `main` server has already answered "not found" for.
+    fn item_waiting_on_fill(job_id: &str, message_id: &str) -> WorkItem {
+        let mut item = make_item(job_id, message_id, "payload.bin");
+        item.tried_servers.push("main".into());
+        item.provider_outcomes.insert(
+            "main".into(),
+            crate::article_failure::ArticleFailureKind::NotFound,
+        );
+        item
+    }
+
+    fn article_failures(progress_rx: &mut mpsc::Receiver<ProgressUpdate>) -> usize {
+        std::iter::from_fn(|| progress_rx.try_recv().ok())
+            .filter(|update| matches!(update, ProgressUpdate::ArticleFailed { .. }))
+            .count()
+    }
+
+    fn queued_ids(queue: &SharedWorkQueue) -> Vec<String> {
+        queue
+            .inner
+            .lock()
+            .items
+            .iter()
+            .map(|item| item.message_id.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn supervisor_sweep_leaves_paused_job_items_until_resume() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = pool_with_optional_fill_server();
+        let (ctx, mut progress_rx) = register_sweep_job(&pool, "paused", temp.path(), 1);
+        pool.work_queue
+            .push_back(item_waiting_on_fill("paused", "missing@test"));
+        pool.pause_job("paused");
+        take_fill_server_down(&pool);
+
+        pool.resolve_items_not_waiting_on_required_providers();
+        pool.resolve_items_not_waiting_on_required_providers();
+        assert_eq!(pool.work_queue.len(), 1);
+        assert_eq!(ctx.articles_failed.load(Ordering::Relaxed), 0);
+        assert_eq!(ctx.articles_remaining.load(Ordering::Relaxed), 1);
+        assert!(progress_rx.try_recv().is_err());
+
+        pool.resume_job("paused");
+        pool.resolve_items_not_waiting_on_required_providers();
+        pool.resolve_items_not_waiting_on_required_providers();
+        assert_eq!(pool.work_queue.len(), 0);
+        assert_eq!(ctx.articles_failed.load(Ordering::Relaxed), 1);
+        assert_eq!(ctx.articles_remaining.load(Ordering::Relaxed), 0);
+        assert_eq!(article_failures(&mut progress_rx), 1);
+    }
+
+    #[tokio::test]
+    async fn optional_server_recovering_before_resume_can_take_paused_item() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = pool_with_optional_fill_server();
+        let (ctx, mut progress_rx) = register_sweep_job(&pool, "paused", temp.path(), 1);
+        pool.work_queue
+            .push_back(item_waiting_on_fill("paused", "missing@test"));
+        pool.pause_job("paused");
+        take_fill_server_down(&pool);
+        pool.resolve_items_not_waiting_on_required_providers();
+
+        pool.server_health
+            .lock()
+            .get_mut("fill")
+            .unwrap()
+            .record_success();
+        pool.resume_job("paused");
+        pool.resolve_items_not_waiting_on_required_providers();
+
+        assert_eq!(ctx.articles_failed.load(Ordering::Relaxed), 0);
+        assert!(progress_rx.try_recv().is_err());
+        let item = pool.work_queue.pop_workable("fill", &[]).unwrap();
+        assert_eq!(item.message_id, "missing@test");
+    }
+
+    #[tokio::test]
+    async fn supervisor_sweep_resolves_only_active_job_items() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = pool_with_optional_fill_server();
+        let (paused, mut paused_rx) = register_sweep_job(&pool, "paused", temp.path(), 2);
+        let (active, mut active_rx) = register_sweep_job(&pool, "active", temp.path(), 1);
+        for (job_id, message_id) in [("paused", "p-1"), ("active", "a-1"), ("paused", "p-2")] {
+            pool.work_queue
+                .push_back(item_waiting_on_fill(job_id, message_id));
+        }
+        pool.pause_job("paused");
+        take_fill_server_down(&pool);
+
+        pool.resolve_items_not_waiting_on_required_providers();
+
+        assert_eq!(queued_ids(&pool.work_queue), ["p-1", "p-2"]);
+        assert_eq!(active.articles_failed.load(Ordering::Relaxed), 1);
+        assert_eq!(active.articles_remaining.load(Ordering::Relaxed), 0);
+        assert_eq!(article_failures(&mut active_rx), 1);
+        assert_eq!(paused.articles_failed.load(Ordering::Relaxed), 0);
+        assert_eq!(paused.articles_remaining.load(Ordering::Relaxed), 2);
+        assert!(paused_rx.try_recv().is_err());
+    }
+
+    /// Run `take_where` over `ids`, taking those that start with `t`, and
+    /// check the partition, the predicate call count and `last_served`.
+    fn check_take_where(ids: &[&str], expect_taken: &[&str], expect_left: &[&str]) {
+        let q = SharedWorkQueue::new();
+        q.submit_items(
+            ids.iter()
+                .map(|id| make_item("job", id, "file.rar"))
+                .collect(),
+        );
+        q.inner
+            .lock()
+            .last_served
+            .insert("srv1".into(), "job".into());
+
+        let mut calls = 0;
+        let taken = q.take_where(|item| {
+            calls += 1;
+            item.message_id.starts_with('t')
+        });
+
+        let taken: Vec<_> = taken.into_iter().map(|item| item.message_id).collect();
+        assert_eq!(taken, expect_taken);
+        assert_eq!(queued_ids(&q), expect_left);
+        assert_eq!(calls, ids.len());
+        assert_eq!(
+            q.inner.lock().last_served,
+            HashMap::from([("srv1".to_string(), "job".to_string())])
+        );
+    }
+
+    #[test]
+    fn take_where_partitions_interleaved_items_in_order() {
+        check_take_where(
+            &["k1", "t1", "k2", "t2", "t3", "k3"],
+            &["t1", "t2", "t3"],
+            &["k1", "k2", "k3"],
+        );
+    }
+
+    #[test]
+    fn take_where_takes_every_item_when_all_match() {
+        check_take_where(&["t1", "t2", "t3"], &["t1", "t2", "t3"], &[]);
+    }
+
+    #[test]
+    fn take_where_leaves_queue_alone_when_nothing_matches() {
+        check_take_where(&["k1", "k2", "k3"], &[], &["k1", "k2", "k3"]);
+    }
+
+    #[test]
+    fn take_where_handles_an_empty_queue() {
+        check_take_where(&[], &[], &[]);
     }
 
     #[tokio::test]
