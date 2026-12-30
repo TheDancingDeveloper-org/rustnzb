@@ -4301,13 +4301,44 @@ fn is_archive_volume_ext(ext: &str) -> bool {
 // Public helper used by queue_manager: build work items + context for a job
 // ---------------------------------------------------------------------------
 
+/// An article that failed in an earlier run of its job and is not fetched
+/// again, because every enabled server already failed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedArticle {
+    pub file_id: String,
+    pub segment_number: u32,
+    /// Size the NZB declares for the segment.
+    pub bytes: u64,
+    pub is_par2: bool,
+}
+
+/// What earlier runs of a job already resolved when it is submitted again,
+/// for example after a restart. No [`ProgressUpdate`] is sent for any of these
+/// articles, so whoever tracks the job's health has to start from here. All
+/// of it is empty for a job that never ran.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PriorProgress {
+    /// Articles counted as failed without being fetched again. An earlier
+    /// failure that is retried in this run is not listed.
+    pub failed: Vec<SkippedArticle>,
+    /// Content (non-PAR2) articles already downloaded.
+    pub completed_content_articles: usize,
+    /// Declared size of the content articles already downloaded.
+    pub completed_content_bytes: u64,
+    /// PAR2 articles already downloaded.
+    pub completed_par2_articles: usize,
+    /// Declared size of the PAR2 articles already downloaded.
+    pub completed_par2_bytes: u64,
+}
+
 /// Build the WorkItems for a job's unfinished articles and an initialised
-/// JobContext. Called by QueueManager before [`WorkerPool::submit_job`].
+/// JobContext, plus the progress earlier runs already made. Called by
+/// QueueManager before [`WorkerPool::submit_job`].
 pub(crate) fn build_job_submission(
     job: &NzbJob,
     progress_tx: mpsc::Sender<ProgressUpdate>,
     enabled_server_ids: &[String],
-) -> (Arc<JobContext>, Vec<WorkItem>) {
+) -> (Arc<JobContext>, Vec<WorkItem>, PriorProgress) {
     let assembler = Arc::new(FileAssembler::new());
     let mut rejected_files: HashSet<&str> = HashSet::new();
     let mut rejected_articles: usize = 0;
@@ -4401,13 +4432,31 @@ pub(crate) fn build_job_submission(
                 .iter()
                 .all(|server| article.tried_servers.iter().any(|tried| tried == server))
     };
-    let previously_failed = job
+    let mut prior = PriorProgress::default();
+    for file in job
         .files
         .iter()
         .filter(|file| !rejected_files.contains(file.id.as_str()))
-        .flat_map(|file| file.articles.iter())
-        .filter(|article| is_previously_failed(article))
-        .count();
+    {
+        for article in &file.articles {
+            if article.downloaded {
+                if file.is_par2 {
+                    prior.completed_par2_articles += 1;
+                    prior.completed_par2_bytes += article.bytes;
+                } else {
+                    prior.completed_content_articles += 1;
+                    prior.completed_content_bytes += article.bytes;
+                }
+            } else if is_previously_failed(article) {
+                prior.failed.push(SkippedArticle {
+                    file_id: file.id.clone(),
+                    segment_number: article.segment_number,
+                    bytes: article.bytes,
+                    is_par2: file.is_par2,
+                });
+            }
+        }
+    }
 
     let work_items: Vec<WorkItem> = job
         .files
@@ -4453,8 +4502,8 @@ pub(crate) fn build_job_submission(
         total_remaining,
     ));
     ctx.articles_failed
-        .store(previously_failed + rejected_articles, Ordering::Relaxed);
-    (ctx, work_items)
+        .store(prior.failed.len() + rejected_articles, Ordering::Relaxed);
+    (ctx, work_items, prior)
 }
 
 // ---------------------------------------------------------------------------
@@ -5366,7 +5415,7 @@ mod tests {
         });
         let (tx, _rx) = mpsc::channel(4);
 
-        let (_ctx, items) = build_job_submission(&job, tx, &["srv1".into()]);
+        let (_ctx, items, _prior) = build_job_submission(&job, tx, &["srv1".into()]);
 
         assert_eq!(
             items
@@ -5406,7 +5455,7 @@ mod tests {
             articles: vec![article("seg1", 1), article("seg2", 2)],
         });
         let (tx, _rx) = mpsc::channel(4);
-        let (ctx, _items) = build_job_submission(&job, tx, &["srv1".into()]);
+        let (ctx, _items, _prior) = build_job_submission(&job, tx, &["srv1".into()]);
         // A missing bytes= attribute parses as 0, so there is no NZB bound.
         assert_eq!(ctx.assembler.declared_bytes(&job.id, "file-1"), None);
 
@@ -5458,7 +5507,7 @@ mod tests {
             articles: vec![article("s1", 1), article("s2", 2), article("s4", 4)],
         });
         let (tx, _rx) = mpsc::channel(4);
-        let (ctx, _items) = build_job_submission(&job, tx, &["srv1".into()]);
+        let (ctx, _items, _prior) = build_job_submission(&job, tx, &["srv1".into()]);
 
         let asm = &ctx.assembler;
         assert!(
@@ -5508,7 +5557,7 @@ mod tests {
         });
         let (tx, _rx) = mpsc::channel(4);
 
-        let (ctx, items) = build_job_submission(&job, tx, &["srv1".into()]);
+        let (ctx, items, prior) = build_job_submission(&job, tx, &["srv1".into()]);
 
         assert_eq!(
             items
@@ -5519,13 +5568,106 @@ mod tests {
         );
         assert_eq!(ctx.articles_remaining.load(Ordering::Relaxed), 1);
         assert_eq!(ctx.articles_failed.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            prior,
+            PriorProgress {
+                failed: vec![SkippedArticle {
+                    file_id: "file-1".into(),
+                    segment_number: 2,
+                    bytes: 100,
+                    is_par2: false,
+                }],
+                ..PriorProgress::default()
+            }
+        );
 
         // A server enabled since the failure has never been asked, so the
         // article is fetched again instead of being skipped.
         let (tx, _rx) = mpsc::channel(4);
-        let (ctx, items) = build_job_submission(&job, tx, &["srv1".into(), "srv2".into()]);
+        let (ctx, items, prior) = build_job_submission(&job, tx, &["srv1".into(), "srv2".into()]);
         assert_eq!(items.len(), 2);
         assert_eq!(ctx.articles_failed.load(Ordering::Relaxed), 0);
+        assert_eq!(prior, PriorProgress::default());
+    }
+
+    #[test]
+    fn submission_reports_prior_progress_split_by_content_and_par2() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = test_job("prior-progress", temp.path());
+        let article = |segment_number: u32, bytes: u64, downloaded: bool, tried: &[&str]| {
+            nzb_nntp::Article {
+                message_id: format!("prior-{segment_number}-{bytes}"),
+                segment_number,
+                bytes,
+                downloaded,
+                data_begin: None,
+                data_size: None,
+                crc32: None,
+                tried_servers: tried.iter().map(|s| s.to_string()).collect(),
+                tries: tried.len() as u32,
+            }
+        };
+        let file = |id: &str, filename: &str, is_par2: bool, articles: Vec<nzb_nntp::Article>| {
+            nzb_core::models::NzbFile {
+                id: id.into(),
+                filename: filename.into(),
+                bytes: articles.iter().map(|article| article.bytes).sum(),
+                bytes_downloaded: 0,
+                is_par2,
+                par2_setname: None,
+                par2_vol: None,
+                par2_blocks: None,
+                assembled: false,
+                groups: Vec::new(),
+                articles,
+            }
+        };
+        job.files = vec![
+            file(
+                "content",
+                "payload.bin",
+                false,
+                vec![
+                    // Failed once, then downloaded: a success, not a failure.
+                    article(1, 100, true, &["srv1"]),
+                    article(2, 101, true, &[]),
+                    article(3, 102, false, &["srv1"]),
+                    article(4, 103, false, &[]),
+                ],
+            ),
+            file(
+                "recovery",
+                "payload.vol00+01.par2",
+                true,
+                vec![
+                    article(1, 200, true, &[]),
+                    article(2, 201, false, &["srv1"]),
+                ],
+            ),
+        ];
+        let (tx, _rx) = mpsc::channel(4);
+
+        let (ctx, items, prior) = build_job_submission(&job, tx, &["srv1".into()]);
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(prior.completed_content_articles, 2);
+        assert_eq!(prior.completed_content_bytes, 201);
+        assert_eq!(prior.completed_par2_articles, 1);
+        assert_eq!(prior.completed_par2_bytes, 200);
+        let failed: Vec<_> = prior
+            .failed
+            .iter()
+            .map(|a| (a.file_id.as_str(), a.segment_number, a.bytes, a.is_par2))
+            .collect();
+        assert_eq!(
+            failed,
+            [("content", 3, 102, false), ("recovery", 2, 201, true)]
+        );
+        assert_eq!(
+            ctx.articles_failed.load(Ordering::Relaxed),
+            prior.failed.len(),
+            "the engine and the reported progress count the same failures"
+        );
     }
 
     /// A two-segment job file, 4 bytes per segment.
@@ -5925,7 +6067,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let job = gap_nzb_job(temp.path());
         let (tx, _rx) = mpsc::channel(4);
-        let (ctx, _items) = build_job_submission(&job, tx, &["srv1".into()]);
+        let (ctx, _items, _prior) = build_job_submission(&job, tx, &["srv1".into()]);
 
         // Segment 4 starts at byte 12, which is the sum of the listed bytes.
         let (raw, _) = yenc_simd::encode_article(b"DDDD", "out.bin", 4, 4, 12, 16);
@@ -5944,7 +6086,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let job = gap_nzb_job(temp.path());
         let (tx, _rx) = mpsc::channel(4);
-        let (ctx, _items) = build_job_submission(&job, tx, &["srv1".into()]);
+        let (ctx, _items, _prior) = build_job_submission(&job, tx, &["srv1".into()]);
 
         // Segment 4 at its real offset is placed (main rejected it as past
         // the 12-byte sum)...
@@ -5971,7 +6113,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let job = gap_nzb_job(temp.path());
         let (tx, _rx) = mpsc::channel(4);
-        let (ctx, _items) = build_job_submission(&job, tx, &["srv1".into()]);
+        let (ctx, _items, _prior) = build_job_submission(&job, tx, &["srv1".into()]);
 
         let (raw, _) = yenc_simd::encode_article(b"DDDD", "out.bin", 4, 4, 12, 16);
         let text = String::from_utf8(raw).unwrap();
@@ -6015,7 +6157,7 @@ mod tests {
         job.work_dir = work_dir.clone();
 
         let (tx, _rx) = mpsc::channel(4);
-        let (ctx, items) = build_job_submission(&job, tx, &["srv1".into()]);
+        let (ctx, items, _prior) = build_job_submission(&job, tx, &["srv1".into()]);
         assert_eq!(items.len(), 2);
 
         for item in &items {
@@ -6072,7 +6214,7 @@ mod tests {
         }
 
         let (tx, _rx) = mpsc::channel(4);
-        let (ctx, items) = build_job_submission(&job, tx, &["srv1".into()]);
+        let (ctx, items, _prior) = build_job_submission(&job, tx, &["srv1".into()]);
 
         assert!(
             items.is_empty(),
@@ -6096,7 +6238,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let job = gap_nzb_job(temp.path());
         let (tx, _rx) = mpsc::channel(4);
-        let (ctx, _items) = build_job_submission(&job, tx, &["srv1".into()]);
+        let (ctx, _items, _prior) = build_job_submission(&job, tx, &["srv1".into()]);
         let pinned: Mutex<HashMap<String, YencSizeRange>> = Mutex::new(HashMap::new());
 
         // A bad server's first segment claims an 8-byte file.
@@ -6132,7 +6274,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let job = gap_nzb_job(temp.path());
         let (tx, _rx) = mpsc::channel(4);
-        let (ctx, _items) = build_job_submission(&job, tx, &["srv1".into()]);
+        let (ctx, _items, _prior) = build_job_submission(&job, tx, &["srv1".into()]);
 
         let (raw, _) = yenc_simd::encode_article(b"DDDD", "out.bin", 4, 4, 100, 104);
         let err = decode_and_assemble(&gap_item(&job, 4), &raw, &ctx.assembler, None)

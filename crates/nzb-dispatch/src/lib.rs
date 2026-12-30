@@ -30,7 +30,8 @@ pub use article_failure::{ArticleFailure, ArticleFailureKind};
 pub use bandwidth::{BandwidthConfig, BandwidthLimiter};
 pub use dispatch_engine::{DispatchEngine, DispatchHandle};
 pub use download_engine::{
-    ConnectionSlot, ConnectionTracker, ProgressUpdate, ServerHealth, ServerHealthSnapshot,
+    ConnectionSlot, ConnectionTracker, PriorProgress, ProgressUpdate, ServerHealth, ServerHealthSnapshot,
+    SkippedArticle,
     SlotStatus, WorkerPool, has_known_extension,
 };
 pub use slice_layout::slice_layout_from_par2;
