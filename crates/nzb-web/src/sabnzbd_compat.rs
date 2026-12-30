@@ -1264,13 +1264,17 @@ fn dispatch_mode(state: &AppState, mode: &str, req: &SabApiRequest) -> Json<serd
         "retry_all" => handle_retry_all(state),
 
         // SABnzbd `_api_warnings`: `name=clear` dismisses the logged
-        // warnings, anything else lists them (see `sab_warnings`).
+        // warnings, no name or `show` lists them (see `sab_warnings`), and
+        // any other name is refused.
         "warnings" => match req.name.as_deref() {
             Some("clear") => {
                 state.log_buffer.clear_warnings();
                 Json(serde_json::json!({ "status": true }))
             }
-            _ => Json(serde_json::json!({ "warnings": sab_warnings(state) })),
+            None | Some("" | "show") => {
+                Json(serde_json::json!({ "warnings": sab_warnings(state) }))
+            }
+            Some(_) => Json(serde_json::json!({ "status": false, "error": "not implemented" })),
         },
 
         _ => Json(serde_json::json!({
@@ -1316,7 +1320,7 @@ fn handle_fullstatus(state: &AppState) -> Json<serde_json::Value> {
     let general = &config.general;
     let qm = &state.queue_manager;
     let speed_limit = qm.get_speed_limit();
-    let pause_int = qm.pause_remaining_secs().unwrap_or(0).max(0).to_string();
+    let pause_int = sab_pause_int(qm.pause_remaining_secs());
     let (free1, total1, free1_norm) = sab_disk_space(&qm.incomplete_dir());
     let (free2, total2, free2_norm) = sab_disk_space(&qm.complete_dir());
     let warnings = sab_warnings(state);
@@ -1390,7 +1394,8 @@ fn handle_fullstatus(state: &AppState) -> Json<serde_json::Value> {
 /// downloaded-byte totals overall and per server, keyed by server name.
 /// The data is the same as the native `GET /api/config/servers/stats`.
 /// RustNZB keeps rolling 1/7/30-day windows rather than calendar ones, and
-/// no per-day timeline, so `daily` is empty.
+/// no per-day timeline, so the date-keyed `daily`, `articles_tried` and
+/// `articles_success` objects are empty.
 fn handle_server_stats(state: &AppState) -> Json<serde_json::Value> {
     let config = state.config();
     let stats = state.queue_manager.server_stats_get_all(&config.servers);
@@ -1420,8 +1425,8 @@ fn handle_server_stats(state: &AppState) -> Json<serde_json::Value> {
                 "week": server.week_bytes,
                 "day": server.today_bytes,
                 "daily": serde_json::Map::new(),
-                "articles_tried": server.total_ok.saturating_add(server.total_fail),
-                "articles_success": server.total_ok,
+                "articles_tried": serde_json::Map::new(),
+                "articles_success": serde_json::Map::new(),
             }),
         );
     }
@@ -1497,9 +1502,8 @@ fn handle_queue(state: &AppState, req: &SabApiRequest) -> Json<serde_json::Value
             qm.post_processing_level(job)
         });
     let queue = &mut response["queue"];
-    // Seconds left of a timed pause (POST /api/queue/pause-for), else "0".
-    queue["pause_int"] =
-        serde_json::Value::from(qm.pause_remaining_secs().unwrap_or(0).max(0).to_string());
+    // Time left of a timed pause (POST /api/queue/pause-for), else "0".
+    queue["pause_int"] = sab_pause_int(qm.pause_remaining_secs()).into();
     let (free1, total1, free1_norm) = sab_disk_space(&qm.incomplete_dir());
     let (free2, total2, free2_norm) = sab_disk_space(&qm.complete_dir());
     queue["diskspace1"] = free1.into();
@@ -1571,6 +1575,19 @@ fn sab_warnings(state: &AppState) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// SABnzbd's `pause_int` (`Scheduler.pause_int`): the time left of a timed
+/// pause as `M:SS`, with minutes not rolling over into hours, or "0" when
+/// there is no timed pause.
+fn sab_pause_int(remaining_secs: Option<i64>) -> String {
+    match remaining_secs {
+        None => "0".to_string(),
+        Some(secs) => {
+            let secs = secs.max(0);
+            format!("{}:{:02}", secs / 60, secs % 60)
+        }
+    }
+}
+
 /// SABnzbd's `speedlimit` is a percentage of the configured maximum
 /// bandwidth. RustNZB has no maximum-bandwidth setting, so an active limit
 /// is reported as 100% and no limit as "0"; the absolute value is carried
@@ -1623,11 +1640,17 @@ fn sab_status_servers(state: &AppState) -> Vec<serde_json::Value> {
                 "serveractiveconn": active,
                 "servertotalconn": server.connections,
                 "serverconnections": Vec::<serde_json::Value>::new(),
-                "serverssl": server.ssl,
+                "serverssl": u8::from(server.ssl),
+                "serversslinfo": "",
+                "serveripaddress": serde_json::Value::Null,
+                "servercanonname": serde_json::Value::Null,
                 "serveractive": server.enabled,
+                "serverwarning": "",
                 "servererror": "",
                 "serverpriority": server.priority,
-                "serveroptional": server.optional,
+                "serveroptional": u8::from(server.optional),
+                // SABnzbd's `to_units(0)`, with its trailing space.
+                "serverbps": "0 ",
             })
         })
         .collect()
@@ -3156,7 +3179,7 @@ fn handle_config(state: &AppState, req: &SabApiRequest) -> Json<serde_json::Valu
 /// `Downloader.limit_speed`: a value ending in `%`, or a bare number from 1
 /// to 100, is a percentage of the maximum bandwidth; anything else is an
 /// absolute bytes/sec value with an optional K/M/G/T (1024-based) suffix.
-/// An empty value or 0 removes the limit.
+/// An empty value or 0 removes the limit, as does exactly 100%.
 fn handle_config_speedlimit(state: &AppState, value: &str) -> Json<serde_json::Value> {
     let qm = &state.queue_manager;
     let (number, explicit_percent) = match value.strip_suffix('%') {
@@ -3178,7 +3201,7 @@ fn handle_config_speedlimit(state: &AppState, value: &str) -> Json<serde_json::V
     if explicit_percent || (amount > 0.0 && amount < 101.0) {
         // A percentage of the maximum bandwidth. RustNZB has no maximum
         // bandwidth setting, so only "no limit" (0% / 100%) can be applied.
-        if amount == 0.0 || amount >= 100.0 {
+        if amount == 0.0 || amount == 100.0 {
             qm.set_speed_limit(0);
             return Json(serde_json::json!({ "status": true }));
         }
@@ -3702,6 +3725,8 @@ mod tests {
     const QUEUE_GOLDEN: &str = include_str!("../tests/fixtures/sabnzbd-5.0.4/queue.json");
     const HISTORY_GOLDEN: &str = include_str!("../tests/fixtures/sabnzbd-5.0.4/history.json");
     const FULLSTATUS_GOLDEN: &str = include_str!("../tests/fixtures/sabnzbd-5.0.4/fullstatus.json");
+    const SERVER_STATS_GOLDEN: &str =
+        include_str!("../tests/fixtures/sabnzbd-5.0.4/server_stats.json");
 
     #[test]
     fn clean_nzb_name_does_not_panic_on_non_ascii() {
@@ -4055,7 +4080,21 @@ mod tests {
         assert_eq!(paused["queue"]["slots"][0]["timeleft"], "0:00:00");
     }
 
-    /// The queue must report the live speed limit and the seconds left of
+    #[test]
+    fn sab_pause_int_is_minutes_and_seconds() {
+        for (remaining, expected) in [
+            (None, "0"),
+            (Some(-1), "0:00"),
+            (Some(0), "0:00"),
+            (Some(5), "0:05"),
+            (Some(600), "10:00"),
+            (Some(3661), "61:01"),
+        ] {
+            assert_eq!(sab_pause_int(remaining), expected, "{remaining:?}");
+        }
+    }
+
+    /// The queue must report the live speed limit and the time left of
     /// a timed pause, as fullstatus already does.
     #[tokio::test]
     async fn queue_reports_speed_limit_and_timed_pause_remaining() {
@@ -4073,18 +4112,27 @@ mod tests {
             fullstatus["status"]["speedlimit"]
         );
         assert_ne!(queue["queue"]["speedlimit"], "0");
-        let pause_int: i64 = queue["queue"]["pause_int"]
-            .as_str()
-            .expect("pause_int is a string")
-            .parse()
-            .expect("pause_int is numeric");
-        assert!((590..=600).contains(&pause_int), "pause_int={pause_int}");
+        for pause_int in [
+            &queue["queue"]["pause_int"],
+            &fullstatus["status"]["pause_int"],
+        ] {
+            let (minutes, seconds) = pause_int
+                .as_str()
+                .and_then(|value| value.split_once(':'))
+                .unwrap_or_else(|| panic!("pause_int is not M:SS: {pause_int}"));
+            assert_eq!(seconds.len(), 2, "pause_int={pause_int}");
+            let remaining = minutes.parse::<u64>().unwrap() * 60 + seconds.parse::<u64>().unwrap();
+            assert!((590..=600).contains(&remaining), "pause_int={pause_int}");
+        }
 
         qm.resume_all();
         qm.set_speed_limit(0);
         let queue = dispatch_mode(&test_state.state, "queue", &SabApiRequest::default()).0;
         assert_eq!(queue["queue"]["pause_int"], "0");
         assert_eq!(queue["queue"]["speedlimit"], "0");
+        let fullstatus =
+            dispatch_mode(&test_state.state, "fullstatus", &SabApiRequest::default()).0;
+        assert_eq!(fullstatus["status"]["pause_int"], "0");
     }
 
     #[test]
@@ -4612,6 +4660,7 @@ mod tests {
             "history.json",
             "fullstatus.json",
             "version.json",
+            "server_stats.json",
         ] {
             let contents = std::fs::read_to_string(fixture_dir.join(name))
                 .unwrap_or_else(|error| panic!("read {name}: {error}"));
@@ -5677,6 +5726,38 @@ mod tests {
         assert_eq!(qm.get_speed_limit(), 4096);
     }
 
+    /// Only exactly 0% and 100% mean "no limit"; a larger percentage must
+    /// not remove the current limit.
+    #[tokio::test]
+    async fn config_speedlimit_only_clears_on_exact_zero_or_hundred() {
+        let test_state = test_state();
+        let qm = &test_state.state.queue_manager;
+        let set = |value: &str| {
+            dispatch_mode(
+                &test_state.state,
+                "config",
+                &config_request("speedlimit", value),
+            )
+            .0
+        };
+
+        for value in ["150%", "101%", "100.1%", "100.5"] {
+            qm.set_speed_limit(4096);
+            let response = set(value);
+            assert_eq!(response["status"], false, "value={value}");
+            assert!(response["error"].is_string(), "value={value}");
+            assert_eq!(qm.get_speed_limit(), 4096, "value={value}");
+        }
+        for value in ["0", "0%", "100", "100%"] {
+            qm.set_speed_limit(4096);
+            assert_eq!(set(value)["status"], true, "value={value}");
+            assert_eq!(qm.get_speed_limit(), 0, "value={value}");
+        }
+        // A bare 101 is an absolute value in bytes per second.
+        assert_eq!(set("101")["status"], true);
+        assert_eq!(qm.get_speed_limit(), 101);
+    }
+
     /// `mode=config&name=set_pause&value=<minutes>` is SABnzbd's timed
     /// pause; `value=0` cancels it and resumes.
     #[tokio::test]
@@ -6037,6 +6118,57 @@ mod tests {
         assert_eq!(servers[0]["serveractive"], true);
     }
 
+    /// Each fullstatus server entry has SABnzbd's keys and JSON types:
+    /// 0/1 for `serverssl` and `serveroptional`, a boolean `serveractive`.
+    #[tokio::test]
+    async fn fullstatus_server_entries_have_sabnzbd_shape() {
+        let test_state = test_state();
+        let mut config = (*test_state.state.config()).clone();
+        let mut first = crate::nzb_core::config::ServerConfig::new("srv-1", "news.example.com");
+        first.name = "Primary".into();
+        first.connections = 12;
+        first.ssl = true;
+        first.optional = false;
+        first.enabled = true;
+        first.priority = 0;
+        let mut second = first.clone();
+        second.id = "srv-2".into();
+        second.name = "Backup".into();
+        second.ssl = false;
+        second.optional = true;
+        second.enabled = false;
+        second.priority = 1;
+        config.servers = vec![first, second];
+        test_state.state.config.store(Arc::new(config));
+
+        let status = dispatch_mode(&test_state.state, "fullstatus", &SabApiRequest::default()).0;
+        let entry = |name: &str, ssl: u8, active: bool, priority: u8, optional: u8| {
+            serde_json::json!({
+                "servername": name,
+                "serveractive": active,
+                "serveractiveconn": 0,
+                "servertotalconn": 12,
+                "serverconnections": [],
+                "serverssl": ssl,
+                "serversslinfo": "",
+                "serveripaddress": null,
+                "servercanonname": null,
+                "serverwarning": "",
+                "servererror": "",
+                "serverpriority": priority,
+                "serveroptional": optional,
+                "serverbps": "0 ",
+            })
+        };
+        assert_eq!(
+            status["status"]["servers"],
+            serde_json::json!([
+                entry("Primary", 1, true, 0, 0),
+                entry("Backup", 0, false, 1, 1),
+            ])
+        );
+    }
+
     #[test]
     fn sab_age_matches_sabnzbd_calc_age() {
         assert_eq!(format_sab_age(0), "0m");
@@ -6161,8 +6293,22 @@ mod tests {
             assert_eq!(primary[field], 4096, "Primary.{field}");
         }
         assert!(primary["daily"].is_object());
-        assert_eq!(primary["articles_tried"], 10);
-        assert_eq!(primary["articles_success"], 9);
+        assert_eq!(primary["articles_tried"], serde_json::json!({}));
+        assert_eq!(primary["articles_success"], serde_json::json!({}));
+        sab_contract::assert_matches_golden(stats, &sab_contract::golden(SERVER_STATS_GOLDEN));
+    }
+
+    #[tokio::test]
+    async fn server_stats_without_history_matches_golden() {
+        let test_state = test_state();
+        let mut config = (*test_state.state.config()).clone();
+        let mut server = crate::nzb_core::config::ServerConfig::new("srv-1", "news.example.com");
+        server.name = "Primary".into();
+        config.servers = vec![server];
+        test_state.state.config.store(Arc::new(config));
+
+        let stats = dispatch_mode(&test_state.state, "server_stats", &SabApiRequest::default()).0;
+        sab_contract::assert_matches_golden(stats, &sab_contract::golden(SERVER_STATS_GOLDEN));
     }
 
     /// `mode=warnings` is a real SABnzbd mode (`api.py::_api_warnings`);
@@ -6183,6 +6329,36 @@ mod tests {
         };
         let cleared = dispatch_mode(&test_state.state, "warnings", &clear).0;
         assert_eq!(cleared, serde_json::json!({ "status": true }));
+    }
+
+    /// SABnzbd lists warnings for no name or `show`, clears them for
+    /// `clear`, and refuses any other name without touching them.
+    #[tokio::test]
+    async fn warnings_mode_refuses_unknown_names() {
+        let test_state = test_state();
+        let subscriber = tracing_subscriber::registry()
+            .with(LogBufferLayer::new(test_state.state.log_buffer.clone()));
+        tracing::dispatcher::with_default(&tracing::Dispatch::new(subscriber), || {
+            tracing::warn!("a problem");
+        });
+        let call = |name: Option<&str>| {
+            let req = SabApiRequest {
+                name: name.map(Into::into),
+                ..SabApiRequest::default()
+            };
+            dispatch_mode(&test_state.state, "warnings", &req).0
+        };
+
+        assert_eq!(
+            call(Some("anything")),
+            serde_json::json!({ "status": false, "error": "not implemented" })
+        );
+        for name in [None, Some(""), Some("show")] {
+            let list = call(name);
+            assert_eq!(list["warnings"][0]["text"], "a problem", "name={name:?}");
+        }
+        assert_eq!(call(Some("clear")), serde_json::json!({ "status": true }));
+        assert_eq!(call(None)["warnings"], serde_json::json!([]));
     }
 
     /// `change_complete_action` takes `script_<name>` from the scripts

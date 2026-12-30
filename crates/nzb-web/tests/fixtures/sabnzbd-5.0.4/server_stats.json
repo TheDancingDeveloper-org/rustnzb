@@ -1,0 +1,17 @@
+{
+  "total": "$type:integer",
+  "month": "$type:integer",
+  "week": "$type:integer",
+  "day": "$type:integer",
+  "servers": {
+    "Primary": {
+      "total": "$type:integer",
+      "month": "$type:integer",
+      "week": "$type:integer",
+      "day": "$type:integer",
+      "daily": {},
+      "articles_tried": {},
+      "articles_success": {}
+    }
+  }
+}
