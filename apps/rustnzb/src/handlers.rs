@@ -190,7 +190,8 @@ pub struct PauseForQuery {
 
 #[derive(Deserialize, ToSchema)]
 pub struct MoveJobBody {
-    /// Zero-based position to move the job to.
+    /// Zero-based position to move the job to, in the list `GET /api/queue`
+    /// returns. A position past the end moves the job last.
     pub position: usize,
 }
 
