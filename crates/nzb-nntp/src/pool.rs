@@ -49,6 +49,8 @@ pub struct PooledConnection {
     semaphore: Option<Arc<Semaphore>>,
     /// The shared-budget permit this socket holds while it is open.
     budget_permit: Option<BudgetPermit>,
+    /// Whether the socket was taken from the idle list.
+    reused: bool,
 }
 
 impl PooledConnection {
@@ -60,7 +62,14 @@ impl PooledConnection {
             last_used: Instant::now(),
             semaphore: None,
             budget_permit: None,
+            reused: false,
         }
+    }
+
+    /// Whether this checkout got a parked socket rather than a new one. Such
+    /// a socket may have been closed by the server since its last use.
+    pub fn is_reused(&self) -> bool {
+        self.reused
     }
 }
 
@@ -145,6 +154,12 @@ impl ConnectionPool {
     /// health check). Otherwise a new connection is created, up to the server
     /// limit. If all connection slots are in use, this waits until one is
     /// released.
+    ///
+    /// # Errors
+    ///
+    /// [`NntpError::NoConnectionsAvailable`] when no pool slot or shared
+    /// budget permit came free in time. It says nothing about the server's
+    /// health. Other errors come from opening a new connection.
     pub async fn acquire(&self) -> NntpResult<PooledConnection> {
         let available_permits = self.semaphore.available_permits();
         let idle_count = self.idle.lock().len();
@@ -170,10 +185,7 @@ impl ConnectionPool {
                     ACQUIRE_TIMEOUT.as_secs(),
                     self.config.connections
                 );
-                NntpError::Timeout(format!(
-                    "Timed out waiting for connection to {}",
-                    self.config.name
-                ))
+                NntpError::NoConnectionsAvailable(self.config.name.clone())
             })?
             .map_err(|_| {
                 NntpError::Connection(format!(
@@ -199,6 +211,7 @@ impl ConnectionPool {
                     Ok(mut pooled) => {
                         permit.forget(); // slot is now checked out
                         pooled.semaphore = Some(Arc::clone(&self.semaphore));
+                        pooled.reused = true;
                         return Ok(pooled);
                     }
                     // A broken idle socket hands its budget permit to its
@@ -223,10 +236,7 @@ impl ConnectionPool {
                         total = budget.total(),
                         "Pool acquire TIMED OUT waiting for the shared connection budget"
                     );
-                    return Err(NntpError::Timeout(format!(
-                        "Timed out waiting for the connection budget of {}",
-                        self.config.name
-                    )));
+                    return Err(NntpError::NoConnectionsAvailable(self.config.name.clone()));
                 }
             }
         };
@@ -245,7 +255,33 @@ impl ConnectionPool {
             last_used: Instant::now(),
             semaphore: Some(Arc::clone(&self.semaphore)),
             budget_permit,
+            reused: false,
         })
+    }
+
+    /// Close a checked-out connection and open a new one in its place, keeping
+    /// its pool slot and budget permit. Unlike [`acquire`](Self::acquire),
+    /// this never hands out a parked socket.
+    ///
+    /// # Errors
+    ///
+    /// The connect error. The slot and permit are then freed.
+    pub async fn replace(&self, mut pooled: PooledConnection) -> NntpResult<PooledConnection> {
+        // Close the old socket first, so it does not count at the provider
+        // while the new one logs in.
+        pooled.conn = NntpConnection::new(pooled.conn.server_id.clone());
+        match self.create_connection().await {
+            Ok(conn) => {
+                pooled.conn = conn;
+                pooled.last_used = Instant::now();
+                pooled.reused = false;
+                Ok(pooled)
+            }
+            Err(e) => {
+                self.discard(pooled);
+                Err(e)
+            }
+        }
     }
 
     /// Health-check a socket taken from the idle list. Returns it ready for

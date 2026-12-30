@@ -4,20 +4,29 @@
 //! NNTP servers with priority-based failover, pipelining, bandwidth limiting,
 //! and pause/resume support.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::config::Article;
 use crate::config::ServerConfig;
 
+use crate::connection::NntpResponse;
 use crate::error::{NntpError, NntpResult};
-use crate::pool::ConnectionPool;
+use crate::pool::{ConnectionPool, PooledConnection};
 use crate::server::ServerState;
+
+/// How long an article waits for a free pool connection before it is failed.
+const MAX_POOL_WAIT: Duration = Duration::from_mins(5);
+
+/// How often a pending pool or connect operation checks for shutdown.
+const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
 
 // ---------------------------------------------------------------------------
 // Download result
@@ -43,6 +52,8 @@ struct DownloadRequest {
     article: Article,
     /// Server IDs that have already been tried for this article.
     tried_servers: Vec<String>,
+    /// When the article started waiting for a free pool connection.
+    pool_wait_since: Option<Instant>,
 }
 
 // ---------------------------------------------------------------------------
@@ -141,6 +152,7 @@ impl Downloader {
             .map(|article| DownloadRequest {
                 tried_servers: article.tried_servers.clone(),
                 article,
+                pool_wait_since: None,
             })
             .collect();
 
@@ -179,18 +191,24 @@ impl Downloader {
             // Check a connection out of the server's pool outside any lock
             // (fully async-safe). The pool reuses idle connections and keeps
             // the slot count within `ServerConfig::connections`.
-            let conn_result = pick.pool.acquire().await;
-            if conn_result.is_ok() {
-                let mut servers = self.servers.lock();
-                if let Some(server) = servers.get_mut(pick.index) {
-                    server.connections_active += 1;
+            let wait_since = *request.pool_wait_since.get_or_insert_with(Instant::now);
+            let attempt = match self.unless_shutdown(pick.pool.acquire()).await? {
+                Ok(pooled) => {
+                    request.pool_wait_since = None;
+                    self.add_active(pick.index);
+                    let fetched = self
+                        .fetch_on(&pick.pool, pooled, &request.article.message_id)
+                        .await?;
+                    if fetched.is_err() {
+                        self.remove_active(pick.index);
+                    }
+                    fetched
                 }
-            }
+                Err(e) => Err(e),
+            };
 
-            match conn_result {
-                Ok(mut pooled) => {
-                    let fetch_result = pooled.conn.fetch_article(&request.article.message_id).await;
-
+            match attempt {
+                Ok((pooled, fetch_result)) => {
                     match fetch_result {
                         Ok(response) => {
                             let data = response.data.unwrap_or_default();
@@ -251,6 +269,20 @@ impl Downloader {
                         }
                     }
                 }
+                Err(e @ NntpError::NoConnectionsAvailable(_)) => {
+                    // Our own slots are busy, which is not the server's fault.
+                    if wait_since.elapsed() < MAX_POOL_WAIT {
+                        pending.insert(0, request);
+                    } else {
+                        let _ = result_tx
+                            .send(ArticleResult {
+                                article: request.article,
+                                server_id: None,
+                                result: Err(e),
+                            })
+                            .await;
+                    }
+                }
                 Err(e) => {
                     warn!(server = %pick.server_id, "Failed to connect: {e}");
                     {
@@ -276,6 +308,62 @@ impl Downloader {
     // ------------------------------------------------------------------
     // Internal helpers
     // ------------------------------------------------------------------
+
+    /// Run `fut`, giving up as soon as a shutdown is requested.
+    async fn unless_shutdown<F: Future>(&self, fut: F) -> NntpResult<F::Output> {
+        tokio::pin!(fut);
+        loop {
+            if self.shutdown.load(Ordering::Relaxed) {
+                return Err(NntpError::Shutdown);
+            }
+            tokio::select! {
+                output = &mut fut => return Ok(output),
+                () = tokio::time::sleep(SHUTDOWN_POLL) => {}
+            }
+        }
+    }
+
+    /// Fetch an article on `pooled`. A parked socket that turns out to be dead
+    /// is replaced by a new one and the fetch is tried once more, so the
+    /// server is only blamed for a failure on a new connection.
+    ///
+    /// The outer error is a shutdown; the inner one means the replacement
+    /// could not connect.
+    async fn fetch_on(
+        &self,
+        pool: &ConnectionPool,
+        mut pooled: PooledConnection,
+        message_id: &str,
+    ) -> NntpResult<NntpResult<(PooledConnection, NntpResult<NntpResponse>)>> {
+        let mut result = pooled.conn.fetch_article(message_id).await;
+        if pooled.is_reused()
+            && let Err(e @ (NntpError::Io(_) | NntpError::Connection(_))) = &result
+        {
+            debug!(
+                server = %pool.config().name,
+                error = %e,
+                "Idle connection was dead, retrying on a new one"
+            );
+            pooled = match self.unless_shutdown(pool.replace(pooled)).await? {
+                Ok(fresh) => fresh,
+                Err(e) => return Ok(Err(e)),
+            };
+            result = pooled.conn.fetch_article(message_id).await;
+        }
+        Ok(Ok((pooled, result)))
+    }
+
+    fn add_active(&self, index: usize) {
+        if let Some(server) = self.servers.lock().get_mut(index) {
+            server.connections_active += 1;
+        }
+    }
+
+    fn remove_active(&self, index: usize) {
+        if let Some(server) = self.servers.lock().get_mut(index) {
+            server.connections_active = server.connections_active.saturating_sub(1);
+        }
+    }
 
     /// Pick the highest-priority available server not yet tried.
     fn pick_server(&self, tried: &[String]) -> Option<ServerPick> {
@@ -621,5 +709,303 @@ mod tests {
         assert!(result.result.is_ok());
         // Should have fallen through to the good server
         assert_eq!(result.server_id.as_deref(), Some("good-server"));
+    }
+
+    // ------------------------------------------------------------------
+    // Busy pool (#421)
+    // ------------------------------------------------------------------
+
+    async fn server_with(ids: &[&str], config: MockConfig) -> MockNntpServer {
+        let articles = ids
+            .iter()
+            .map(|id| (id.to_string(), b"payload".to_vec()))
+            .collect();
+        MockNntpServer::start(MockConfig { articles, ..config }).await
+    }
+
+    fn pool_of(downloader: &Downloader) -> Arc<ConnectionPool> {
+        downloader.servers.lock()[0].shared_pool()
+    }
+
+    fn assert_not_penalised(downloader: &Downloader) {
+        let servers = downloader.servers.lock();
+        assert!(
+            servers[0].penalty_until.is_none(),
+            "server penalised: {:?}",
+            servers[0].last_error
+        );
+    }
+
+    fn assert_slots_restored(downloader: &Downloader) {
+        let servers = downloader.servers.lock();
+        assert_eq!(servers[0].connections_active, 0);
+        assert_eq!(
+            servers[0].pool().available_permits(),
+            servers[0].config.connections as usize
+        );
+    }
+
+    type Download = (
+        tokio::task::JoinHandle<NntpResult<()>>,
+        mpsc::Receiver<ArticleResult>,
+    );
+
+    fn spawn_download(downloader: &Arc<Downloader>, ids: &[&str]) -> Download {
+        let articles = ids.iter().map(|id| make_article(id, 1)).collect();
+        let (tx, rx) = mpsc::channel(10);
+        let downloader = Arc::clone(downloader);
+        let task = tokio::spawn(async move { downloader.download(articles, tx).await });
+        (task, rx)
+    }
+
+    /// A one-slot downloader whose only slot is held by the caller.
+    async fn busy_downloader(
+        server: &MockNntpServer,
+    ) -> (Arc<Downloader>, crate::pool::PooledConnection) {
+        let mut config = test_config(server.port());
+        config.connections = 1;
+        let downloader = Arc::new(Downloader::new(vec![config], 0));
+        let held = pool_of(&downloader).acquire().await.unwrap();
+        (downloader, held)
+    }
+
+    #[tokio::test]
+    async fn test_downloader_busy_pool_is_not_penalised() {
+        let server = server_with(&["busy@test"], MockConfig::default()).await;
+        let (downloader, held) = busy_downloader(&server).await;
+
+        tokio::time::pause();
+        let (task, mut rx) = spawn_download(&downloader, &["busy@test"]);
+        // Past the pool's 30s acquire timeout, twice over.
+        tokio::time::sleep(Duration::from_secs(65)).await;
+        assert!(rx.try_recv().is_err(), "gave up while the pool was busy");
+        assert_not_penalised(&downloader);
+
+        tokio::time::resume();
+        pool_of(&downloader).release(held);
+        task.await.unwrap().unwrap();
+        let result = rx.recv().await.unwrap();
+        assert!(result.result.is_ok(), "{:?}", result.result);
+        assert_slots_restored(&downloader);
+    }
+
+    #[tokio::test]
+    async fn test_downloader_busy_pool_wait_is_bounded() {
+        let server = server_with(&["bound@test"], MockConfig::default()).await;
+        let (downloader, held) = busy_downloader(&server).await;
+
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let (task, mut rx) = spawn_download(&downloader, &["bound@test"]);
+        task.await.unwrap().unwrap();
+        let waited = started.elapsed();
+
+        assert!(matches!(
+            rx.recv().await.unwrap().result,
+            Err(NntpError::NoConnectionsAvailable(_))
+        ));
+        assert!(waited >= Duration::from_mins(5), "{waited:?}");
+        assert!(waited < Duration::from_secs(331), "{waited:?}");
+        assert_not_penalised(&downloader);
+        pool_of(&downloader).release(held);
+        assert_slots_restored(&downloader);
+    }
+
+    #[tokio::test]
+    async fn test_downloader_shutdown_ends_busy_pool_wait() {
+        let server = server_with(&["stop@test"], MockConfig::default()).await;
+        let (downloader, held) = busy_downloader(&server).await;
+
+        tokio::time::pause();
+        let (task, _rx) = spawn_download(&downloader, &["stop@test"]);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let asked = tokio::time::Instant::now();
+        downloader.shutdown();
+
+        assert!(matches!(task.await.unwrap(), Err(NntpError::Shutdown)));
+        assert!(asked.elapsed() <= Duration::from_secs(1));
+        assert_not_penalised(&downloader);
+        pool_of(&downloader).release(held);
+        assert_slots_restored(&downloader);
+    }
+
+    #[tokio::test]
+    async fn test_downloader_connect_timeout_is_still_penalised() {
+        // Accepts the TCP connection (via the backlog) but never greets.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = test_config(listener.local_addr().unwrap().port());
+        config.connect_timeout_secs = 1;
+        let downloader = Arc::new(Downloader::new(vec![config], 0));
+
+        let (task, mut rx) = spawn_download(&downloader, &["slow@test"]);
+        task.await.unwrap().unwrap();
+
+        assert!(rx.recv().await.unwrap().result.is_err());
+        {
+            let servers = downloader.servers.lock();
+            let until = servers[0].penalty_until.expect("not penalised");
+            assert!(until - std::time::Instant::now() > Duration::from_secs(500));
+        }
+        assert_slots_restored(&downloader);
+    }
+
+    // ------------------------------------------------------------------
+    // Dropped idle sockets (#422)
+    // ------------------------------------------------------------------
+
+    /// Each session answers CAPABILITIES and one article, then hangs up.
+    fn one_article_per_session() -> MockConfig {
+        MockConfig {
+            close_after_n_commands: Some(2),
+            ..MockConfig::default()
+        }
+    }
+
+    async fn assert_all_succeed(rx: &mut mpsc::Receiver<ArticleResult>, count: usize) {
+        for _ in 0..count {
+            let result = rx.recv().await.unwrap();
+            assert!(result.result.is_ok(), "{:?}", result.result);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_downloader_retries_dropped_idle_socket() {
+        let ids = ["a@test", "b@test"];
+        let server = server_with(&ids, one_article_per_session()).await;
+        let downloader = Arc::new(Downloader::new(vec![test_config(server.port())], 0));
+
+        let (task, mut rx) = spawn_download(&downloader, &ids);
+        task.await.unwrap().unwrap();
+
+        assert_all_succeed(&mut rx, 2).await;
+        assert_eq!(server.accepted_connections(), 2);
+        assert_not_penalised(&downloader);
+        assert_slots_restored(&downloader);
+    }
+
+    #[tokio::test]
+    async fn test_downloader_retries_once_on_a_fresh_socket() {
+        let ids = ["p1@test", "p2@test", "p3@test", "next@test"];
+        let server = server_with(&ids, one_article_per_session()).await;
+        let mut config = test_config(server.port());
+        config.connections = 3;
+        let downloader = Arc::new(Downloader::new(vec![config], 0));
+
+        // Park three sockets that the server has already hung up on.
+        let pool = pool_of(&downloader);
+        let mut held = Vec::new();
+        for id in &ids[..3] {
+            let mut pooled = pool.acquire().await.unwrap();
+            pooled.conn.fetch_article(id).await.unwrap();
+            held.push(pooled);
+        }
+        held.into_iter().for_each(|pooled| pool.release(pooled));
+        assert_eq!(pool.idle_count(), 3);
+
+        let (task, mut rx) = spawn_download(&downloader, &ids[3..]);
+        task.await.unwrap().unwrap();
+
+        assert_all_succeed(&mut rx, 1).await;
+        // One new session: the other parked sockets were not tried.
+        assert_eq!(server.accepted_connections(), 4);
+        assert_eq!(pool.idle_count(), 3);
+        assert_not_penalised(&downloader);
+        assert_slots_restored(&downloader);
+    }
+
+    /// Park one socket in the pool, then download `id` once.
+    async fn download_on_parked_socket(
+        server_port: u16,
+        id: &str,
+    ) -> (Arc<Downloader>, mpsc::Receiver<ArticleResult>) {
+        let downloader = Arc::new(Downloader::new(vec![test_config(server_port)], 0));
+        let pool = pool_of(&downloader);
+        let parked = pool.acquire().await.unwrap();
+        pool.release(parked);
+
+        let (task, rx) = spawn_download(&downloader, &[id]);
+        task.await.unwrap().unwrap();
+        (downloader, rx)
+    }
+
+    fn assert_penalised_once(downloader: &Downloader) {
+        let servers = downloader.servers.lock();
+        assert!(servers[0].penalty_until.is_some());
+        assert_eq!(servers[0].articles_failed, 1);
+    }
+
+    #[tokio::test]
+    async fn test_downloader_penalises_when_fresh_socket_also_fails() {
+        // Every session hangs up right after CAPABILITIES.
+        let server = server_with(
+            &["dead@test"],
+            MockConfig {
+                close_after_n_commands: Some(1),
+                ..MockConfig::default()
+            },
+        )
+        .await;
+
+        let (downloader, mut rx) = download_on_parked_socket(server.port(), "dead@test").await;
+
+        assert!(matches!(
+            rx.recv().await.unwrap().result,
+            Err(NntpError::AllServersExhausted(_))
+        ));
+        assert_eq!(server.accepted_connections(), 2);
+        assert_penalised_once(&downloader);
+        assert_slots_restored(&downloader);
+    }
+
+    #[tokio::test]
+    async fn test_downloader_penalises_when_fresh_connect_fails() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        // The first session is dropped after its handshake; later ones get 502.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            let mut first = tokio::io::BufReader::new(first);
+            first.write_all(b"200 hello\r\n").await.unwrap();
+            first.read_line(&mut String::new()).await.unwrap();
+            first.write_all(b"500 unknown\r\n").await.unwrap();
+            drop(first);
+            while let Ok((mut next, _)) = listener.accept().await {
+                let _ = next.write_all(b"502 no\r\n").await;
+            }
+        });
+
+        let (downloader, mut rx) = download_on_parked_socket(port, "gone@test").await;
+
+        assert!(rx.recv().await.unwrap().result.is_err());
+        {
+            // The penalty is for the new connection's refusal, not for the
+            // dead socket.
+            let servers = downloader.servers.lock();
+            let reason = servers[0].last_error.as_deref().unwrap_or_default();
+            assert!(reason.starts_with("Service unavailable"), "{reason}");
+        }
+        assert_slots_restored(&downloader);
+    }
+
+    #[tokio::test]
+    async fn test_downloader_does_not_retry_refusals_on_reused_socket() {
+        for code in [403, 480, 481, 502] {
+            let server = server_with(
+                &[],
+                MockConfig {
+                    article_response_overrides: HashMap::from([("no@test".into(), code)]),
+                    ..MockConfig::default()
+                },
+            )
+            .await;
+
+            let (downloader, mut rx) = download_on_parked_socket(server.port(), "no@test").await;
+
+            assert!(rx.recv().await.unwrap().result.is_err());
+            assert_eq!(server.accepted_connections(), 1, "retried after {code}");
+            assert_slots_restored(&downloader);
+        }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "nzb-nntp"
-version = "0.2.27"
+version = "0.2.28"
 edition = "2024"
 rust-version.workspace = true
 description = "Async NNTP client with TLS, pipelining, connection pooling, and multi-server support"
@@ -35,7 +35,7 @@ nzb-nntp = { path = ".", features = ["test-support"] }
 serde_json = "1"
 toml = "1.1"
 dotenvy = "0.15"
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging", "std"] }
 
 [lints]
