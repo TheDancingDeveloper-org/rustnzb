@@ -22,3 +22,9 @@ fixtures at tag `5.0.4`:
 `$type:*` markers replace only environment- or time-dependent values. The
 conformance helper verifies each marker's original JSON type before
 normalization, then compares the full document so extra and missing keys fail.
+
+`server_stats.json` was not captured from a running instance. Its keys and
+types follow `sabnzbd/api.py::_api_server_stats` and
+`sabnzbd/bpsmeter.py::BPSMeter.amounts` at tag `5.0.4`, for one server named
+`Primary` with no daily history: `daily`, `articles_tried` and
+`articles_success` are date-keyed objects, so they are empty.
