@@ -5540,21 +5540,19 @@ impl QueueManager {
             // Set before the job can be seen as Queued, so no other caller
             // starts it under its old priority.
             state.job.priority = priority;
-            if release {
-                if !globally_paused {
-                    state.job.status = JobStatus::Queued;
-                    state.job.error_message = None;
-                    state.failure_code = None;
-                    state.persisted_status = Some(JobStatus::Queued);
-                    self.db.lock().queue_update_progress(
-                        id,
-                        JobStatus::Queued,
-                        state.job.downloaded_bytes,
-                        state.job.articles_downloaded,
-                        state.job.articles_failed,
-                        state.job.files_completed,
-                    )?;
-                }
+            if release && !globally_paused {
+                state.job.status = JobStatus::Queued;
+                state.job.error_message = None;
+                state.failure_code = None;
+                state.persisted_status = Some(JobStatus::Queued);
+                self.db.lock().queue_update_progress(
+                    id,
+                    JobStatus::Queued,
+                    state.job.downloaded_bytes,
+                    state.job.articles_downloaded,
+                    state.job.articles_failed,
+                    state.job.files_completed,
+                )?;
             }
             release && globally_paused
         };
