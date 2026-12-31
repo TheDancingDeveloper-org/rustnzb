@@ -6762,6 +6762,8 @@ mod tests {
 
     #[tokio::test]
     async fn unpack_upload_reports_a_bad_archive_as_bad_request() {
+        use http::StatusCode;
+
         let error = super::unpack_upload("broken.nzb.gz".into(), b"not gzip".to_vec())
             .await
             .unwrap_err();
