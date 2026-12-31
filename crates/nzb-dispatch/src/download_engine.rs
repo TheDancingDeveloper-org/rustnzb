@@ -5645,7 +5645,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let job = two_segment_job(temp.path());
         let (tx, mut rx) = mpsc::channel(8);
-        let (ctx, items) = build_job_submission(&job, tx, &["srv1".into()]);
+        let (ctx, items, _prior) = build_job_submission(&job, tx, &["srv1".into()]);
         let queue = SharedWorkQueue::new();
         let run = |item: &WorkItem, raw: Vec<u8>| {
             decode_and_assemble(item, &raw, &ctx.assembler, None).unwrap()
@@ -5699,7 +5699,7 @@ mod tests {
         file.articles[0].data_begin = Some(0);
         file.articles[0].data_size = Some(4);
         let (tx, _rx) = mpsc::channel(4);
-        let (ctx, items) = build_job_submission(&job, tx.clone(), &["srv1".into()]);
+        let (ctx, items, _prior) = build_job_submission(&job, tx.clone(), &["srv1".into()]);
         assert_eq!(items.len(), 1);
         let result = decode_and_assemble(&items[0], &segment(b"BBBB", 2, 0), &ctx.assembler, None);
         assert!(
@@ -5715,7 +5715,7 @@ mod tests {
             tried_servers: vec!["srv1".into()],
             ..file.articles[0].clone()
         };
-        let (_ctx, items) = build_job_submission(&job, tx.clone(), &["srv1".into()]);
+        let (_ctx, items, _prior) = build_job_submission(&job, tx.clone(), &["srv1".into()]);
         assert_eq!(items.len(), 2);
         assert!(items.iter().all(|item| item.tried_servers.is_empty()));
 
@@ -5723,7 +5723,7 @@ mod tests {
         for article in &mut job.files[0].articles {
             article.data_begin = None;
         }
-        let (_ctx, items) = build_job_submission(&job, tx, &["srv1".into()]);
+        let (_ctx, items, _prior) = build_job_submission(&job, tx, &["srv1".into()]);
         assert!(items.is_empty());
     }
 
@@ -7526,7 +7526,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let job = gap_nzb_job(temp.path());
             let (progress_tx, progress_rx) = mpsc::channel(8);
-            let (ctx, _items) = build_job_submission(&job, progress_tx, &["srv1".into()]);
+            let (ctx, _items, _prior) = build_job_submission(&job, progress_tx, &["srv1".into()]);
             // Just past the 17-byte cap of the gap file.
             let (raw, _) = yenc_simd::encode_article(b"DDDD", "out.bin", 4, 4, 16, 20);
             let item = gap_item(&job, 4);
