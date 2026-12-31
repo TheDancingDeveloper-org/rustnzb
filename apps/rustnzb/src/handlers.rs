@@ -2307,59 +2307,57 @@ pub async fn h_config_patch(
     let (applied, restart_required) = state
         .update_config_and_apply(
             move |config| {
-        // Compare under the write lock, so no other save can land between the
-        // check and the commit.
-        let current_etag = etag_for_locked_file(&editor, config)?;
-        if !if_match_matches(&if_match, &current_etag) {
-            return Err(ApiError::precondition_failed(
-                "If-Match does not match the effective configuration",
-            ));
-        }
-        if changed_keys.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let mut document = serde_json::to_value(&*config).map_err(anyhow::Error::from)?;
-        let mut applied = Vec::new();
-        let mut restart = Vec::new();
-        for (key, needs_restart, value) in &changed_keys {
-            let previous = json_at(&document, key);
-            if &previous == value {
-                continue;
-            }
-            nzb_web::nzb_core::config_registry::set_leaf(&mut document, key, value.clone())
-                .map_err(|message| {
-                    ApiError::from((
-                        StatusCode::BAD_REQUEST,
-                        format!("{key}: {message}"),
-                    ))
-                })?;
-            applied.push(key.to_string());
-            if *needs_restart {
-                restart.push(key.to_string());
-            }
-        }
-        let mut next: nzb_web::nzb_core::config::AppConfig = serde_json::from_value(document)
-            .map_err(|error| {
-                ApiError::from((
-                    StatusCode::BAD_REQUEST,
-                    format!("settings could not be applied: {error}"),
-                ))
-            })?;
-        next.general.history_retention =
-            normalize_history_retention(next.general.history_retention);
-        let problems = next.validate();
-        if let Some(problem) = problems.into_iter().next() {
-            return Err(ApiError::from((StatusCode::BAD_REQUEST, problem)));
-        }
-        enforce_bind_policy(&editor, config, &next, confirm_exposure)?;
-        *config = next;
-        Ok::<_, ApiError>((applied, restart))
-    },
-    |live, (applied, restart)| {
-        apply_live_patch(live, &applied);
-        (applied, restart)
-    },
-    ).await?;
+                // Compare under the write lock, so no other save can land between the
+                // check and the commit.
+                let current_etag = etag_for_locked_file(&editor, config)?;
+                if !if_match_matches(&if_match, &current_etag) {
+                    return Err(ApiError::precondition_failed(
+                        "If-Match does not match the effective configuration",
+                    ));
+                }
+                if changed_keys.is_empty() {
+                    return Ok((Vec::new(), Vec::new()));
+                }
+                let mut document = serde_json::to_value(&*config).map_err(anyhow::Error::from)?;
+                let mut applied = Vec::new();
+                let mut restart = Vec::new();
+                for (key, needs_restart, value) in &changed_keys {
+                    let previous = json_at(&document, key);
+                    if &previous == value {
+                        continue;
+                    }
+                    nzb_web::nzb_core::config_registry::set_leaf(&mut document, key, value.clone())
+                        .map_err(|message| {
+                            ApiError::from((StatusCode::BAD_REQUEST, format!("{key}: {message}")))
+                        })?;
+                    applied.push(key.to_string());
+                    if *needs_restart {
+                        restart.push(key.to_string());
+                    }
+                }
+                let mut next: nzb_web::nzb_core::config::AppConfig =
+                    serde_json::from_value(document).map_err(|error| {
+                        ApiError::from((
+                            StatusCode::BAD_REQUEST,
+                            format!("settings could not be applied: {error}"),
+                        ))
+                    })?;
+                next.general.history_retention =
+                    normalize_history_retention(next.general.history_retention);
+                let problems = next.validate();
+                if let Some(problem) = problems.into_iter().next() {
+                    return Err(ApiError::from((StatusCode::BAD_REQUEST, problem)));
+                }
+                enforce_bind_policy(&editor, config, &next, confirm_exposure)?;
+                *config = next;
+                Ok::<_, ApiError>((applied, restart))
+            },
+            |live, (applied, restart)| {
+                apply_live_patch(live, &applied);
+                (applied, restart)
+            },
+        )
+        .await?;
 
     Ok(Json(ConfigPatchResponse {
         applied,
@@ -2421,13 +2419,11 @@ fn apply_live_patch(live: &LiveConfig, applied: &[String]) {
         .iter()
         .any(|key| key == "general.max_active_downloads")
     {
-        live
-            .queue_manager()
+        live.queue_manager()
             .set_max_active_downloads(config.general.max_active_downloads);
     }
     if applied.iter().any(|key| key == "general.history_retention") {
-        live
-            .queue_manager()
+        live.queue_manager()
             .set_history_retention(config.general.history_retention);
     }
     if applied.iter().any(|key| key == "general.rss_history_limit")
@@ -2439,13 +2435,11 @@ fn apply_live_patch(live: &LiveConfig, applied: &[String]) {
         .iter()
         .any(|key| key == "general.auto_sort_remaining_pct")
     {
-        live
-            .queue_manager()
+        live.queue_manager()
             .set_auto_sort_remaining_pct(config.general.auto_sort_remaining_pct);
     }
     if applied.iter().any(|key| key == "general.speed_limit_bps") {
-        live
-            .queue_manager()
+        live.queue_manager()
             .set_speed_limit(config.general.speed_limit_bps);
     }
     if applied.iter().any(|key| key.starts_with("postproc.")) {
@@ -2804,15 +2798,16 @@ pub async fn h_config_backup_restore(
     let restart_keys = state
         .update_config_and_apply(
             move |config| {
-        let restart_keys = restart_required(config, &next);
-        *config = next;
-        Ok::<_, ApiError>(restart_keys)
-    },
-    |live, restart_keys| {
-        apply_restored_runtime(live);
-        restart_keys
-    },
-    ).await?;
+                let restart_keys = restart_required(config, &next);
+                *config = next;
+                Ok::<_, ApiError>(restart_keys)
+            },
+            |live, restart_keys| {
+                apply_restored_runtime(live);
+                restart_keys
+            },
+        )
+        .await?;
     tracing::info!(
         servers = parsed.summary.server_count,
         categories = parsed.summary.category_count,
@@ -2829,32 +2824,23 @@ pub async fn h_config_backup_restore(
 fn apply_restored_runtime(live: &LiveConfig) {
     let config = live.config();
     live.apply_servers();
-    live
-        .queue_manager()
+    live.queue_manager()
         .set_incomplete_dir(config.general.incomplete_dir.clone());
-    live
-        .queue_manager()
+    live.queue_manager()
         .set_complete_dir(config.general.complete_dir.clone());
-    live
-        .queue_manager()
+    live.queue_manager()
         .set_categories(config.categories.clone());
-    live
-        .queue_manager()
+    live.queue_manager()
         .set_max_active_downloads(config.general.max_active_downloads);
-    live
-        .queue_manager()
+    live.queue_manager()
         .set_history_retention(config.general.history_retention);
-    live
-        .queue_manager()
+    live.queue_manager()
         .set_speed_limit(config.general.speed_limit_bps);
-    live
-        .queue_manager()
+    live.queue_manager()
         .set_min_free_space(config.general.min_free_space_bytes);
-    live
-        .queue_manager()
+    live.queue_manager()
         .set_auto_sort_remaining_pct(config.general.auto_sort_remaining_pct);
-    live
-        .queue_manager()
+    live.queue_manager()
         .set_duplicate_policy(config.general.duplicate_policy);
     live.queue_manager().set_postproc_scripts(
         config.general.scripts_dir.clone(),
@@ -2863,21 +2849,17 @@ fn apply_restored_runtime(live: &LiveConfig) {
         config.general.script_timeout_secs,
         config.general.script_max_output_bytes,
     );
-    live
-        .queue_manager()
+    live.queue_manager()
         .set_password_file(config.general.password_file.clone());
-    live
-        .queue_manager()
+    live.queue_manager()
         .set_encrypted_action(config.general.encrypted_action);
-    live.queue_manager().set_notifications(&config.notifications);
-    live
-        .queue_manager()
+    live.queue_manager()
+        .set_notifications(&config.notifications);
+    live.queue_manager()
         .set_queue_complete_persist(config.general.queue_complete_pers);
-    live
-        .queue_manager()
+    live.queue_manager()
         .set_defer_par2_volumes(config.par2.defer_volumes);
-    live
-        .queue_manager()
+    live.queue_manager()
         .set_trust_inflight_verify(config.par2.trust_inflight_verify);
     live.queue_manager().set_content_check(&config.postproc);
 }
@@ -2936,9 +2918,10 @@ pub async fn h_sab_api_key_rotate(
     let saved_key = api_key.clone();
     state
         .update_config_with(move |config| {
-        config.general.api_key = Some(saved_key);
-        Ok::<_, ApiError>(())
-    }).await?;
+            config.general.api_key = Some(saved_key);
+            Ok::<_, ApiError>(())
+        })
+        .await?;
     tracing::info!("SABnzbd API key rotated");
 
     Ok(Json(SabApiKeyResponse {
@@ -3036,17 +3019,18 @@ pub async fn h_server_add(
     state
         .update_config_and_apply(
             move |config| {
-        if config.servers.iter().any(|s| s.id == server.id) {
-            return Err(ApiError::conflict(format!(
-                "Server '{}' already exists",
-                server.id
-            )));
-        }
-        config.servers.push(server);
-        Ok::<_, ApiError>(())
-    },
-    |live, ()| live.apply_servers(),
-    ).await?;
+                if config.servers.iter().any(|s| s.id == server.id) {
+                    return Err(ApiError::conflict(format!(
+                        "Server '{}' already exists",
+                        server.id
+                    )));
+                }
+                config.servers.push(server);
+                Ok::<_, ApiError>(())
+            },
+            |live, ()| live.apply_servers(),
+        )
+        .await?;
 
     Ok((StatusCode::OK, Json(SimpleResponse { status: true })))
 }
@@ -3100,34 +3084,35 @@ pub async fn h_server_update(
     state
         .update_config_and_apply(
             move |config| {
-        let idx = config
-            .servers
-            .iter()
-            .position(|s| s.id == id)
-            .ok_or_else(|| ApiError::from(NzbError::ServerNotFound(id.clone())))?;
+                let idx = config
+                    .servers
+                    .iter()
+                    .position(|s| s.id == id)
+                    .ok_or_else(|| ApiError::from(NzbError::ServerNotFound(id.clone())))?;
 
-        let mut stored = config.servers[idx].clone();
-        // Trim both sides first, so padding cannot turn a blank or masked
-        // value into a new secret, and so the masked proxy URLs compare equal.
-        sanitize_server_config(&mut stored);
-        let mut server = merge_server_update(&stored, patch)?;
-        sanitize_server_config(&mut server);
-        if clears_password {
-            server.password = None;
-        } else {
-            keep_unchanged_password(&mut server, &stored);
-        }
-        if proxy_url_unchanged(server.proxy_url.as_deref(), stored.proxy_url.as_deref()) {
-            server.proxy_url = stored.proxy_url.clone();
-        }
-        if server.id.is_empty() {
-            server.id = id.clone();
-        }
-        config.servers[idx] = server;
-        Ok::<_, ApiError>(())
-    },
-    |live, ()| live.apply_servers(),
-    ).await?;
+                let mut stored = config.servers[idx].clone();
+                // Trim both sides first, so padding cannot turn a blank or masked
+                // value into a new secret, and so the masked proxy URLs compare equal.
+                sanitize_server_config(&mut stored);
+                let mut server = merge_server_update(&stored, patch)?;
+                sanitize_server_config(&mut server);
+                if clears_password {
+                    server.password = None;
+                } else {
+                    keep_unchanged_password(&mut server, &stored);
+                }
+                if proxy_url_unchanged(server.proxy_url.as_deref(), stored.proxy_url.as_deref()) {
+                    server.proxy_url = stored.proxy_url.clone();
+                }
+                if server.id.is_empty() {
+                    server.id = id.clone();
+                }
+                config.servers[idx] = server;
+                Ok::<_, ApiError>(())
+            },
+            |live, ()| live.apply_servers(),
+        )
+        .await?;
 
     Ok(Json(SimpleResponse { status: true }))
 }
@@ -3168,17 +3153,18 @@ pub async fn h_server_delete(
     state
         .update_config_and_apply(
             move |config| {
-        let before = config.servers.len();
-        config.servers.retain(|s| s.id != id);
+                let before = config.servers.len();
+                config.servers.retain(|s| s.id != id);
 
-        if config.servers.len() == before {
-            return Err(ApiError::from(NzbError::ServerNotFound(id.clone())));
-        }
+                if config.servers.len() == before {
+                    return Err(ApiError::from(NzbError::ServerNotFound(id.clone())));
+                }
 
-        Ok::<_, ApiError>(())
-    },
-    |live, ()| live.apply_servers(),
-    ).await?;
+                Ok::<_, ApiError>(())
+            },
+            |live, ()| live.apply_servers(),
+        )
+        .await?;
 
     Ok(Json(SimpleResponse { status: true }))
 }
@@ -3417,17 +3403,18 @@ pub async fn h_category_add(
     state
         .update_config_and_apply(
             move |config| {
-        if config.categories.iter().any(|c| c.name == cat.name) {
-            return Err(ApiError::conflict(format!(
-                "Category '{}' already exists",
-                cat.name
-            )));
-        }
-        config.categories.push(cat);
-        Ok::<_, ApiError>(())
-    },
-    |live, ()| apply_categories(live),
-    ).await?;
+                if config.categories.iter().any(|c| c.name == cat.name) {
+                    return Err(ApiError::conflict(format!(
+                        "Category '{}' already exists",
+                        cat.name
+                    )));
+                }
+                config.categories.push(cat);
+                Ok::<_, ApiError>(())
+            },
+            |live, ()| apply_categories(live),
+        )
+        .await?;
     Ok(Json(serde_json::json!({"status": true})))
 }
 
@@ -3462,16 +3449,17 @@ pub async fn h_category_update(
     state
         .update_config_and_apply(
             move |config| {
-        let idx = config
-            .categories
-            .iter()
-            .position(|c| c.name == name)
-            .ok_or_else(|| ApiError::from(NzbError::CategoryNotFound(name.clone())))?;
-        config.categories[idx] = cat;
-        Ok::<_, ApiError>(())
-    },
-    |live, ()| apply_categories(live),
-    ).await?;
+                let idx = config
+                    .categories
+                    .iter()
+                    .position(|c| c.name == name)
+                    .ok_or_else(|| ApiError::from(NzbError::CategoryNotFound(name.clone())))?;
+                config.categories[idx] = cat;
+                Ok::<_, ApiError>(())
+            },
+            |live, ()| apply_categories(live),
+        )
+        .await?;
     Ok(Json(serde_json::json!({"status": true})))
 }
 
@@ -3524,15 +3512,16 @@ pub async fn h_category_delete(
     state
         .update_config_and_apply(
             move |config| {
-        let initial_len = config.categories.len();
-        config.categories.retain(|c| c.name != name);
-        if config.categories.len() == initial_len {
-            return Err(ApiError::from(NzbError::CategoryNotFound(name.clone())));
-        }
-        Ok::<_, ApiError>(())
-    },
-    |live, ()| apply_categories(live),
-    ).await?;
+                let initial_len = config.categories.len();
+                config.categories.retain(|c| c.name != name);
+                if config.categories.len() == initial_len {
+                    return Err(ApiError::from(NzbError::CategoryNotFound(name.clone())));
+                }
+                Ok::<_, ApiError>(())
+            },
+            |live, ()| apply_categories(live),
+        )
+        .await?;
     Ok(Json(serde_json::json!({"status": true})))
 }
 
@@ -3559,14 +3548,15 @@ pub async fn h_history_retention_set(
     state
         .update_config_and_apply(
             move |config| {
-        config.general.history_retention = retention;
-        if let Some(keep) = body.keep_history_on_arr_delete {
-            config.general.keep_history_on_arr_delete = keep;
-        }
-        Ok::<_, ApiError>(())
-    },
-    move |live, ()| live.queue_manager().set_history_retention(retention),
-    ).await?;
+                config.general.history_retention = retention;
+                if let Some(keep) = body.keep_history_on_arr_delete {
+                    config.general.keep_history_on_arr_delete = keep;
+                }
+                Ok::<_, ApiError>(())
+            },
+            move |live, ()| live.queue_manager().set_history_retention(retention),
+        )
+        .await?;
     Ok(Json(SimpleResponse { status: true }))
 }
 
@@ -3613,11 +3603,12 @@ pub async fn h_max_active_downloads_set(
     state
         .update_config_and_apply(
             move |config| {
-        config.general.max_active_downloads = max;
-        Ok::<_, ApiError>(())
-    },
-    move |live, ()| live.queue_manager().set_max_active_downloads(max),
-    ).await?;
+                config.general.max_active_downloads = max;
+                Ok::<_, ApiError>(())
+            },
+            move |live, ()| live.queue_manager().set_max_active_downloads(max),
+        )
+        .await?;
     Ok(Json(SimpleResponse { status: true }))
 }
 
@@ -3696,11 +3687,12 @@ pub async fn h_set_speed_limit(
     state
         .update_config_and_apply(
             move |config| {
-        config.general.speed_limit_bps = limit;
-        Ok::<_, ApiError>(())
-    },
-    move |live, ()| live.queue_manager().set_speed_limit(limit),
-    ).await?;
+                config.general.speed_limit_bps = limit;
+                Ok::<_, ApiError>(())
+            },
+            move |live, ()| live.queue_manager().set_speed_limit(limit),
+        )
+        .await?;
     Ok(Json(serde_json::json!({"status": true})))
 }
 
@@ -3837,18 +3829,19 @@ pub async fn h_schedule_update(
     state
         .update_config_and_apply(
             move |config| {
-        config.schedule.enabled = body.enabled;
-        config.schedule.rules = rules;
-        Ok::<_, ApiError>(())
-    },
-    move |live, ()| {
-        let config = live.config();
-        let decision = evaluate_config(&config.schedule, Local::now().naive_local());
-        live.queue_manager()
-            .apply_schedule(&decision, config.schedule.enabled);
-        schedule_wake.notify_one();
-    },
-    ).await?;
+                config.schedule.enabled = body.enabled;
+                config.schedule.rules = rules;
+                Ok::<_, ApiError>(())
+            },
+            move |live, ()| {
+                let config = live.config();
+                let decision = evaluate_config(&config.schedule, Local::now().naive_local());
+                live.queue_manager()
+                    .apply_schedule(&decision, config.schedule.enabled);
+                schedule_wake.notify_one();
+            },
+        )
+        .await?;
 
     h_schedule_get(State(state)).await
 }
@@ -3906,12 +3899,13 @@ pub async fn h_disk_guards_set(
     state
         .update_config_and_apply(
             move |config| {
-        config.general.min_free_space_bytes = min_free_space;
-        config.general.abort_hopeless = body.abort_hopeless;
-        Ok::<_, ApiError>(())
-    },
-    move |live, ()| live.queue_manager().set_min_free_space(min_free_space),
-    ).await?;
+                config.general.min_free_space_bytes = min_free_space;
+                config.general.abort_hopeless = body.abort_hopeless;
+                Ok::<_, ApiError>(())
+            },
+            move |live, ()| live.queue_manager().set_min_free_space(min_free_space),
+        )
+        .await?;
     Ok(Json(SimpleResponse { status: true }))
 }
 
@@ -4011,16 +4005,17 @@ pub async fn h_debug_logging_set(
     state
         .update_config_and_apply(
             move |config| {
-        config.general.log_level = saved_level;
-        config.general.log_level_before_debug = before;
-        Ok::<_, ApiError>(())
-    },
-    move |_, ()| {
-        if !overridden {
-            crate::set_log_filter(&live_level);
-        }
-    },
-    ).await?;
+                config.general.log_level = saved_level;
+                config.general.log_level_before_debug = before;
+                Ok::<_, ApiError>(())
+            },
+            move |_, ()| {
+                if !overridden {
+                    crate::set_log_filter(&live_level);
+                }
+            },
+        )
+        .await?;
     Ok(Json(DebugLoggingStatus {
         status: true,
         state: debug_logging_state(&level),
@@ -4209,15 +4204,16 @@ pub async fn h_rss_feed_add(
     validate_feed_url(&state, &feed.url).await?;
     state
         .update_config_with(move |config| {
-        if config.rss_feeds.iter().any(|f| f.name == feed.name) {
-            return Err(ApiError::conflict(format!(
-                "Feed '{}' already exists",
-                feed.name
-            )));
-        }
-        config.rss_feeds.push(feed);
-        Ok::<_, ApiError>(())
-    }).await?;
+            if config.rss_feeds.iter().any(|f| f.name == feed.name) {
+                return Err(ApiError::conflict(format!(
+                    "Feed '{}' already exists",
+                    feed.name
+                )));
+            }
+            config.rss_feeds.push(feed);
+            Ok::<_, ApiError>(())
+        })
+        .await?;
     Ok(Json(serde_json::json!({"status": true})))
 }
 
@@ -4247,26 +4243,27 @@ pub async fn h_rss_feed_update(
     validate_feed_url(&state, &feed.url).await?;
     state
         .update_config_with(move |config| {
-        let idx = config
-            .rss_feeds
-            .iter()
-            .position(|f| f.name == name)
-            .ok_or_else(|| ApiError::not_found("Feed not found"))?;
-        if feed.name != name
-            && config
+            let idx = config
                 .rss_feeds
                 .iter()
-                .enumerate()
-                .any(|(i, f)| i != idx && f.name == feed.name)
-        {
-            return Err(ApiError::conflict(format!(
-                "RSS feed '{}' already exists",
-                feed.name
-            )));
-        }
-        config.rss_feeds[idx] = feed;
-        Ok::<_, ApiError>(())
-    }).await?;
+                .position(|f| f.name == name)
+                .ok_or_else(|| ApiError::not_found("Feed not found"))?;
+            if feed.name != name
+                && config
+                    .rss_feeds
+                    .iter()
+                    .enumerate()
+                    .any(|(i, f)| i != idx && f.name == feed.name)
+            {
+                return Err(ApiError::conflict(format!(
+                    "RSS feed '{}' already exists",
+                    feed.name
+                )));
+            }
+            config.rss_feeds[idx] = feed;
+            Ok::<_, ApiError>(())
+        })
+        .await?;
     Ok(Json(serde_json::json!({"status": true})))
 }
 
@@ -4289,13 +4286,14 @@ pub async fn h_rss_feed_delete(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     state
         .update_config_with(move |config| {
-        let len = config.rss_feeds.len();
-        config.rss_feeds.retain(|f| f.name != name);
-        if config.rss_feeds.len() == len {
-            return Err(ApiError::not_found("Feed not found"));
-        }
-        Ok::<_, ApiError>(())
-    }).await?;
+            let len = config.rss_feeds.len();
+            config.rss_feeds.retain(|f| f.name != name);
+            if config.rss_feeds.len() == len {
+                return Err(ApiError::not_found("Feed not found"));
+            }
+            Ok::<_, ApiError>(())
+        })
+        .await?;
     Ok(Json(serde_json::json!({"status": true})))
 }
 
@@ -5258,183 +5256,179 @@ pub async fn h_general_update(
     state
         .update_config_and_apply(
             move |config| {
-        let body = edits;
-        if let Some(dir) = body.incomplete_dir.as_deref() {
-            config.general.incomplete_dir = dir.into();
-        }
-        if let Some(dir) = body.complete_dir.as_deref() {
-            config.general.complete_dir = dir.into();
-        }
-        if let Some(dir) = body.data_dir.as_deref() {
-            config.general.data_dir = dir.into();
-        }
-        // watch_dir: empty string means unset
-        if let Some(dir) = body.watch_dir.as_deref() {
-            config.general.watch_dir = if dir.is_empty() {
-                None
-            } else {
-                Some(dir.into())
-            };
-        }
-        if let Some(mad) = body.max_active_downloads {
-            config.general.max_active_downloads = mad;
-        }
-        // Resource pools cannot safely discard live permits. Persist updated
-        // stage limits now and apply them on the next process start.
-        if let Some(max) = body.max_post_processing_jobs {
-            config.general.max_post_processing_jobs = max.max(1);
-        }
-        if let Some(max) = body.max_repair_workers {
-            config.general.max_repair_workers = max.max(1);
-        }
-        if let Some(max) = body.max_extract_workers {
-            config.general.max_extract_workers = max.max(1);
-        }
-        if let Some(ret) = body.history_retention {
-            let ret = normalize_history_retention(ret);
-            config.general.history_retention = ret;
-        }
-        if let Some(rss_limit) = body.rss_history_limit {
-            config.general.rss_history_limit = rss_limit;
-        }
-        if let Some(enabled) = body.auto_sort_remaining_pct {
-            config.general.auto_sort_remaining_pct = enabled;
-        }
-        // Validated by `validate_general_update`, so only a valid value gets here.
-        if let Some(policy) = body.duplicate_policy.as_deref().and_then(|policy| {
-            policy
-                .parse::<nzb_web::nzb_core::config::DuplicatePolicy>()
-                .ok()
-        }) {
-            config.general.duplicate_policy = policy;
-        }
-        if let Some(days) = body.rss_downloaded_item_expiry_days {
-            config.general.rss_downloaded_item_expiry_days = normalize_rss_expiry_days(days);
-        }
-        if let Some(path) = body.password_file.as_deref().map(str::trim) {
-            config.general.password_file = (!path.is_empty()).then(|| path.into());
-        }
-        // Validated by `validate_general_update`.
-        if let Some(action) = body
-            .encrypted_action
-            .as_deref()
-            .and_then(|action| action.parse().ok())
-        {
-            config.general.encrypted_action = action;
-        }
-        if let Some(directory) = body.scripts_dir.as_deref() {
-            config.general.scripts_dir = if directory.is_empty() {
-                None
-            } else {
-                Some(directory.into())
-            };
-        }
-        if let Some(script) = body.script_success.as_deref() {
-            config.general.script_success = if script.is_empty() {
-                None
-            } else {
-                Some(script.into())
-            };
-        }
-        if let Some(script) = body.script_failure.as_deref() {
-            config.general.script_failure = if script.is_empty() {
-                None
-            } else {
-                Some(script.into())
-            };
-        }
-        if let Some(timeout) = body.script_timeout_secs {
-            config.general.script_timeout_secs = timeout.max(1);
-        }
-        if let Some(max_output) = body.script_max_output_bytes {
-            config.general.script_max_output_bytes = max_output;
-        }
-        if let Some(pct) = body.required_completion_pct {
-            config.general.required_completion_pct = pct;
-        }
-        if let Some(secs) = body.article_timeout_secs {
-            config.general.article_timeout_secs = secs;
-        }
-        if let Some(depth) = body.max_nested_archive_depth {
-            config.general.max_nested_archive_depth = depth;
-        }
-        if let Some(enabled) = body.direct_unpack {
-            config.general.direct_unpack = enabled;
-        }
-        if let Some(enabled) = body.early_failure_check {
-            config.general.early_failure_check = enabled;
-        }
-        if let Some(addr) = body.listen_addr.as_deref() {
-            config.general.listen_addr = addr.trim().to_string();
-        }
-        if let Some(port) = body.port {
-            config.general.port = port;
-        }
-        if let Some(enabled) = body.par2_defer_volumes {
-            config.par2.defer_volumes = enabled;
-        }
-        if let Some(enabled) = body.par2_trust_inflight_verify {
-            config.par2.trust_inflight_verify = enabled;
-        }
+                let body = edits;
+                if let Some(dir) = body.incomplete_dir.as_deref() {
+                    config.general.incomplete_dir = dir.into();
+                }
+                if let Some(dir) = body.complete_dir.as_deref() {
+                    config.general.complete_dir = dir.into();
+                }
+                if let Some(dir) = body.data_dir.as_deref() {
+                    config.general.data_dir = dir.into();
+                }
+                // watch_dir: empty string means unset
+                if let Some(dir) = body.watch_dir.as_deref() {
+                    config.general.watch_dir = if dir.is_empty() {
+                        None
+                    } else {
+                        Some(dir.into())
+                    };
+                }
+                if let Some(mad) = body.max_active_downloads {
+                    config.general.max_active_downloads = mad;
+                }
+                // Resource pools cannot safely discard live permits. Persist updated
+                // stage limits now and apply them on the next process start.
+                if let Some(max) = body.max_post_processing_jobs {
+                    config.general.max_post_processing_jobs = max.max(1);
+                }
+                if let Some(max) = body.max_repair_workers {
+                    config.general.max_repair_workers = max.max(1);
+                }
+                if let Some(max) = body.max_extract_workers {
+                    config.general.max_extract_workers = max.max(1);
+                }
+                if let Some(ret) = body.history_retention {
+                    let ret = normalize_history_retention(ret);
+                    config.general.history_retention = ret;
+                }
+                if let Some(rss_limit) = body.rss_history_limit {
+                    config.general.rss_history_limit = rss_limit;
+                }
+                if let Some(enabled) = body.auto_sort_remaining_pct {
+                    config.general.auto_sort_remaining_pct = enabled;
+                }
+                // Validated by `validate_general_update`, so only a valid value gets here.
+                if let Some(policy) = body.duplicate_policy.as_deref().and_then(|policy| {
+                    policy
+                        .parse::<nzb_web::nzb_core::config::DuplicatePolicy>()
+                        .ok()
+                }) {
+                    config.general.duplicate_policy = policy;
+                }
+                if let Some(days) = body.rss_downloaded_item_expiry_days {
+                    config.general.rss_downloaded_item_expiry_days =
+                        normalize_rss_expiry_days(days);
+                }
+                if let Some(path) = body.password_file.as_deref().map(str::trim) {
+                    config.general.password_file = (!path.is_empty()).then(|| path.into());
+                }
+                // Validated by `validate_general_update`.
+                if let Some(action) = body
+                    .encrypted_action
+                    .as_deref()
+                    .and_then(|action| action.parse().ok())
+                {
+                    config.general.encrypted_action = action;
+                }
+                if let Some(directory) = body.scripts_dir.as_deref() {
+                    config.general.scripts_dir = if directory.is_empty() {
+                        None
+                    } else {
+                        Some(directory.into())
+                    };
+                }
+                if let Some(script) = body.script_success.as_deref() {
+                    config.general.script_success = if script.is_empty() {
+                        None
+                    } else {
+                        Some(script.into())
+                    };
+                }
+                if let Some(script) = body.script_failure.as_deref() {
+                    config.general.script_failure = if script.is_empty() {
+                        None
+                    } else {
+                        Some(script.into())
+                    };
+                }
+                if let Some(timeout) = body.script_timeout_secs {
+                    config.general.script_timeout_secs = timeout.max(1);
+                }
+                if let Some(max_output) = body.script_max_output_bytes {
+                    config.general.script_max_output_bytes = max_output;
+                }
+                if let Some(pct) = body.required_completion_pct {
+                    config.general.required_completion_pct = pct;
+                }
+                if let Some(secs) = body.article_timeout_secs {
+                    config.general.article_timeout_secs = secs;
+                }
+                if let Some(depth) = body.max_nested_archive_depth {
+                    config.general.max_nested_archive_depth = depth;
+                }
+                if let Some(enabled) = body.direct_unpack {
+                    config.general.direct_unpack = enabled;
+                }
+                if let Some(enabled) = body.early_failure_check {
+                    config.general.early_failure_check = enabled;
+                }
+                if let Some(addr) = body.listen_addr.as_deref() {
+                    config.general.listen_addr = addr.trim().to_string();
+                }
+                if let Some(port) = body.port {
+                    config.general.port = port;
+                }
+                if let Some(enabled) = body.par2_defer_volumes {
+                    config.par2.defer_volumes = enabled;
+                }
+                if let Some(enabled) = body.par2_trust_inflight_verify {
+                    config.par2.trust_inflight_verify = enabled;
+                }
 
-        Ok::<_, ApiError>(())
-    },
-    move |live, ()| {
-    let config = live.config();
-    if let Some(max) = body.max_active_downloads {
-        live.queue_manager().set_max_active_downloads(max);
-    }
-    if let Some(retention) = body.history_retention {
-        live
-            .queue_manager()
-            .set_history_retention(normalize_history_retention(retention));
-    }
-    if let Some(Some(limit)) = body.rss_history_limit {
-        let _ = live.queue_manager().rss_items_prune(limit);
-    }
-    if let Some(enabled) = body.auto_sort_remaining_pct {
-        live.queue_manager().set_auto_sort_remaining_pct(enabled);
-    }
-    if let Some(policy) = body.duplicate_policy.as_deref().and_then(|policy| {
-        policy
-            .parse::<nzb_web::nzb_core::config::DuplicatePolicy>()
-            .ok()
-    }) {
-        live.queue_manager().set_duplicate_policy(policy);
-    }
-    live
-        .queue_manager()
-        .set_password_file(config.general.password_file.clone());
-    live
-        .queue_manager()
-        .set_encrypted_action(config.general.encrypted_action);
-    if let Some(enabled) = body.par2_defer_volumes {
-        live.queue_manager().set_defer_par2_volumes(enabled);
-    }
-    if let Some(enabled) = body.par2_trust_inflight_verify {
-        live.queue_manager().set_trust_inflight_verify(enabled);
-    }
-    live.queue_manager().set_postproc_scripts(
-        config.general.scripts_dir.clone(),
-        config.general.script_success.clone(),
-        config.general.script_failure.clone(),
-        config.general.script_timeout_secs,
-        config.general.script_max_output_bytes,
-    );
-    live
-        .queue_manager()
-        .set_queue_complete_persist(config.general.queue_complete_pers);
-    if dirs_changed {
-        // The effective value: an override keeps winning over the file.
-        live
-            .queue_manager()
-            .set_complete_dir(config.general.complete_dir.clone());
-        live
-            .queue_manager()
-            .set_incomplete_dir(config.general.incomplete_dir.clone());
-    }
-    },
-    ).await?;
+                Ok::<_, ApiError>(())
+            },
+            move |live, ()| {
+                let config = live.config();
+                if let Some(max) = body.max_active_downloads {
+                    live.queue_manager().set_max_active_downloads(max);
+                }
+                if let Some(retention) = body.history_retention {
+                    live.queue_manager()
+                        .set_history_retention(normalize_history_retention(retention));
+                }
+                if let Some(Some(limit)) = body.rss_history_limit {
+                    let _ = live.queue_manager().rss_items_prune(limit);
+                }
+                if let Some(enabled) = body.auto_sort_remaining_pct {
+                    live.queue_manager().set_auto_sort_remaining_pct(enabled);
+                }
+                if let Some(policy) = body.duplicate_policy.as_deref().and_then(|policy| {
+                    policy
+                        .parse::<nzb_web::nzb_core::config::DuplicatePolicy>()
+                        .ok()
+                }) {
+                    live.queue_manager().set_duplicate_policy(policy);
+                }
+                live.queue_manager()
+                    .set_password_file(config.general.password_file.clone());
+                live.queue_manager()
+                    .set_encrypted_action(config.general.encrypted_action);
+                if let Some(enabled) = body.par2_defer_volumes {
+                    live.queue_manager().set_defer_par2_volumes(enabled);
+                }
+                if let Some(enabled) = body.par2_trust_inflight_verify {
+                    live.queue_manager().set_trust_inflight_verify(enabled);
+                }
+                live.queue_manager().set_postproc_scripts(
+                    config.general.scripts_dir.clone(),
+                    config.general.script_success.clone(),
+                    config.general.script_failure.clone(),
+                    config.general.script_timeout_secs,
+                    config.general.script_max_output_bytes,
+                );
+                live.queue_manager()
+                    .set_queue_complete_persist(config.general.queue_complete_pers);
+                if dirs_changed {
+                    // The effective value: an override keeps winning over the file.
+                    live.queue_manager()
+                        .set_complete_dir(config.general.complete_dir.clone());
+                    live.queue_manager()
+                        .set_incomplete_dir(config.general.incomplete_dir.clone());
+                }
+            },
+        )
+        .await?;
     Ok(Json(GeneralUpdateResponse {
         status: true,
         restart_required: pending_restart_keys(&state),
@@ -6108,48 +6102,49 @@ pub async fn h_setup_apply(
     }
 
     state
-        .update_config_and_apply(move |config| {
-            // Convert imported servers → ServerConfig with fresh UUIDs
-            config.servers = preview
-                .servers
-                .iter()
-                .map(|s| s.to_server_config())
-                .collect();
+        .update_config_and_apply(
+            move |config| {
+                // Convert imported servers → ServerConfig with fresh UUIDs
+                config.servers = preview
+                    .servers
+                    .iter()
+                    .map(|s| s.to_server_config())
+                    .collect();
 
-            // Replace categories
-            if !preview.categories.is_empty() {
-                config.categories = preview.categories;
-            }
+                // Replace categories
+                if !preview.categories.is_empty() {
+                    config.categories = preview.categories;
+                }
 
-            // Apply general settings
-            if let Some(ref key) = preview.general.api_key {
-                config.general.api_key = Some(key.clone());
-            }
-            if let Some(ref dir) = preview.general.complete_dir {
-                config.general.complete_dir = std::path::PathBuf::from(dir);
-            }
-            if let Some(ref dir) = preview.general.incomplete_dir {
-                config.general.incomplete_dir = std::path::PathBuf::from(dir);
-            }
-            if preview.general.speed_limit_bps > 0 {
-                config.general.speed_limit_bps = preview.general.speed_limit_bps;
-            }
+                // Apply general settings
+                if let Some(ref key) = preview.general.api_key {
+                    config.general.api_key = Some(key.clone());
+                }
+                if let Some(ref dir) = preview.general.complete_dir {
+                    config.general.complete_dir = std::path::PathBuf::from(dir);
+                }
+                if let Some(ref dir) = preview.general.incomplete_dir {
+                    config.general.incomplete_dir = std::path::PathBuf::from(dir);
+                }
+                if preview.general.speed_limit_bps > 0 {
+                    config.general.speed_limit_bps = preview.general.speed_limit_bps;
+                }
 
-            // Apply RSS feeds
-            if !preview.rss_feeds.is_empty() {
-                config.rss_feeds = preview.rss_feeds;
-            }
+                // Apply RSS feeds
+                if !preview.rss_feeds.is_empty() {
+                    config.rss_feeds = preview.rss_feeds;
+                }
 
-            Ok::<_, ApiError>(())
-        },
-        |live, ()| {
-            live.apply_servers();
-            apply_categories(live);
-            let speed_limit = live.config().general.speed_limit_bps;
-            if speed_limit > 0 {
-                live.queue_manager().set_speed_limit(speed_limit);
-            }
-        },
+                Ok::<_, ApiError>(())
+            },
+            |live, ()| {
+                live.apply_servers();
+                apply_categories(live);
+                let speed_limit = live.config().general.speed_limit_bps;
+                if speed_limit > 0 {
+                    live.queue_manager().set_speed_limit(speed_limit);
+                }
+            },
         )
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("Failed to save config: {e}")))?;
@@ -6530,15 +6525,16 @@ pub async fn h_dav_config_set(
     let fields = fields.clone();
     state
         .update_config_with(move |config| {
-        // Clients that predate the setting leave it as it was.
-        if !fields.contains_key("playback_reserve_pct") {
-            dav.playback_reserve_pct = config.dav.playback_reserve_pct;
-        }
-        dav.password = resolve_secret(&fields, "password", config.dav.password.clone());
-        dav.api_key = resolve_secret(&fields, "api_key", config.dav.api_key.clone());
-        config.dav = dav;
-        Ok::<_, ApiError>(())
-    }).await?;
+            // Clients that predate the setting leave it as it was.
+            if !fields.contains_key("playback_reserve_pct") {
+                dav.playback_reserve_pct = config.dav.playback_reserve_pct;
+            }
+            dav.password = resolve_secret(&fields, "password", config.dav.password.clone());
+            dav.api_key = resolve_secret(&fields, "api_key", config.dav.api_key.clone());
+            config.dav = dav;
+            Ok::<_, ApiError>(())
+        })
+        .await?;
     Ok(Json(serde_json::json!({ "status": true })))
 }
 
