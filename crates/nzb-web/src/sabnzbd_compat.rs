@@ -6377,9 +6377,8 @@ mod tests {
             .iter()
             .map(|entry| (entry["serveractive"].clone(), entry["servererror"].clone()))
             .collect();
-        let expected = |active: bool, error: &str| {
-            (serde_json::json!(active), serde_json::json!(error))
-        };
+        let expected =
+            |active: bool, error: &str| (serde_json::json!(active), serde_json::json!(error));
         assert_eq!(
             live,
             [
