@@ -1,0 +1,1 @@
+- **Added** a `:nightly` container image, built from `main` once a day when there are changes.

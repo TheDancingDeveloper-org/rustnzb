@@ -1,0 +1,134 @@
+name: Nightly image
+
+# Publishes `:nightly` and `:nightly-YYYYMMDD-<sha>` from main, once a day, and
+# only when main differs from the commit the current `:nightly` was built from.
+# A failed night is therefore retried the next night. No git tag and no GitHub
+# release: `v*` tags remain the only releases.
+
+on:
+  schedule:
+    - cron: '17 16 * * *' # 16:17 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if main has not changed since the last nightly
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustnzb-nightly
+  cancel-in-progress: false
+
+jobs:
+  nightly:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, docker, publish]
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: write
+      # Keyless cosign signing.
+      id-token: write
+    env:
+      REPOSITORY: thedancingdeveloper-org/rustnzbd
+      IMAGE: ghcr.io/thedancingdeveloper-org/rustnzbd
+    steps:
+      - name: Compare main with the published nightly
+        id: check
+        shell: bash
+        env:
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          accept='Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json'
+          # Prints the revision label of :nightly, or nothing if there is none.
+          published() {
+            token=$(curl -fsS "https://ghcr.io/token?service=ghcr.io&scope=repository:$REPOSITORY:pull" | jq -r .token)
+            auth="Authorization: Bearer $token"
+            api="https://ghcr.io/v2/$REPOSITORY"
+            manifest=$(curl -fsS -H "$auth" -H "$accept" "$api/manifests/nightly" \
+              | jq -er '.manifests[] | select(.platform.architecture == "amd64") | .digest') || return 0
+            config=$(curl -fsS -H "$auth" -H "$accept" "$api/manifests/$manifest" | jq -er .config.digest) || return 0
+            curl -fsSL -H "$auth" "$api/blobs/$config" \
+              | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty'
+          }
+          last=$(published || true)
+          if [[ "$last" == "$GITHUB_SHA" && "$FORCE" != true ]]; then
+            echo "main is unchanged since the last nightly ($last): nothing to build" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "building $GITHUB_SHA (last nightly: ${last:-none})"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "tag=nightly-$(date -u +%Y%m%d)-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v7
+        if: steps.check.outputs.build == 'true'
+      - name: Authenticate to Docker Hub (higher pull rate limit for base images)
+        if: steps.check.outputs.build == 'true'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/setup-qemu-action@v4
+        if: steps.check.outputs.build == 'true'
+      - name: Authenticate to the build-base registry (repo.indexarr.net)
+        if: steps.check.outputs.build == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: repo.indexarr.net
+          username: x-access-token
+          password: ${{ secrets.FORGEJO_CARGO_TOKEN }}
+      - uses: docker/setup-buildx-action@v4
+        if: steps.check.outputs.build == 'true'
+      - uses: docker/login-action@v4
+        if: steps.check.outputs.build == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish the multi-architecture image
+        if: steps.check.outputs.build == 'true'
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: ${{ env.IMAGE }}:${{ steps.check.outputs.tag }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.check.outputs.tag }}
+            org.opencontainers.image.created=${{ steps.check.outputs.created }}
+          build-args: |
+            RUSTNZB_BUILD_REF=${{ steps.check.outputs.tag }}
+            RUSTNZB_BUILD_CREATED=${{ steps.check.outputs.created }}
+            RELEASE_OPTIMIZED=true
+      - name: Smoke-test the amd64 image
+        if: steps.check.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.check.outputs.tag }}
+        run: ci/tasks/smoke-runtime "$IMAGE:$TAG" "$TAG"
+      - uses: sigstore/cosign-installer@v3.7.0
+        if: steps.check.outputs.build == 'true'
+        with:
+          cosign-release: v2.4.1
+      - name: Sign the image digest (keyless, recorded in Rekor)
+        if: steps.check.outputs.build == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+      - name: Move :nightly to the smoke-tested image
+        if: steps.check.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          docker buildx imagetools create --tag "$IMAGE:nightly" "$IMAGE:$TAG"
+          echo "published $IMAGE:nightly and $IMAGE:$TAG" >> "$GITHUB_STEP_SUMMARY"
