@@ -56,10 +56,18 @@ fn corrupt_slice(release: &DamageRelease, dir: &Path, filename: &str, local: u64
 }
 
 fn config(map: Option<SliceMapSummary>, trust: bool) -> PostProcConfig {
+    config_with_articles(map, trust, 1)
+}
+
+fn config_with_articles(
+    map: Option<SliceMapSummary>,
+    trust: bool,
+    articles_failed: usize,
+) -> PostProcConfig {
     PostProcConfig {
         cleanup_after_extract: false,
-        articles_failed: 1,
-        content_articles_failed: 1,
+        articles_failed,
+        content_articles_failed: articles_failed,
         slice_map: map,
         trust_inflight_verify: trust,
         ..Default::default()
@@ -205,6 +213,50 @@ async fn damaged_job_repairs_byte_identical_to_disk_path() {
         let b = std::fs::read(flight_dir.path().join(&file.filename)).unwrap();
         assert!(a == b, "{} differs between paths", file.filename);
         assert!(b == file.payload, "{} not repaired", file.filename);
+    }
+}
+
+#[tokio::test]
+async fn damaged_slice_map_forces_verify_without_article_failures() {
+    let release = DamageRelease::generate("zero-article-failures", 8);
+    let filename = release.data_files[0].filename.clone();
+    let local_slices = [3u64, 4, 17];
+    let base = release.par2.first_global_slice(&filename).unwrap() as usize;
+    let mut states = all_verified(&release);
+    for local in local_slices {
+        states[base + local as usize] = SliceVerdict::Damaged;
+    }
+    let map = summary(states, release.recovery_blocks());
+
+    for trust in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        write_release(&release, dir.path());
+        for local in local_slices {
+            corrupt_slice(&release, dir.path(), &filename, local);
+        }
+
+        let result = run_repair_pipeline(
+            dir.path(),
+            &config_with_articles(Some(map.clone()), trust, 0),
+            None,
+        )
+        .await;
+        assert!(result.success, "trust={trust}: {result:?}");
+        assert!(
+            !result
+                .stages
+                .iter()
+                .any(|stage| stage.name == "Verify" && stage.status == StageStatus::Skipped),
+            "trust={trust}: damaged slices must not take the zero-failure skip path: {result:?}"
+        );
+        assert!(
+            verify_message(&result).contains(if trust {
+                "[verify: in-flight,"
+            } else {
+                "[verify: disk,"
+            }),
+            "trust={trust}: {result:?}"
+        );
     }
 }
 

@@ -93,24 +93,28 @@ fn cleanup_terminal_work_dir(
     work_dir: &std::path::Path,
     final_status: JobStatus,
     keep_for_password: bool,
+    keep_for_postproc_failure: bool,
 ) {
     if !work_dir.exists() {
         return;
     }
-    if final_status == JobStatus::Failed && keep_for_password {
-        // Only the archive password is missing. A retry that supplies it
-        // reuses these files; deleting the history entry removes them.
+    if final_status == JobStatus::Failed && (keep_for_password || keep_for_postproc_failure) {
+        // Password failures and post-processing failures keep the downloaded
+        // files for retry or inspection; deleting the history entry removes
+        // them. Plain download failures still reclaim the incomplete data.
         info!(
             job_id,
             work_dir = %work_dir.display(),
-            "Keeping downloaded files for a retry with an archive password"
+            keep_for_password,
+            keep_for_postproc_failure,
+            "Keeping downloaded files after terminal failure"
         );
         return;
     }
 
     let cleanup_result = match final_status {
-        // A failed job is final: a history retry re-downloads from the stored
-        // NZB, so keeping raw articles would only leak disk (WI-2173).
+        // A plain failed download is final: a history retry re-downloads from
+        // the stored NZB, so keeping raw articles would only leak disk.
         JobStatus::Failed => std::fs::remove_dir_all(work_dir),
         // A successful job must not lose files if an output move failed. Only
         // remove the directory after the move/pipeline has left it empty.
@@ -149,6 +153,21 @@ fn cleanup_terminal_work_dir(
             "Failed to remove terminal work directory: {e}"
         ),
     }
+}
+
+fn should_keep_work_dir_for_postproc_failure(
+    final_status: JobStatus,
+    failure_code: Option<JobFailureCode>,
+    stages: &[StageResult],
+) -> bool {
+    final_status == JobStatus::Failed
+        && failure_code != Some(JobFailureCode::ArticlesUnavailable)
+        && stages.iter().any(|stage| {
+            matches!(
+                stage.name.as_str(),
+                "Verify" | "Repair" | "Extract" | "Check" | "Output"
+            ) && stage.status == StageStatus::Failed
+        })
 }
 
 /// Upper bound on `<name>.<n>` suffixes tried when the complete directory
@@ -5087,6 +5106,11 @@ impl QueueManager {
         let final_status = history_entry.status;
         let needs_password = final_status == JobStatus::Failed
             && history_entry.failure_code == Some(JobFailureCode::ArchivePasswordRequired);
+        let keep_for_postproc_failure = should_keep_work_dir_for_postproc_failure(
+            final_status,
+            history_entry.failure_code,
+            &history_entry.stages,
+        );
         let db = self.db.lock();
         let history_persisted = match db.history_get(&state.job.id) {
             Ok(Some(existing)) => {
@@ -5128,6 +5152,7 @@ impl QueueManager {
                 &state.job.work_dir,
                 final_status,
                 needs_password,
+                keep_for_postproc_failure,
             );
         } else {
             warn!(
@@ -8321,6 +8346,30 @@ mod global_pause_tests {
 
         let paused = job("paused", JobStatus::Paused, root);
         assert!(terminal_notification(&paused, JobStatus::Paused).is_none());
+    }
+
+    #[test]
+    fn postproc_failure_keeps_work_dir_for_inspection() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let work_dir = tempdir.path().join("incomplete").join("postproc-failed");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(work_dir.join("partial.rar"), b"partial").unwrap();
+
+        let stages = vec![StageResult {
+            name: "Verify".to_string(),
+            status: StageStatus::Failed,
+            message: Some("PAR2 verification failed".to_string()),
+            duration_secs: 0.0,
+        }];
+        let keep = should_keep_work_dir_for_postproc_failure(
+            JobStatus::Failed,
+            Some(JobFailureCode::RepairFailed),
+            &stages,
+        );
+
+        cleanup_terminal_work_dir("postproc-failed", &work_dir, JobStatus::Failed, false, keep);
+
+        assert!(work_dir.join("partial.rar").exists());
     }
 
     fn job(id: &str, status: JobStatus, root: &std::path::Path) -> NzbJob {

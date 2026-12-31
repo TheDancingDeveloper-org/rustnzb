@@ -1,7 +1,9 @@
 //! Post-processing pipeline orchestrator.
 //!
 //! Stages:
-//! - **Verify** — native PAR2 verification (skipped when articles_failed == 0)
+//! - **Verify** — native PAR2 verification (normally skipped when
+//!   `articles_failed == 0`, unless the in-flight map reports damage/unknown
+//!   slices or PAR2-guided renaming is incomplete)
 //! - **Repair** — native PAR2 repair when files are damaged
 //! - **Extract** — unpack RAR, 7z, ZIP archives
 //! - **Cleanup** — remove archive/par2 files
@@ -12,6 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nzb_core::models::{JobFailureCode, SliceMapSummary, StageResult, StageStatus};
+use nzb_core::{CandidateFile, Par2FileRef, match_files_by_hash16k};
 use tracing::{debug, error, info, warn};
 
 use crate::content_check::{self, ContentCheckConfig};
@@ -637,8 +640,10 @@ async fn run_par2_stage(
     // If all files pass → done (no par2cmdline needed).
     // If files are damaged → attempt native repair.
     //
-    // When articles_failed == 0 the files are known-good from CRC checks
-    // during yEnc decode, so we skip the expensive MD5 verification pass.
+    // When articles_failed == 0 the files are normally known-good from CRC
+    // checks during yEnc decode, so we skip the expensive MD5 verification
+    // pass. A damaged or unknown in-flight slice map is stronger evidence and
+    // must force verification even when no complete article failed.
     // Obfuscated posts may carry PAR2 files with no `.par2` extension
     // (rustnzb#368); name them by content so the set is found below.
     let labelled = label_unnamed_par2_files(job_dir);
@@ -652,6 +657,11 @@ async fn run_par2_stage(
         "PAR2 files discovered for post-processing"
     );
 
+    let map_requires_verification = config
+        .slice_map
+        .as_ref()
+        .is_some_and(|map| map.damaged > 0 || map.unknown > 0);
+
     if par2_files.is_empty() {
         if config.content_articles_failed > 0 {
             *pipeline_ok = false;
@@ -663,6 +673,18 @@ async fn run_par2_stage(
                     "{} content article(s) missing and no PAR2 recovery set is available",
                     config.content_articles_failed
                 )),
+                duration_secs: 0.0,
+            });
+        } else if map_requires_verification {
+            *pipeline_ok = false;
+            *failure_code = Some(JobFailureCode::RepairFailed);
+            stages.push(StageResult {
+                name: "Verify".to_string(),
+                status: StageStatus::Failed,
+                message: Some(
+                    "In-flight PAR2 slice map reports damage, but no PAR2 recovery set is available"
+                        .to_string(),
+                ),
                 duration_secs: 0.0,
             });
         } else {
@@ -689,7 +711,7 @@ async fn run_par2_stage(
                 .first()
                 .map(String::as_str)
                 .unwrap_or("no PAR2 index file found");
-            if config.articles_failed == 0 {
+            if config.articles_failed == 0 && !map_requires_verification {
                 stages.push(StageResult {
                     name: "Verify".to_string(),
                     status: StageStatus::Skipped,
@@ -717,25 +739,29 @@ async fn run_par2_stage(
                 }
                 stages.push(repair_result);
             }
-        } else if config.articles_failed == 0 {
-            // Files are known-good from CRC checks during yEnc decode, so the
-            // expensive MD5 verification pass is skipped.
-            //
-            // PAR2-guided deobfuscation still has to run for every recovery set.
-            // Obfuscated posts arrive with meaningless filenames whether or not
-            // an article failed, and the PAR2 metadata is the only record of the
-            // real names. A *clean* download of an obfuscated post must be
-            // deobfuscated too, or it completes with raw volumes on disk — a
-            // damaged download self-heals while a healthy one would not (issue
-            // #87). Before this, only the first recovery set was ever renamed.
-            info!(
-                recovery_sets = file_sets.len(),
-                "Skipping PAR2 verification — zero article failures (CRC-verified)"
-            );
-            for file_set in &file_sets {
-                rename_to_par2_names(file_set, job_dir);
-            }
-            stages.push(StageResult {
+        } else {
+            let rename_reports: Vec<_> = file_sets
+                .iter()
+                .map(|file_set| rename_to_par2_names(file_set, job_dir))
+                .collect();
+            let rename_complete = rename_reports.iter().all(|report| report.complete);
+
+            if config.articles_failed == 0 && rename_complete && !map_requires_verification {
+                // Files are known-good from CRC checks during yEnc decode, so the
+                // expensive MD5 verification pass is skipped.
+                //
+                // PAR2-guided deobfuscation still has to run for every recovery set.
+                // Obfuscated posts arrive with meaningless filenames whether or not
+                // an article failed, and the PAR2 metadata is the only record of the
+                // real names. A *clean* download of an obfuscated post must be
+                // deobfuscated too, or it completes with raw volumes on disk — a
+                // damaged download self-heals while a healthy one would not (issue
+                // #87). Before this, only the first recovery set was ever renamed.
+                info!(
+                    recovery_sets = file_sets.len(),
+                    "Skipping PAR2 verification — zero article failures (CRC-verified)"
+                );
+                stages.push(StageResult {
                 name: "Verify".to_string(),
                 status: StageStatus::Skipped,
                 message: Some(format!(
@@ -744,63 +770,70 @@ async fn run_par2_stage(
                 )),
                 duration_secs: started.elapsed().as_secs_f64(),
             });
-        } else {
-            let _repair_permit = if let Some(resources) = resources {
-                Some(resources.acquire_repair().await)
             } else {
-                None
-            };
-            // Deobfuscate before verification so damaged obfuscated posts match
-            // their PAR2-expected names. Every distinct recovery set participates.
-            for file_set in &file_sets {
-                rename_to_par2_names(file_set, job_dir);
-            }
-            let recovery_set_count = file_sets.len();
-            let dir = job_dir.to_path_buf();
-            let maps: Vec<Option<SliceMapSummary>> = maps_for_sets(&file_sets, config)
-                .into_iter()
-                .map(|m| m.cloned())
-                .collect();
-            let fold = config.repair_fold.clone();
-            // Verify (and repair when needed) every set in a single
-            // spawn_blocking call. This keeps CPU-intensive work off the async
-            // runtime and keeps each non-Send VerifyResult on one thread so the
-            // repair can reuse it — no redundant second verification pass.
-            let outcomes = tracing::Instrument::instrument(
-                tokio::task::spawn_blocking(move || {
-                    file_sets
-                        .iter()
-                        .zip(&maps)
-                        .map(|(file_set, map)| {
-                            let fold = map.as_ref().and(fold.as_ref());
-                            verify_repair_set(file_set, &dir, map.as_ref(), fold)
-                        })
-                        .collect::<Vec<_>>()
-                }),
-                tracing::info_span!("par2_verify", recovery_sets = recovery_set_count),
-            )
-            .await;
-            let duration = started.elapsed().as_secs_f64();
-            record_stage("par2_verify", duration);
+                let _repair_permit = if let Some(resources) = resources {
+                    Some(resources.acquire_repair().await)
+                } else {
+                    None
+                };
+                if config.articles_failed == 0 {
+                    let reason = match (map_requires_verification, rename_complete) {
+                        (true, false) => "damaged/unknown slice map and incomplete PAR2 rename",
+                        (true, true) => "damaged/unknown in-flight slice map",
+                        (false, false) => "incomplete PAR2-guided rename",
+                        (false, true) => "PAR2 verification requested",
+                    };
+                    info!(
+                        reason,
+                        "Running PAR2 verification despite zero article failures"
+                    );
+                }
+                let recovery_set_count = file_sets.len();
+                let dir = job_dir.to_path_buf();
+                let maps: Vec<Option<SliceMapSummary>> = maps_for_sets(&file_sets, config)
+                    .into_iter()
+                    .map(|m| m.cloned())
+                    .collect();
+                let fold = config.repair_fold.clone();
+                // Verify (and repair when needed) every set in a single
+                // spawn_blocking call. This keeps CPU-intensive work off the async
+                // runtime and keeps each non-Send VerifyResult on one thread so the
+                // repair can reuse it — no redundant second verification pass.
+                let outcomes = tracing::Instrument::instrument(
+                    tokio::task::spawn_blocking(move || {
+                        file_sets
+                            .iter()
+                            .zip(&maps)
+                            .map(|(file_set, map)| {
+                                let fold = map.as_ref().and(fold.as_ref());
+                                verify_repair_set(file_set, &dir, map.as_ref(), fold)
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                    tracing::info_span!("par2_verify", recovery_sets = recovery_set_count),
+                )
+                .await;
+                let duration = started.elapsed().as_secs_f64();
+                record_stage("par2_verify", duration);
 
-            match outcomes {
-                Ok(outcomes) => {
-                    for (index, outcome) in outcomes.into_iter().enumerate() {
-                        let set_number = index + 1;
-                        match outcome {
-                            VerifyRepairOutcome::AllCorrect {
-                                intact_count,
-                                verify,
-                            } => {
-                                record_verify(&verify);
-                                increment_counter("par2.verify_success");
-                                info!(
-                                    set_number,
-                                    recovery_set_count,
-                                    files = intact_count,
-                                    "Native PAR2 verify: all files correct"
-                                );
-                                stages.push(StageResult {
+                match outcomes {
+                    Ok(outcomes) => {
+                        for (index, outcome) in outcomes.into_iter().enumerate() {
+                            let set_number = index + 1;
+                            match outcome {
+                                VerifyRepairOutcome::AllCorrect {
+                                    intact_count,
+                                    verify,
+                                } => {
+                                    record_verify(&verify);
+                                    increment_counter("par2.verify_success");
+                                    info!(
+                                        set_number,
+                                        recovery_set_count,
+                                        files = intact_count,
+                                        "Native PAR2 verify: all files correct"
+                                    );
+                                    stages.push(StageResult {
                                     name: "Verify".to_string(),
                                     status: StageStatus::Success,
                                     message: Some(format!(
@@ -809,19 +842,19 @@ async fn run_par2_stage(
                                     )),
                                     duration_secs: duration,
                                 });
-                            }
-                            VerifyRepairOutcome::Damaged {
-                                verify,
-                                repair,
-                                intact,
-                                damaged,
-                                missing,
-                                blocks_needed,
-                                blocks_available,
-                                repair_result,
-                            } => {
-                                record_verify(&verify);
-                                stages.push(StageResult {
+                                }
+                                VerifyRepairOutcome::Damaged {
+                                    verify,
+                                    repair,
+                                    intact,
+                                    damaged,
+                                    missing,
+                                    blocks_needed,
+                                    blocks_available,
+                                    repair_result,
+                                } => {
+                                    record_verify(&verify);
+                                    stages.push(StageResult {
                                     name: "Verify".to_string(),
                                     status: StageStatus::Success,
                                     message: Some(format!(
@@ -830,25 +863,25 @@ async fn run_par2_stage(
                                     )),
                                     duration_secs: duration,
                                 });
-                                match repair_result {
-                                    Ok(result) => {
-                                        increment_counter(if result.success {
-                                            "par2.repair_success"
-                                        } else {
-                                            "par2.repair_failure"
-                                        });
-                                        info!(
-                                            set_number,
-                                            recovery_set_count,
-                                            blocks_repaired = result.blocks_repaired,
-                                            files_repaired = result.files_repaired,
-                                            "Native PAR2 repair complete"
-                                        );
-                                        if !result.success {
-                                            *pipeline_ok = false;
-                                            *failure_code = Some(JobFailureCode::RepairFailed);
-                                        }
-                                        stages.push(StageResult {
+                                    match repair_result {
+                                        Ok(result) => {
+                                            increment_counter(if result.success {
+                                                "par2.repair_success"
+                                            } else {
+                                                "par2.repair_failure"
+                                            });
+                                            info!(
+                                                set_number,
+                                                recovery_set_count,
+                                                blocks_repaired = result.blocks_repaired,
+                                                files_repaired = result.files_repaired,
+                                                "Native PAR2 repair complete"
+                                            );
+                                            if !result.success {
+                                                *pipeline_ok = false;
+                                                *failure_code = Some(JobFailureCode::RepairFailed);
+                                            }
+                                            stages.push(StageResult {
                                             name: "Repair".to_string(),
                                             status: if result.success {
                                                 StageStatus::Success
@@ -862,22 +895,22 @@ async fn run_par2_stage(
                                             )),
                                             duration_secs: duration,
                                         });
-                                    }
-                                    Err(e) => {
-                                        increment_counter("par2.repair_failure");
-                                        error!(
-                                            error = %e,
-                                            blocks_needed,
-                                            blocks_available,
-                                            damaged,
-                                            missing,
-                                            set_number,
-                                            recovery_set_count,
-                                            "Native PAR2 repair failed"
-                                        );
-                                        *pipeline_ok = false;
-                                        *failure_code = Some(JobFailureCode::RepairFailed);
-                                        stages.push(StageResult {
+                                        }
+                                        Err(e) => {
+                                            increment_counter("par2.repair_failure");
+                                            error!(
+                                                error = %e,
+                                                blocks_needed,
+                                                blocks_available,
+                                                damaged,
+                                                missing,
+                                                set_number,
+                                                recovery_set_count,
+                                                "Native PAR2 repair failed"
+                                            );
+                                            *pipeline_ok = false;
+                                            *failure_code = Some(JobFailureCode::RepairFailed);
+                                            stages.push(StageResult {
                                             name: "Repair".to_string(),
                                             status: StageStatus::Failed,
                                             message: Some(format!(
@@ -886,22 +919,23 @@ async fn run_par2_stage(
                                             )),
                                             duration_secs: duration,
                                         });
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                Err(e) => {
-                    error!(error = %e, "Verify/repair task panicked");
-                    *pipeline_ok = false;
-                    *failure_code = Some(JobFailureCode::RepairFailed);
-                    stages.push(StageResult {
-                        name: "Verify".to_string(),
-                        status: StageStatus::Failed,
-                        message: Some(format!("Verify task panicked: {e}")),
-                        duration_secs: duration,
-                    });
+                    Err(e) => {
+                        error!(error = %e, "Verify/repair task panicked");
+                        *pipeline_ok = false;
+                        *failure_code = Some(JobFailureCode::RepairFailed);
+                        stages.push(StageResult {
+                            name: "Verify".to_string(),
+                            status: StageStatus::Failed,
+                            message: Some(format!("Verify task panicked: {e}")),
+                            duration_secs: duration,
+                        });
+                    }
                 }
             }
         }
@@ -997,80 +1031,117 @@ async fn run_content_check_stage(job_dir: &Path, config: &PostProcConfig) -> Sta
 /// This function matches files by MD5 hash of their first 16 KiB (which PAR2
 /// stores for each file) and renames them to what PAR2 expects. This is the
 /// same approach used by SABnzbd's `decode_par2()`.
-fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path) {
-    // Map expected hash_16k → par2 filename, for the files not yet present
-    // under their PAR2 name. A set where some files kept their names and
-    // others were obfuscated (rustnzb#368) still gets the rest renamed.
-    let mut expected: std::collections::HashMap<[u8; 16], &str> = std::collections::HashMap::new();
-    let mut present: HashSet<&str> = HashSet::new();
-    for par2_file in file_set.files.values() {
-        if dir.join(&par2_file.filename).exists() {
-            present.insert(&par2_file.filename);
-        } else {
-            expected.insert(par2_file.hash_16k, &par2_file.filename);
-        }
-    }
-    if expected.is_empty() {
-        return;
+#[derive(Debug, Default)]
+struct RenameReport {
+    complete: bool,
+}
+
+/// Rename files on disk to match PAR2 expected filenames and report whether
+/// every source file is now present under its PAR2 name.
+///
+/// The shared matcher deliberately claims each PAR2 entry once and uses file
+/// size with the 16-KiB hash. The old local hash map silently overwrote
+/// duplicate prefixes, which made a multi-volume set only partly rename.
+fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path) -> RenameReport {
+    let ordered_files: Vec<_> = file_set
+        .file_order
+        .iter()
+        .filter_map(|id| file_set.files.get(id))
+        .collect();
+    if ordered_files.is_empty() {
+        return RenameReport::default();
     }
 
-    // Scan all files on disk and try to match by hash_16k
     let entries: Vec<_> = match std::fs::read_dir(dir) {
-        Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
-        Err(_) => return,
+        Ok(rd) => rd
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let path = entry.path();
+                if !path.is_file() {
+                    return None;
+                }
+                let name = path.file_name()?.to_str()?.to_string();
+                if name.to_lowercase().ends_with(".par2") {
+                    return None;
+                }
+                let size = std::fs::metadata(&path).ok()?.len();
+                let first_16k_md5 = rust_par2::compute_hash_16k(&path).ok();
+                Some((path, name, size, first_16k_md5))
+            })
+            .collect(),
+        Err(error) => {
+            warn!(error = %error, "Unable to scan job directory for PAR2-guided deobfuscation");
+            return RenameReport::default();
+        }
     };
 
-    let mut renamed = 0u32;
-    for entry in &entries {
-        let path = entry.path();
-        if !path.is_file() {
+    let par2_refs: Vec<Par2FileRef<'_, &str>> = ordered_files
+        .iter()
+        .map(|file| Par2FileRef {
+            id: file.filename.as_str(),
+            name: file.filename.as_str(),
+            hash_16k: file.hash_16k,
+            size: file.size,
+        })
+        .collect();
+    let candidates: Vec<CandidateFile<'_, usize>> = entries
+        .iter()
+        .enumerate()
+        .map(|(id, (_, name, size, first_16k_md5))| CandidateFile {
+            id,
+            name,
+            first_16k_md5: *first_16k_md5,
+            size: Some(*size),
+        })
+        .collect();
+    let matches = match_files_by_hash16k(&par2_refs, &candidates);
+
+    let mut renamed = 0usize;
+    for (candidate_id, par2_name) in matches {
+        let (path, current_name, _, _) = &entries[candidate_id];
+        if current_name == par2_name {
             continue;
         }
-        let current_name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n.to_string(),
-            None => continue,
-        };
-
-        // Skip PAR2 files themselves, and files already under a PAR2 name.
-        if current_name.to_lowercase().ends_with(".par2") || present.contains(current_name.as_str())
-        {
+        let new_path = dir.join(par2_name);
+        if new_path.exists() {
             continue;
         }
-
-        let hash = match rust_par2::compute_hash_16k(&path) {
-            Ok(h) => h,
-            Err(_) => continue,
-        };
-
-        if let Some(&par2_name) = expected.get(&hash)
-            && current_name != par2_name
-        {
-            let new_path = dir.join(par2_name);
-            if !new_path.exists() {
-                if let Err(e) = std::fs::rename(&path, &new_path) {
-                    warn!(
-                        from = %current_name,
-                        to = %par2_name,
-                        "Failed to rename file to PAR2 expected name: {e}"
-                    );
-                } else {
-                    renamed += 1;
-                    debug!(
-                        from = %current_name,
-                        to = %par2_name,
-                        "Renamed file to match PAR2 metadata"
-                    );
-                }
+        match std::fs::rename(path, &new_path) {
+            Ok(()) => {
+                renamed += 1;
+                debug!(
+                    from = %current_name,
+                    to = %par2_name,
+                    "Renamed file to match PAR2 metadata"
+                );
             }
+            Err(error) => warn!(
+                from = %current_name,
+                to = %par2_name,
+                "Failed to rename file to PAR2 expected name: {error}"
+            ),
         }
     }
 
+    let missing = ordered_files
+        .iter()
+        .filter(|file| !dir.join(&file.filename).is_file())
+        .count();
+    let complete = missing == 0;
     if renamed > 0 {
         info!(
             renamed,
             "PAR2-guided deobfuscation: renamed files to match PAR2 expected names"
         );
     }
+    if !complete {
+        warn!(
+            missing,
+            expected = ordered_files.len(),
+            "PAR2-guided deobfuscation did not match every file"
+        );
+    }
+    RenameReport { complete }
 }
 
 // ---------------------------------------------------------------------------

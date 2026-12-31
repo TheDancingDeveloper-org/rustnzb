@@ -28,7 +28,7 @@ mod support;
 use std::fs;
 use std::path::Path;
 
-use nzb_postproc::{PostProcConfig, run_pipeline};
+use nzb_postproc::{PostProcConfig, run_pipeline, run_repair_pipeline};
 use support::par2_fixture::Par2Fixture;
 
 /// The obfuscated set name from the issue report.
@@ -67,6 +67,55 @@ fn job_dir(names: &[String]) -> tempfile::TempDir {
 
     for (name, body) in names.iter().zip(&bodies) {
         fs::write(dir.path().join(name), body).unwrap();
+    }
+    dir
+}
+
+fn duplicate_prefix_job_dir(names: &[String]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = vec![0xA5; 16 * 1024];
+    let bodies: Vec<Vec<u8>> = (0..CANONICAL.len())
+        .map(|index| {
+            let mut body = prefix.clone();
+            body.extend(std::iter::repeat_n(index as u8, 32));
+            body
+        })
+        .collect();
+
+    let mut fixture = Par2Fixture::new();
+    for (canonical, body) in CANONICAL.iter().zip(&bodies) {
+        fixture = fixture.add_file(canonical, body);
+    }
+    fixture.write_index(&dir.path().join("Movie.Title.2024.par2"));
+
+    for (name, body) in names.iter().zip(&bodies) {
+        fs::write(dir.path().join(name), body).unwrap();
+    }
+    dir
+}
+
+fn damaged_prefix_job_dir(names: &[String]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let bodies: Vec<Vec<u8>> = (0..CANONICAL.len())
+        .map(|index| {
+            let mut body = vec![index as u8; 20 * 1024];
+            body[..7].copy_from_slice(b"Rar!\x1a\x07\x00");
+            body
+        })
+        .collect();
+
+    let mut fixture = Par2Fixture::new();
+    for (canonical, body) in CANONICAL.iter().zip(&bodies) {
+        fixture = fixture.add_file(canonical, body);
+    }
+    fixture.write_index(&dir.path().join("Movie.Title.2024.par2"));
+
+    for (index, (name, body)) in names.iter().zip(&bodies).enumerate() {
+        let mut received = body.clone();
+        if index == 0 {
+            received[0] ^= 0xFF;
+        }
+        fs::write(dir.path().join(name), received).unwrap();
     }
     dir
 }
@@ -174,6 +223,40 @@ async fn pos_healthy_download_deobfuscates_via_par2() {
          PAR2-guided rename has been re-gated behind the verify branch, which \
          articles_failed == 0 skips, so the set is never deobfuscated and the \
          Extract stage finds no archives (issue #87)"
+    );
+}
+
+#[tokio::test]
+async fn duplicate_16k_prefixes_do_not_leave_a_partial_rename() {
+    let dir = duplicate_prefix_job_dir(&obfuscated_names());
+
+    let result = run_repair_pipeline(dir.path(), &config(0), None).await;
+    assert!(result.success, "{result:?}");
+    assert_eq!(
+        names_on_disk(dir.path()),
+        CANONICAL.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        "every volume must receive a distinct PAR2 name even when the 16-KiB prefixes repeat"
+    );
+}
+
+#[tokio::test]
+async fn incomplete_rename_forces_verify_before_extraction() {
+    let dir = damaged_prefix_job_dir(&obfuscated_names());
+
+    let result = run_pipeline(dir.path(), &config(0)).await;
+    let verify = result.stages.iter().find(|stage| stage.name == "Verify");
+    assert!(
+        !result.success,
+        "damaged data without recovery must fail: {result:?}"
+    );
+    assert_ne!(
+        verify.map(|stage| stage.status),
+        Some(nzb_core::models::StageStatus::Skipped),
+        "an incomplete rename must not allow the zero-failure skip path: {result:?}"
+    );
+    assert!(
+        result.stages.iter().all(|stage| stage.name != "Extract"),
+        "failed PAR2 verification must prevent extraction: {result:?}"
     );
 }
 
