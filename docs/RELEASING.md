@@ -5,13 +5,17 @@ format and must point to a commit reachable from `main`.
 
 ## Release channels
 
-The container image is published to GHCR (`…/rustnzbd`) on three tag channels:
+The container image is published to GHCR (`…/rustnzbd`) on these tag channels:
 
 - **`:latest`** — the current stable release. Moved only by a stable
   `vX.Y.Z` release.
 - **`:beta`** — the newest pre-release, for soak testing before a stable
   promotion. A pre-release tag **never** moves `:latest`.
 - **`:vX.Y.Z`** / **`:vX.Y.Z-beta.N`** — immutable, one per tag.
+- **`:nightly`** — `main` as of the last nightly run (16:17 UTC), built only
+  when `main` has changed, with `:nightly-YYYYMMDD-<sha>` for pinning. Untested
+  beyond CI and a startup smoke test. No git tag or GitHub release
+  (`.github/workflows/nightly.yml`).
 
 Pre-release tags use a suffix: `vX.Y.Z-beta.N` (also `-rc.N` / `-alpha.N`).
 They are flagged as GitHub pre-releases and publish only `:vX.Y.Z-beta.N` and
