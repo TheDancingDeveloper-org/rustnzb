@@ -919,7 +919,7 @@ mod tests {
 
         let added_at = tokio::time::Instant::now();
         state
-            .update_config_with(|config| {
+            .update_config_with(move |config| {
                 config.rss_feeds.push(feed("late", addr, 600));
                 Ok::<_, anyhow::Error>(())
             })
