@@ -18,7 +18,8 @@ use tokio::sync::mpsc;
 
 use crate::bandwidth::BandwidthLimiter;
 use crate::download_engine::{
-    ConnectionTracker, PriorProgress, ProgressUpdate, ServerHealthSnapshot, WorkerPool, build_job_submission,
+    ConnectionTracker, PriorProgress, ProgressUpdate, ServerHealthSnapshot, WorkerPool,
+    build_job_submission,
 };
 use nzb_core::config::ServerConfig;
 use nzb_core::models::NzbJob;
