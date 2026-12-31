@@ -77,25 +77,38 @@ enum VerifyRepairOutcome {
 
 /// Parse every distinct PAR2 recovery set present in `paths`.
 ///
-/// Volume files (`*.volNNN+NNN.par2`) are skipped — they carry recovery blocks,
-/// not an index — and duplicate index files that describe the same recovery set
-/// are collapsed by `recovery_set_id`. Parse failures are collected so the
-/// caller can report them without aborting the other sets. A job that carries
-/// two independently posted releases yields two sets here; earlier code only
-/// ever inspected `par2_files[0]`, silently ignoring the rest.
+/// Index files are preferred because every PAR2 file in a set describes the
+/// same recovery set. Duplicate index files are collapsed by
+/// `recovery_set_id`. A post may omit the plain `.par2` index and ship only
+/// `.volNNN+NNN.par2` volumes; when no index parses, the volumes carry the
+/// same critical packets, so they are tried as a fallback. Parse failures are
+/// collected so the caller can report them without aborting the other sets.
+/// A job that carries two independently posted releases yields two sets here;
+/// earlier code only ever inspected `par2_files[0]`, silently ignoring the
+/// rest.
 fn parse_par2_sets(paths: &[PathBuf]) -> (Vec<rust_par2::Par2FileSet>, Vec<String>) {
     let mut recovery_set_ids = HashSet::new();
     let mut sets = Vec::new();
     let mut errors = Vec::new();
-    for path in paths.iter().filter(|path| {
+    let (volume_paths, index_paths): (Vec<_>, Vec<_>) = paths.iter().partition(|path| {
         path.file_name()
             .and_then(|name| name.to_str())
-            .is_none_or(|name| !is_par2_volume(&name.to_ascii_lowercase()))
-    }) {
+            .is_some_and(|name| is_par2_volume(&name.to_ascii_lowercase()))
+    });
+    for path in index_paths {
         match rust_par2::parse(path) {
             Ok(set) if recovery_set_ids.insert(set.recovery_set_id) => sets.push(set),
             Ok(_) => {}
             Err(error) => errors.push(format!("{}: {error}", path.display())),
+        }
+    }
+    if sets.is_empty() {
+        for path in volume_paths {
+            match rust_par2::parse(path) {
+                Ok(set) if recovery_set_ids.insert(set.recovery_set_id) => sets.push(set),
+                Ok(_) => {}
+                Err(error) => errors.push(format!("{}: {error}", path.display())),
+            }
         }
     }
     (sets, errors)
