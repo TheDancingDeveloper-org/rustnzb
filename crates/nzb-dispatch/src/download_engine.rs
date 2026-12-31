@@ -1624,6 +1624,10 @@ impl Default for SharedWorkQueue {
 // ---------------------------------------------------------------------------
 
 struct ActiveWorker {
+    /// Stable per-server connection index used in logs and diagnostics.
+    /// Reaping a finished worker leaves a hole; the next reconcile must reuse
+    /// that index rather than derive an index from the list length.
+    conn_idx: usize,
     shutdown: Arc<AtomicBool>,
     /// Worker heartbeat: monotonic millis since pool creation
     /// (`WorkerPool::created_at`). Updated by the worker on every
@@ -1908,17 +1912,27 @@ impl WorkerPool {
             let target = (server.connections as usize).min(500);
             let entry = workers.entry(server.id.clone()).or_default();
 
-            // Shrink: signal extras to exit.
-            while entry.len() > target {
-                if let Some(w) = entry.pop() {
-                    w.shutdown.store(true, Ordering::Relaxed);
-                    drop(w.handle);
+            // Shrink by index, not list position: the list may have gaps from
+            // reaped workers.
+            let mut kept = Vec::with_capacity(entry.len().min(target));
+            for worker in entry.drain(..) {
+                if worker.conn_idx < target {
+                    kept.push(worker);
+                } else {
+                    worker.shutdown.store(true, Ordering::Relaxed);
+                    drop(worker.handle);
                 }
             }
+            *entry = kept;
 
-            // Grow: spawn new workers with stagger.
-            let current = entry.len();
-            for conn_idx in current..target {
+            // Grow into every free index below the limit. Using the list
+            // length here would reuse the index of a live trailing worker
+            // after an earlier worker was reaped.
+            let occupied: HashSet<usize> = entry.iter().map(|worker| worker.conn_idx).collect();
+            for conn_idx in 0..target {
+                if occupied.contains(&conn_idx) {
+                    continue;
+                }
                 let worker_shutdown = Arc::new(AtomicBool::new(false));
                 // Initialize heartbeat to *now* so the worker has a full
                 // grace period before its first eviction check.
@@ -1931,12 +1945,14 @@ impl WorkerPool {
                     pool_worker(pool, server_clone, conn_idx, ws_clone, lp_clone).await;
                 });
                 entry.push(ActiveWorker {
+                    conn_idx,
                     shutdown: worker_shutdown,
                     last_progress,
                     spawned_with: server.clone(),
                     handle,
                 });
             }
+            entry.sort_by_key(|worker| worker.conn_idx);
         }
     }
 
@@ -2104,7 +2120,7 @@ impl WorkerPool {
             {
                 let workers = self.workers.lock();
                 for (server_id, list) in workers.iter() {
-                    for (idx, w) in list.iter().enumerate() {
+                    for w in list {
                         if w.shutdown.load(Ordering::Relaxed) {
                             continue;
                         }
@@ -2122,7 +2138,7 @@ impl WorkerPool {
                             }
                             warn!(
                                 server = %server_id,
-                                worker_idx = idx,
+                                worker_idx = w.conn_idx,
                                 idle_ms = idle,
                                 max_idle_ms,
                                 "Idle-worker watchdog: evicting stalled worker"
@@ -8298,6 +8314,46 @@ mod tests {
             .map(|w| w.handle.id())
             .collect();
         assert_eq!(before, after, "a no-op update must keep the same workers");
+    }
+
+    #[tokio::test]
+    async fn reconcile_fills_a_reaped_worker_gap_without_duplicating_indexes() {
+        let mut config = server("a", 0);
+        // Avoid depending on a real NNTP provider for this bookkeeping test.
+        config.host = "127.0.0.1".into();
+        config.port = 1;
+        config.connections = 3;
+        let pool = pool_with(vec![config]);
+        pool.reconcile_servers();
+
+        let reaped = {
+            let mut workers = pool.workers.lock();
+            let list = workers.get_mut("a").unwrap();
+            assert_eq!(
+                list.iter()
+                    .map(|worker| worker.conn_idx)
+                    .collect::<Vec<_>>(),
+                vec![0, 1, 2]
+            );
+            list.remove(1)
+        };
+        reaped.shutdown.store(true, Ordering::Relaxed);
+        reaped.handle.abort();
+
+        // This is the state the supervisor hands to reconcile after reaping:
+        // indexes 0 and 2 remain, and the list length is two.
+        pool.reconcile_servers();
+        let indexes = pool
+            .workers
+            .lock()
+            .get("a")
+            .unwrap()
+            .iter()
+            .map(|worker| worker.conn_idx)
+            .collect::<Vec<_>>();
+        assert_eq!(indexes, vec![0, 1, 2]);
+
+        pool.shutdown().await;
     }
 
     // -----------------------------------------------------------------------
