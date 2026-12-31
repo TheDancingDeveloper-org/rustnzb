@@ -5541,7 +5541,6 @@ impl QueueManager {
             // starts it under its old priority.
             state.job.priority = priority;
             if release {
-                state.preempted = false;
                 if !globally_paused {
                     state.job.status = JobStatus::Queued;
                     state.job.error_message = None;
