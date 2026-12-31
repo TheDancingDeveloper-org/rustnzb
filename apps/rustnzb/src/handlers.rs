@@ -2094,37 +2094,9 @@ pub struct EffectiveSetting {
 pub async fn h_config_effective(
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let effective = state.config();
-    let file = state.file_config();
-    let masked = masked_config(&effective);
-    let effective_value = serde_json::to_value(&masked).map_err(anyhow::Error::from)?;
-    let file_value = serde_json::to_value(file).map_err(anyhow::Error::from)?;
-    let defaults = nzb_web::nzb_core::config::AppConfig::default();
-    let default_value = serde_json::to_value(&defaults).map_err(anyhow::Error::from)?;
-
-    let mut entries = Vec::new();
-    for setting in nzb_web::nzb_core::config_registry::settings() {
-        let value = json_at(&effective_value, setting.key);
-        let source = if let Some(over) = state.overrides().get(setting.key) {
-            match over.source {
-                nzb_web::nzb_core::overrides::OverrideSource::Env(_) => "env",
-                nzb_web::nzb_core::overrides::OverrideSource::Cli
-                | nzb_web::nzb_core::overrides::OverrideSource::Desktop => "cli",
-            }
-        } else if json_at(&file_value, setting.key) != json_at(&default_value, setting.key) {
-            "file"
-        } else {
-            "default"
-        };
-        let locked = state.config_managed() || matches!(source, "env" | "cli");
-        entries.push(EffectiveSetting {
-            key: setting.key.to_string(),
-            value,
-            source: source.to_string(),
-            locked,
-            managed: state.config_managed(),
-        });
-    }
+    // One snapshot of the file layer gives both the values and their sources,
+    // so a save that lands meanwhile cannot mix two configurations in one tag.
+    let entries = effective_entries_from_file(&state, &state.file_config())?;
     let body = serde_json::to_vec(&entries).map_err(anyhow::Error::from)?;
     let etag = format!("\"{}\"", etag_of(&body));
     Ok(([(axum::http::header::ETAG, etag)], Json(entries)))
@@ -2202,8 +2174,8 @@ fn effective_entries_from_file(
 
 /// ETag of the effective config when the file layer is already in hand.
 ///
-/// The file mutex is not reentrant, so a caller that already holds it must
-/// pass that config in rather than reading it again.
+/// A config update passes in the copy it is editing, which is the latest
+/// committed file layer for as long as the update holds the write lock.
 fn etag_for_locked_file(
     state: &AppState,
     file: &nzb_web::nzb_core::config::AppConfig,
@@ -2312,7 +2284,11 @@ pub async fn h_config_patch(
         ) {
             changed_sensitive = true;
         }
-        changed_keys.push((*setting, value.clone()));
+        let restart = matches!(
+            setting.apply,
+            nzb_web::nzb_core::config_registry::Apply::Restart
+        );
+        changed_keys.push((setting.key, restart, value.clone()));
     }
 
     if changed_sensitive {
@@ -2327,10 +2303,13 @@ pub async fn h_config_patch(
 
     let confirm_exposure = body.confirm_exposure;
     let if_match = if_match.to_string();
-    let (applied, restart_required) = state.update_config_with(|config| {
-        // Compare under the write lock, using the file already held. Calling
-        // `effective_etag` here would lock `file` again and deadlock.
-        let current_etag = etag_for_locked_file(&state, config)?;
+    let editor = state.clone();
+    let (applied, restart_required) = state
+        .update_config_and_apply(
+            move |config| {
+        // Compare under the write lock, so no other save can land between the
+        // check and the commit.
+        let current_etag = etag_for_locked_file(&editor, config)?;
         if !if_match_matches(&if_match, &current_etag) {
             return Err(ApiError::precondition_failed(
                 "If-Match does not match the effective configuration",
@@ -2342,24 +2321,21 @@ pub async fn h_config_patch(
         let mut document = serde_json::to_value(&*config).map_err(anyhow::Error::from)?;
         let mut applied = Vec::new();
         let mut restart = Vec::new();
-        for (setting, value) in &changed_keys {
-            let previous = json_at(&document, setting.key);
+        for (key, needs_restart, value) in &changed_keys {
+            let previous = json_at(&document, key);
             if &previous == value {
                 continue;
             }
-            nzb_web::nzb_core::config_registry::set_leaf(&mut document, setting.key, value.clone())
+            nzb_web::nzb_core::config_registry::set_leaf(&mut document, key, value.clone())
                 .map_err(|message| {
                     ApiError::from((
                         StatusCode::BAD_REQUEST,
-                        format!("{}: {message}", setting.key),
+                        format!("{key}: {message}"),
                     ))
                 })?;
-            applied.push(setting.key.to_string());
-            if matches!(
-                setting.apply,
-                nzb_web::nzb_core::config_registry::Apply::Restart
-            ) {
-                restart.push(setting.key.to_string());
+            applied.push(key.to_string());
+            if *needs_restart {
+                restart.push(key.to_string());
             }
         }
         let mut next: nzb_web::nzb_core::config::AppConfig = serde_json::from_value(document)
@@ -2375,12 +2351,16 @@ pub async fn h_config_patch(
         if let Some(problem) = problems.into_iter().next() {
             return Err(ApiError::from((StatusCode::BAD_REQUEST, problem)));
         }
-        enforce_bind_policy(&state, config, &next, confirm_exposure)?;
+        enforce_bind_policy(&editor, config, &next, confirm_exposure)?;
         *config = next;
         Ok::<_, ApiError>((applied, restart))
-    })?;
+    },
+    |live, (applied, restart)| {
+        apply_live_patch(live, &applied);
+        (applied, restart)
+    },
+    ).await?;
 
-    apply_live_patch(&state, &applied);
     Ok(Json(ConfigPatchResponse {
         applied,
         restart_required,
@@ -2435,41 +2415,41 @@ fn enforce_bind_policy(
     Ok(())
 }
 
-fn apply_live_patch(state: &AppState, applied: &[String]) {
-    let config = state.config();
+fn apply_live_patch(live: &LiveConfig, applied: &[String]) {
+    let config = live.config();
     if applied
         .iter()
         .any(|key| key == "general.max_active_downloads")
     {
-        state
-            .queue_manager
+        live
+            .queue_manager()
             .set_max_active_downloads(config.general.max_active_downloads);
     }
     if applied.iter().any(|key| key == "general.history_retention") {
-        state
-            .queue_manager
+        live
+            .queue_manager()
             .set_history_retention(config.general.history_retention);
     }
     if applied.iter().any(|key| key == "general.rss_history_limit")
         && let Some(limit) = config.general.rss_history_limit
     {
-        let _ = state.queue_manager.rss_items_prune(limit);
+        let _ = live.queue_manager().rss_items_prune(limit);
     }
     if applied
         .iter()
         .any(|key| key == "general.auto_sort_remaining_pct")
     {
-        state
-            .queue_manager
+        live
+            .queue_manager()
             .set_auto_sort_remaining_pct(config.general.auto_sort_remaining_pct);
     }
     if applied.iter().any(|key| key == "general.speed_limit_bps") {
-        state
-            .queue_manager
+        live
+            .queue_manager()
             .set_speed_limit(config.general.speed_limit_bps);
     }
     if applied.iter().any(|key| key.starts_with("postproc.")) {
-        state.queue_manager.set_content_check(&config.postproc);
+        live.queue_manager().set_content_check(&config.postproc);
     }
 }
 
@@ -2820,13 +2800,19 @@ pub async fn h_config_backup_restore(
         })?;
     let stored = state.config();
     let parsed = parse_and_prepare(&body, &stored)?;
-    let mut restart_keys = Vec::new();
-    state.update_config_with(|config| {
-        restart_keys = restart_required(config, &parsed.config);
-        *config = parsed.config.clone();
-        Ok::<_, ApiError>(())
-    })?;
-    apply_restored_runtime(&state);
+    let next = parsed.config.clone();
+    let restart_keys = state
+        .update_config_and_apply(
+            move |config| {
+        let restart_keys = restart_required(config, &next);
+        *config = next;
+        Ok::<_, ApiError>(restart_keys)
+    },
+    |live, restart_keys| {
+        apply_restored_runtime(live);
+        restart_keys
+    },
+    ).await?;
     tracing::info!(
         servers = parsed.summary.server_count,
         categories = parsed.summary.category_count,
@@ -2840,60 +2826,60 @@ pub async fn h_config_backup_restore(
 
 /// Push a restored configuration into the running queue manager, using the
 /// same setters the individual settings routes use.
-fn apply_restored_runtime(state: &Arc<AppState>) {
-    let config = state.config();
-    state.queue_manager.update_servers(config.servers.clone());
-    state
-        .queue_manager
+fn apply_restored_runtime(live: &LiveConfig) {
+    let config = live.config();
+    live.apply_servers();
+    live
+        .queue_manager()
         .set_incomplete_dir(config.general.incomplete_dir.clone());
-    state
-        .queue_manager
+    live
+        .queue_manager()
         .set_complete_dir(config.general.complete_dir.clone());
-    state
-        .queue_manager
+    live
+        .queue_manager()
         .set_categories(config.categories.clone());
-    state
-        .queue_manager
+    live
+        .queue_manager()
         .set_max_active_downloads(config.general.max_active_downloads);
-    state
-        .queue_manager
+    live
+        .queue_manager()
         .set_history_retention(config.general.history_retention);
-    state
-        .queue_manager
+    live
+        .queue_manager()
         .set_speed_limit(config.general.speed_limit_bps);
-    state
-        .queue_manager
+    live
+        .queue_manager()
         .set_min_free_space(config.general.min_free_space_bytes);
-    state
-        .queue_manager
+    live
+        .queue_manager()
         .set_auto_sort_remaining_pct(config.general.auto_sort_remaining_pct);
-    state
-        .queue_manager
+    live
+        .queue_manager()
         .set_duplicate_policy(config.general.duplicate_policy);
-    state.queue_manager.set_postproc_scripts(
+    live.queue_manager().set_postproc_scripts(
         config.general.scripts_dir.clone(),
         config.general.script_success.clone(),
         config.general.script_failure.clone(),
         config.general.script_timeout_secs,
         config.general.script_max_output_bytes,
     );
-    state
-        .queue_manager
+    live
+        .queue_manager()
         .set_password_file(config.general.password_file.clone());
-    state
-        .queue_manager
+    live
+        .queue_manager()
         .set_encrypted_action(config.general.encrypted_action);
-    state.queue_manager.set_notifications(&config.notifications);
-    state
-        .queue_manager
+    live.queue_manager().set_notifications(&config.notifications);
+    live
+        .queue_manager()
         .set_queue_complete_persist(config.general.queue_complete_pers);
-    state
-        .queue_manager
+    live
+        .queue_manager()
         .set_defer_par2_volumes(config.par2.defer_volumes);
-    state
-        .queue_manager
+    live
+        .queue_manager()
         .set_trust_inflight_verify(config.par2.trust_inflight_verify);
-    state.queue_manager.set_content_check(&config.postproc);
+    live.queue_manager().set_content_check(&config.postproc);
 }
 
 /// GET /api/config/sabnzbd-api-key -- Return the current SABnzbd API key.
@@ -2947,10 +2933,12 @@ pub async fn h_sab_api_key_rotate(
     // random source. A simple-form UUID supplies a 32-character token without
     // separators, matching the common SABnzbd API-key format.
     let api_key = uuid::Uuid::new_v4().simple().to_string();
-    state.update_config_with(|config| {
-        config.general.api_key = Some(api_key.clone());
+    let saved_key = api_key.clone();
+    state
+        .update_config_with(move |config| {
+        config.general.api_key = Some(saved_key);
         Ok::<_, ApiError>(())
-    })?;
+    }).await?;
     tracing::info!("SABnzbd API key rotated");
 
     Ok(Json(SabApiKeyResponse {
@@ -3045,7 +3033,9 @@ pub async fn h_server_add(
         server.proxy_url = None;
     }
 
-    state.update_config_with(|config| {
+    state
+        .update_config_and_apply(
+            move |config| {
         if config.servers.iter().any(|s| s.id == server.id) {
             return Err(ApiError::conflict(format!(
                 "Server '{}' already exists",
@@ -3054,11 +3044,9 @@ pub async fn h_server_add(
         }
         config.servers.push(server);
         Ok::<_, ApiError>(())
-    })?;
-    // Apply the latest committed list, so concurrent writers converge.
-    state
-        .queue_manager
-        .update_servers(state.config().servers.clone());
+    },
+    |live, ()| live.apply_servers(),
+    ).await?;
 
     Ok((StatusCode::OK, Json(SimpleResponse { status: true })))
 }
@@ -3109,7 +3097,9 @@ pub async fn h_server_update(
     let clears_password = patch
         .get("password")
         .is_some_and(serde_json::Value::is_null);
-    state.update_config_with(|config| {
+    state
+        .update_config_and_apply(
+            move |config| {
         let idx = config
             .servers
             .iter()
@@ -3135,11 +3125,9 @@ pub async fn h_server_update(
         }
         config.servers[idx] = server;
         Ok::<_, ApiError>(())
-    })?;
-    // Apply the latest committed list, so concurrent writers converge.
-    state
-        .queue_manager
-        .update_servers(state.config().servers.clone());
+    },
+    |live, ()| live.apply_servers(),
+    ).await?;
 
     Ok(Json(SimpleResponse { status: true }))
 }
@@ -3177,7 +3165,9 @@ pub async fn h_server_delete(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<SimpleResponse>, ApiError> {
-    state.update_config_with(|config| {
+    state
+        .update_config_and_apply(
+            move |config| {
         let before = config.servers.len();
         config.servers.retain(|s| s.id != id);
 
@@ -3186,11 +3176,9 @@ pub async fn h_server_delete(
         }
 
         Ok::<_, ApiError>(())
-    })?;
-    // Apply the latest committed list, so concurrent writers converge.
-    state
-        .queue_manager
-        .update_servers(state.config().servers.clone());
+    },
+    |live, ()| live.apply_servers(),
+    ).await?;
 
     Ok(Json(SimpleResponse { status: true }))
 }
@@ -3426,7 +3414,9 @@ pub async fn h_category_add(
 ) -> Result<impl IntoResponse, ApiError> {
     cat.validate().map_err(ApiError::bad_request)?;
     validate_category_output_dir(&state, &cat, None)?;
-    let categories = state.update_config_with(|config| {
+    state
+        .update_config_and_apply(
+            move |config| {
         if config.categories.iter().any(|c| c.name == cat.name) {
             return Err(ApiError::conflict(format!(
                 "Category '{}' already exists",
@@ -3434,9 +3424,10 @@ pub async fn h_category_add(
             )));
         }
         config.categories.push(cat);
-        Ok::<_, ApiError>(config.categories.clone())
-    })?;
-    state.queue_manager.set_categories(categories);
+        Ok::<_, ApiError>(())
+    },
+    |live, ()| apply_categories(live),
+    ).await?;
     Ok(Json(serde_json::json!({"status": true})))
 }
 
@@ -3468,17 +3459,26 @@ pub async fn h_category_update(
         .find(|c| c.name == name)
         .and_then(|c| c.output_dir.clone());
     validate_category_output_dir(&state, &cat, previous.as_deref())?;
-    let categories = state.update_config_with(|config| {
+    state
+        .update_config_and_apply(
+            move |config| {
         let idx = config
             .categories
             .iter()
             .position(|c| c.name == name)
             .ok_or_else(|| ApiError::from(NzbError::CategoryNotFound(name.clone())))?;
         config.categories[idx] = cat;
-        Ok::<_, ApiError>(config.categories.clone())
-    })?;
-    state.queue_manager.set_categories(categories);
+        Ok::<_, ApiError>(())
+    },
+    |live, ()| apply_categories(live),
+    ).await?;
     Ok(Json(serde_json::json!({"status": true})))
+}
+
+/// Push the committed categories to the running queue manager.
+fn apply_categories(live: &LiveConfig) {
+    live.queue_manager()
+        .set_categories(live.config().categories.clone());
 }
 
 /// Check a category's output folder the way the general directories are
@@ -3521,17 +3521,18 @@ pub async fn h_category_delete(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state.update_config_with(|config| {
+    state
+        .update_config_and_apply(
+            move |config| {
         let initial_len = config.categories.len();
         config.categories.retain(|c| c.name != name);
         if config.categories.len() == initial_len {
             return Err(ApiError::from(NzbError::CategoryNotFound(name.clone())));
         }
-        state
-            .queue_manager
-            .set_categories(config.categories.clone());
         Ok::<_, ApiError>(())
-    })?;
+    },
+    |live, ()| apply_categories(live),
+    ).await?;
     Ok(Json(serde_json::json!({"status": true})))
 }
 
@@ -3555,14 +3556,17 @@ pub async fn h_history_retention_set(
     // 0 means "keep all" (GH #136); persist the normalized value so GET
     // reports what is actually enforced.
     let retention = normalize_history_retention(body.retention);
-    state.update_config_with(|config| {
+    state
+        .update_config_and_apply(
+            move |config| {
         config.general.history_retention = retention;
         if let Some(keep) = body.keep_history_on_arr_delete {
             config.general.keep_history_on_arr_delete = keep;
         }
         Ok::<_, ApiError>(())
-    })?;
-    state.queue_manager.set_history_retention(retention);
+    },
+    move |live, ()| live.queue_manager().set_history_retention(retention),
+    ).await?;
     Ok(Json(SimpleResponse { status: true }))
 }
 
@@ -3605,13 +3609,15 @@ pub async fn h_max_active_downloads_set(
     Json(body): Json<MaxActiveDownloadsBody>,
 ) -> Result<Json<SimpleResponse>, ApiError> {
     validate_max_active_downloads(body.max_active_downloads)?;
-    state.update_config_with(|config| {
-        config.general.max_active_downloads = body.max_active_downloads;
-        Ok::<_, ApiError>(())
-    })?;
+    let max = body.max_active_downloads;
     state
-        .queue_manager
-        .set_max_active_downloads(body.max_active_downloads);
+        .update_config_and_apply(
+            move |config| {
+        config.general.max_active_downloads = max;
+        Ok::<_, ApiError>(())
+    },
+    move |live, ()| live.queue_manager().set_max_active_downloads(max),
+    ).await?;
     Ok(Json(SimpleResponse { status: true }))
 }
 
@@ -3685,12 +3691,16 @@ pub async fn h_set_speed_limit(
     State(state): State<Arc<AppState>>,
     Json(body): Json<SetSpeedLimitBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state.queue_manager.set_speed_limit(body.speed_limit_bps);
-    // Also update config and persist
-    state.update_config_with(|config| {
-        config.general.speed_limit_bps = body.speed_limit_bps;
+    // Persist first: a limit that could not be saved is not applied.
+    let limit = body.speed_limit_bps;
+    state
+        .update_config_and_apply(
+            move |config| {
+        config.general.speed_limit_bps = limit;
         Ok::<_, ApiError>(())
-    })?;
+    },
+    move |live, ()| live.queue_manager().set_speed_limit(limit),
+    ).await?;
     Ok(Json(serde_json::json!({"status": true})))
 }
 
@@ -3821,20 +3831,24 @@ pub async fn h_schedule_update(
         rule.end = rule.end.trim().to_string();
     }
 
-    state.update_config_with(|config| {
-        config.schedule.enabled = body.enabled;
-        config.schedule.rules = rules.clone();
-        Ok::<_, ApiError>(())
-    })?;
-
     // Applying now, rather than waiting for the monitor's next tick, makes a
     // save feel immediate and keeps the response truthful.
-    let config = state.config();
-    let decision = evaluate_config(&config.schedule, Local::now().naive_local());
+    let schedule_wake = state.schedule_wake.clone();
     state
-        .queue_manager
-        .apply_schedule(&decision, config.schedule.enabled);
-    state.schedule_wake.notify_one();
+        .update_config_and_apply(
+            move |config| {
+        config.schedule.enabled = body.enabled;
+        config.schedule.rules = rules;
+        Ok::<_, ApiError>(())
+    },
+    move |live, ()| {
+        let config = live.config();
+        let decision = evaluate_config(&config.schedule, Local::now().naive_local());
+        live.queue_manager()
+            .apply_schedule(&decision, config.schedule.enabled);
+        schedule_wake.notify_one();
+    },
+    ).await?;
 
     h_schedule_get(State(state)).await
 }
@@ -3888,14 +3902,16 @@ pub async fn h_disk_guards_set(
     State(state): State<Arc<AppState>>,
     Json(body): Json<DiskGuardsBody>,
 ) -> Result<Json<SimpleResponse>, ApiError> {
-    state.update_config_with(|config| {
-        config.general.min_free_space_bytes = body.min_free_space_bytes;
+    let min_free_space = body.min_free_space_bytes;
+    state
+        .update_config_and_apply(
+            move |config| {
+        config.general.min_free_space_bytes = min_free_space;
         config.general.abort_hopeless = body.abort_hopeless;
-        state
-            .queue_manager
-            .set_min_free_space(body.min_free_space_bytes);
         Ok::<_, ApiError>(())
-    })?;
+    },
+    move |live, ()| live.queue_manager().set_min_free_space(min_free_space),
+    ).await?;
     Ok(Json(SimpleResponse { status: true }))
 }
 
@@ -3985,16 +4001,26 @@ pub async fn h_debug_logging_set(
         body.enabled,
     );
     let overridden = crate::log_level_override().is_some();
-    if !overridden && !crate::set_log_filter(&level) {
+    if !overridden && !crate::can_set_log_filter(&level) {
         return Err(ApiError::bad_request(
             "the log filter is not reloadable in this process",
         ));
     }
-    state.update_config_with(|config| {
-        config.general.log_level = level.clone();
-        config.general.log_level_before_debug = before.clone();
+    let saved_level = level.clone();
+    let live_level = level.clone();
+    state
+        .update_config_and_apply(
+            move |config| {
+        config.general.log_level = saved_level;
+        config.general.log_level_before_debug = before;
         Ok::<_, ApiError>(())
-    })?;
+    },
+    move |_, ()| {
+        if !overridden {
+            crate::set_log_filter(&live_level);
+        }
+    },
+    ).await?;
     Ok(Json(DebugLoggingStatus {
         status: true,
         state: debug_logging_state(&level),
@@ -4181,7 +4207,8 @@ pub async fn h_rss_feed_add(
     validate_feed_poll_interval(&feed)?;
     validate_feed_filter(&feed)?;
     validate_feed_url(&state, &feed.url).await?;
-    state.update_config_with(|config| {
+    state
+        .update_config_with(move |config| {
         if config.rss_feeds.iter().any(|f| f.name == feed.name) {
             return Err(ApiError::conflict(format!(
                 "Feed '{}' already exists",
@@ -4190,7 +4217,7 @@ pub async fn h_rss_feed_add(
         }
         config.rss_feeds.push(feed);
         Ok::<_, ApiError>(())
-    })?;
+    }).await?;
     Ok(Json(serde_json::json!({"status": true})))
 }
 
@@ -4218,7 +4245,8 @@ pub async fn h_rss_feed_update(
     validate_feed_poll_interval(&feed)?;
     validate_feed_filter(&feed)?;
     validate_feed_url(&state, &feed.url).await?;
-    state.update_config_with(|config| {
+    state
+        .update_config_with(move |config| {
         let idx = config
             .rss_feeds
             .iter()
@@ -4238,7 +4266,7 @@ pub async fn h_rss_feed_update(
         }
         config.rss_feeds[idx] = feed;
         Ok::<_, ApiError>(())
-    })?;
+    }).await?;
     Ok(Json(serde_json::json!({"status": true})))
 }
 
@@ -4259,14 +4287,15 @@ pub async fn h_rss_feed_delete(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state.update_config_with(|config| {
+    state
+        .update_config_with(move |config| {
         let len = config.rss_feeds.len();
         config.rss_feeds.retain(|f| f.name != name);
         if config.rss_feeds.len() == len {
             return Err(ApiError::not_found("Feed not found"));
         }
         Ok::<_, ApiError>(())
-    })?;
+    }).await?;
     Ok(Json(serde_json::json!({"status": true})))
 }
 
@@ -5224,7 +5253,12 @@ pub async fn h_general_update(
     if body.cache_size.is_some() {
         tracing::warn!("general.cache_size is unused; the submitted value was ignored");
     }
-    state.update_config_with(|config| {
+    let body = Arc::new(body);
+    let edits = body.clone();
+    state
+        .update_config_and_apply(
+            move |config| {
+        let body = edits;
         if let Some(dir) = body.incomplete_dir.as_deref() {
             config.general.incomplete_dir = dir.into();
         }
@@ -5344,60 +5378,63 @@ pub async fn h_general_update(
         }
 
         Ok::<_, ApiError>(())
-    })?;
-    let config = state.config();
+    },
+    move |live, ()| {
+    let config = live.config();
     if let Some(max) = body.max_active_downloads {
-        state.queue_manager.set_max_active_downloads(max);
+        live.queue_manager().set_max_active_downloads(max);
     }
     if let Some(retention) = body.history_retention {
-        state
-            .queue_manager
+        live
+            .queue_manager()
             .set_history_retention(normalize_history_retention(retention));
     }
     if let Some(Some(limit)) = body.rss_history_limit {
-        let _ = state.queue_manager.rss_items_prune(limit);
+        let _ = live.queue_manager().rss_items_prune(limit);
     }
     if let Some(enabled) = body.auto_sort_remaining_pct {
-        state.queue_manager.set_auto_sort_remaining_pct(enabled);
+        live.queue_manager().set_auto_sort_remaining_pct(enabled);
     }
     if let Some(policy) = body.duplicate_policy.as_deref().and_then(|policy| {
         policy
             .parse::<nzb_web::nzb_core::config::DuplicatePolicy>()
             .ok()
     }) {
-        state.queue_manager.set_duplicate_policy(policy);
+        live.queue_manager().set_duplicate_policy(policy);
     }
-    state
-        .queue_manager
+    live
+        .queue_manager()
         .set_password_file(config.general.password_file.clone());
-    state
-        .queue_manager
+    live
+        .queue_manager()
         .set_encrypted_action(config.general.encrypted_action);
     if let Some(enabled) = body.par2_defer_volumes {
-        state.queue_manager.set_defer_par2_volumes(enabled);
+        live.queue_manager().set_defer_par2_volumes(enabled);
     }
     if let Some(enabled) = body.par2_trust_inflight_verify {
-        state.queue_manager.set_trust_inflight_verify(enabled);
+        live.queue_manager().set_trust_inflight_verify(enabled);
     }
-    state.queue_manager.set_postproc_scripts(
+    live.queue_manager().set_postproc_scripts(
         config.general.scripts_dir.clone(),
         config.general.script_success.clone(),
         config.general.script_failure.clone(),
         config.general.script_timeout_secs,
         config.general.script_max_output_bytes,
     );
-    state
-        .queue_manager
+    live
+        .queue_manager()
         .set_queue_complete_persist(config.general.queue_complete_pers);
     if dirs_changed {
         // The effective value: an override keeps winning over the file.
-        state
-            .queue_manager
+        live
+            .queue_manager()
             .set_complete_dir(config.general.complete_dir.clone());
-        state
-            .queue_manager
+        live
+            .queue_manager()
             .set_incomplete_dir(config.general.incomplete_dir.clone());
     }
+    },
+    ).await?;
     Ok(Json(GeneralUpdateResponse {
         status: true,
         restart_required: pending_restart_keys(&state),
@@ -6070,8 +6107,8 @@ pub async fn h_setup_apply(
         )));
     }
 
-    let config = state
-        .update_config_with(|config| {
+    state
+        .update_config_and_apply(move |config| {
             // Convert imported servers → ServerConfig with fresh UUIDs
             config.servers = preview
                 .servers
@@ -6103,22 +6140,19 @@ pub async fn h_setup_apply(
                 config.rss_feeds = preview.rss_feeds;
             }
 
-            // Persist to disk + update in-memory config
-            Ok::<_, ApiError>(config.clone())
-        })
+            Ok::<_, ApiError>(())
+        },
+        |live, ()| {
+            live.apply_servers();
+            apply_categories(live);
+            let speed_limit = live.config().general.speed_limit_bps;
+            if speed_limit > 0 {
+                live.queue_manager().set_speed_limit(speed_limit);
+            }
+        },
+        )
+        .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("Failed to save config: {e}")))?;
-
-    // Update runtime state
-    state.queue_manager.update_servers(config.servers.clone());
-    state
-        .queue_manager
-        .set_categories(config.categories.clone());
-
-    if config.general.speed_limit_bps > 0 {
-        state
-            .queue_manager
-            .set_speed_limit(config.general.speed_limit_bps);
-    }
 
     Ok(Json(serde_json::json!({ "status": true })))
 }
@@ -6179,7 +6213,7 @@ fn first_run_open(state: &AppState) -> bool {
 )]
 pub async fn h_setup_first_run(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<FirstRunRequest>,
+    Json(mut req): Json<FirstRunRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     if container_mode() || !first_run_open(&state) {
         return Err(ApiError::from((
@@ -6204,18 +6238,39 @@ pub async fn h_setup_first_run(
     server.name = req.server_host.trim().to_string();
     server.port = req.server_port;
     server.ssl = req.server_ssl;
-    server.username = req.server_username.filter(|value| !value.is_empty());
-    server.password = req.server_password.filter(|value| !value.is_empty());
+    server.username = req.server_username.take().filter(|value| !value.is_empty());
+    server.password = req.server_password.take().filter(|value| !value.is_empty());
 
-    // Same write path as PATCH: update_config_with validates allowed roots
-    // and commits the file layer. Credentials are stored only after it
-    // succeeds, so a refused path leaves the install unconfigured.
-    state.update_config_with(|config| {
-        config.general.incomplete_dir = std::path::PathBuf::from(req.incomplete_dir.trim());
-        config.general.complete_dir = std::path::PathBuf::from(req.complete_dir.trim());
-        config.servers = vec![server.clone()];
-        Ok::<_, ApiError>(())
-    })?;
+    // One task, so a client that disconnects part way cannot leave a saved
+    // server with no account, which would lock first-run setup for good.
+    let tokens = tokio::spawn(finish_first_run(state, req, server))
+        .await
+        .map_err(|e| ApiError::from(anyhow::anyhow!("first-run setup task failed: {e}")))??;
+    Ok(Json(tokens))
+}
+
+/// Save the first-run paths and server, then create the web account.
+async fn finish_first_run(
+    state: Arc<AppState>,
+    req: FirstRunRequest,
+    server: ServerConfig,
+) -> Result<nzb_web::auth::TokenResponse, ApiError> {
+    // Same write path as PATCH: the update validates allowed roots and commits
+    // the file layer. Credentials are stored only after it succeeds, so a
+    // refused path leaves the install unconfigured.
+    let incomplete_dir = std::path::PathBuf::from(req.incomplete_dir.trim());
+    let complete_dir = std::path::PathBuf::from(req.complete_dir.trim());
+    state
+        .update_config_and_apply(
+            move |config| {
+                config.general.incomplete_dir = incomplete_dir;
+                config.general.complete_dir = complete_dir;
+                config.servers = vec![server];
+                Ok::<_, ApiError>(())
+            },
+            |live, ()| live.apply_servers(),
+        )
+        .await?;
 
     let username = req.username.trim().to_string();
     let password = req.password;
@@ -6227,13 +6282,7 @@ pub async fn h_setup_first_run(
         .await
         .unwrap_or_else(|| Err(std::io::Error::other("credential setup task failed")));
     match created {
-        Ok(()) => {
-            state
-                .queue_manager
-                .update_servers(state.config().servers.clone());
-            let tokens = state.token_store.create_tokens();
-            Ok(Json(tokens))
-        }
+        Ok(()) => Ok(state.token_store.create_tokens()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(ApiError::from((
             StatusCode::FORBIDDEN,
             "first-run setup is not available",
@@ -6478,16 +6527,18 @@ pub async fn h_dav_config_set(
     if secrets_change {
         ensure_step_up(&state, &headers, Some(&parts.extensions), method).await?;
     }
-    state.update_config_with(|config| {
+    let fields = fields.clone();
+    state
+        .update_config_with(move |config| {
         // Clients that predate the setting leave it as it was.
         if !fields.contains_key("playback_reserve_pct") {
             dav.playback_reserve_pct = config.dav.playback_reserve_pct;
         }
-        dav.password = resolve_secret(fields, "password", config.dav.password.clone());
-        dav.api_key = resolve_secret(fields, "api_key", config.dav.api_key.clone());
+        dav.password = resolve_secret(&fields, "password", config.dav.password.clone());
+        dav.api_key = resolve_secret(&fields, "api_key", config.dav.api_key.clone());
         config.dav = dav;
         Ok::<_, ApiError>(())
-    })?;
+    }).await?;
     Ok(Json(serde_json::json!({ "status": true })))
 }
 

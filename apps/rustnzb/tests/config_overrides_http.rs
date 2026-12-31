@@ -147,10 +147,11 @@ async fn effective_reports_source_lock_etag_and_redacts_secrets() {
     // same way a saved config would, without going through an HTTP write
     // that might redact it first.
     app.state
-        .update_config_with(|config| {
+        .update_config_with(move |config| {
             config.general.api_key = Some(secret.to_string());
             Ok::<(), nzb_web::error::ApiError>(())
         })
+        .await
         .unwrap();
 
     let client = reqwest::Client::new();

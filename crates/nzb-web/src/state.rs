@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::nzb_core::config::AppConfig;
@@ -11,6 +11,102 @@ use crate::log_buffer::LogBuffer;
 use crate::path_policy::{ConfigPathPolicy, PathPolicyError, PathWarning};
 use crate::queue_manager::QueueManager;
 use crate::step_up::StepUpStore;
+
+/// Writes the file layer to disk. Production uses [`AppConfig::save`]; tests
+/// replace it to stand in for a slow or failing disk.
+type SaveConfig = Arc<dyn Fn(&AppConfig, &Path) -> anyhow::Result<()> + Send + Sync>;
+
+/// The running side of the configuration: what a committed change is applied
+/// to. Passed to the `apply` step of [`AppState::update_config_and_apply`].
+#[derive(Clone)]
+pub struct LiveConfig {
+    config: Arc<ArcSwap<AppConfig>>,
+    queue_manager: Arc<QueueManager>,
+    server_apply: Arc<Mutex<()>>,
+    /// Runs between reading the committed server list and applying it.
+    #[cfg(test)]
+    server_apply_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl LiveConfig {
+    /// The latest committed effective configuration.
+    pub fn config(&self) -> Arc<AppConfig> {
+        self.config.load_full()
+    }
+
+    pub fn queue_manager(&self) -> &Arc<QueueManager> {
+        &self.queue_manager
+    }
+
+    /// Point downloads at the latest committed server list.
+    ///
+    /// The list is read and applied under one lock, so a caller holding an
+    /// older list cannot apply it after a newer one. Every server change goes
+    /// through here.
+    pub fn apply_servers(&self) {
+        let _apply = self.server_apply.lock();
+        let servers = self.config().servers.clone();
+        #[cfg(test)]
+        if let Some(hook) = &self.server_apply_hook {
+            hook();
+        }
+        self.queue_manager.update_servers(servers);
+    }
+}
+
+/// Everything one config update needs, owned, so the update can outlive the
+/// request that started it.
+struct ConfigCommitter {
+    file: Arc<ArcSwap<AppConfig>>,
+    overrides: OverrideSet,
+    path_policy: ConfigPathPolicy,
+    config_path: PathBuf,
+    save: SaveConfig,
+    rss_monitor_wake: Arc<tokio::sync::Notify>,
+    live: LiveConfig,
+}
+
+impl ConfigCommitter {
+    /// Edit a copy of the file layer, save it, publish it and apply it. The
+    /// caller holds the config write lock. Nothing is published or applied if
+    /// the edit, the path policy or the save fails.
+    fn run<R, E, T>(
+        &self,
+        edit: impl FnOnce(&mut AppConfig) -> Result<R, E>,
+        apply: impl FnOnce(&LiveConfig, R) -> T,
+    ) -> Result<T, E>
+    where
+        E: From<anyhow::Error> + From<PathPolicyError>,
+    {
+        let current = self.file.load_full();
+        let mut next = (*current).clone();
+        let result = edit(&mut next)?;
+        // Overridden keys keep their file value: a save never persists an
+        // override, whichever handler built `next`.
+        self.overrides.keep_file_values(&mut next, &current);
+        self.path_policy.validate_update(&current, &next)?;
+        (self.save)(&next, &self.config_path)?;
+
+        let effective = Arc::new(self.overrides.overlay(&next));
+        self.file.store(Arc::new(next));
+        self.live.config.store(effective);
+        self.rss_monitor_wake.notify_one();
+        Ok(apply(&self.live, result))
+    }
+}
+
+/// Wait for a config update task, passing its panic on to the caller.
+async fn join_update<T, E: From<anyhow::Error>>(
+    task: tokio::task::JoinHandle<Result<T, E>>,
+) -> Result<T, E> {
+    match task.await {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => Err(E::from(
+            anyhow::Error::new(error).context("the settings update was interrupted"),
+        )),
+    }
+}
 
 /// Shared application state, accessible from all HTTP handlers.
 ///
@@ -34,10 +130,18 @@ pub struct AppState {
     /// When the application state was created at startup; the basis for the
     /// SABnzbd-compatible `uptime`.
     pub started_at: std::time::Instant,
-    /// The file layer. Holding this lock serialises config writers, so a
-    /// read-modify-write cycle (including persisting the TOML) cannot
-    /// interleave with another one.
-    file: Mutex<AppConfig>,
+    /// The file layer as last saved. Reading it never waits for a save.
+    file: Arc<ArcSwap<AppConfig>>,
+    /// Serialises config writers: held from reading the file layer until the
+    /// change is saved, published and applied. Waiting for it does not block
+    /// an async worker, so one save stuck on a hung disk holds one blocking
+    /// thread however many others are queued behind it.
+    config_write: Arc<tokio::sync::Mutex<()>>,
+    save_config: SaveConfig,
+    /// See [`LiveConfig::apply_servers`].
+    server_apply: Arc<Mutex<()>>,
+    #[cfg(test)]
+    server_apply_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Overrides from CLI, environment and desktop, applied over `file`.
     overrides: OverrideSet,
     config_managed: bool,
@@ -80,7 +184,12 @@ impl AppState {
             ))),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             started_at: std::time::Instant::now(),
-            file: Mutex::new(file),
+            file: Arc::new(ArcSwap::from_pointee(file)),
+            config_write: Arc::new(tokio::sync::Mutex::new(())),
+            save_config: Arc::new(|config: &AppConfig, path: &Path| config.save(path)),
+            server_apply: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            server_apply_hook: None,
             overrides: OverrideSet::default(),
             config_managed: false,
             rss_monitor_wake: Arc::new(tokio::sync::Notify::new()),
@@ -96,7 +205,7 @@ impl AppState {
         let effective = Arc::new(overrides.overlay(&file));
         self.startup_config = effective.clone();
         self.config.store(effective.clone());
-        self.file = Mutex::new(file);
+        self.file = Arc::new(ArcSwap::from_pointee(file));
         self.overrides = overrides;
         for warning in self.path_policy.warnings(&effective) {
             tracing::warn!(field = %warning.field, path = %warning.path, error = %warning.message, "configured path is outside the allowed roots");
@@ -117,9 +226,10 @@ impl AppState {
         self.config.load_full()
     }
 
-    /// The file layer, without CLI or environment overrides.
+    /// The file layer, without CLI or environment overrides. Never waits for
+    /// a save in progress; it returns the last committed one.
     pub fn file_config(&self) -> AppConfig {
-        self.file.lock().clone()
+        (**self.file.load()).clone()
     }
 
     /// Overrides from CLI, environment and desktop.
@@ -163,51 +273,95 @@ impl AppState {
         self.startup_config.clone()
     }
 
+    fn live(&self) -> LiveConfig {
+        LiveConfig {
+            config: self.config.clone(),
+            queue_manager: self.queue_manager.clone(),
+            server_apply: self.server_apply.clone(),
+            #[cfg(test)]
+            server_apply_hook: self.server_apply_hook.clone(),
+        }
+    }
+
+    /// Point downloads at the latest committed server list. See
+    /// [`LiveConfig::apply_servers`].
+    pub fn apply_committed_servers(&self) {
+        self.live().apply_servers();
+    }
+
     /// Replace the whole config in memory and on disk.
     ///
     /// This is a blind write: anything another writer changed since `config`
     /// was read is lost. Handlers that modify part of the config must use
     /// [`AppState::update_config_with`] instead.
-    pub fn update_config(&self, mut config: AppConfig) -> anyhow::Result<()> {
-        let mut file = self.file.lock();
-        self.overrides.keep_file_values(&mut config, &file);
-        self.path_policy.validate_update(&file, &config)?;
-        self.commit_config(&mut file, config)
+    pub async fn update_config(&self, config: AppConfig) -> anyhow::Result<()> {
+        self.update_config_with(move |current| {
+            *current = config;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
     }
 
     /// Atomically read, modify and persist the config.
     ///
-    /// `f` runs on a copy of the latest config while holding the config write
-    /// lock, which stays held until the TOML is saved and the new config is
-    /// published, so concurrent updates cannot overwrite each other. If `f`
-    /// returns an error nothing is written.
-    pub fn update_config_with<R, E>(
+    /// For a change that only needs saving. One that also has to reach the
+    /// running queue manager uses [`AppState::update_config_and_apply`].
+    pub async fn update_config_with<R, E>(
         &self,
-        f: impl FnOnce(&mut AppConfig) -> Result<R, E>,
+        edit: impl FnOnce(&mut AppConfig) -> Result<R, E> + Send + 'static,
     ) -> Result<R, E>
     where
-        E: From<anyhow::Error> + From<PathPolicyError>,
+        R: Send + 'static,
+        E: From<anyhow::Error> + From<PathPolicyError> + Send + 'static,
     {
-        let mut file = self.file.lock();
-        let mut next = file.clone();
-        let result = f(&mut next)?;
-        self.overrides.keep_file_values(&mut next, &file);
-        self.path_policy.validate_update(&file, &next)?;
-        self.commit_config(&mut file, next)?;
-        Ok(result)
+        self.update_config_and_apply(edit, |_, result| result).await
     }
 
-    /// Save `next` as the file layer, then publish it with the overrides
-    /// applied. Nothing changes if the save fails.
-    fn commit_config(&self, file: &mut AppConfig, mut next: AppConfig) -> anyhow::Result<()> {
-        // Overridden keys keep their file value: a save never persists an
-        // override, whichever handler built `next`.
-        self.overrides.keep_file_values(&mut next, file);
-        next.save(&self.config_path)?;
-        self.config.store(Arc::new(self.overrides.overlay(&next)));
-        *file = next;
-        self.rss_monitor_wake.notify_one();
-        Ok(())
+    /// Atomically read, modify, persist and apply the config.
+    ///
+    /// `edit` runs on a copy of the latest file layer while the config write
+    /// lock is held. The lock stays held until the TOML is saved, the new
+    /// config is published and `apply` has pushed it to the running process,
+    /// so concurrent updates can neither overwrite each other nor apply out of
+    /// order. If `edit` or the save fails, nothing is published and `apply`
+    /// does not run.
+    ///
+    /// All of it runs on a blocking thread, in a task of its own: dropping
+    /// this future (the client disconnected) does not stop the update between
+    /// the save and `apply`. Neither closure may start another config update
+    /// and wait for it, because that would wait for the lock they hold.
+    pub async fn update_config_and_apply<R, E, T>(
+        &self,
+        edit: impl FnOnce(&mut AppConfig) -> Result<R, E> + Send + 'static,
+        apply: impl FnOnce(&LiveConfig, R) -> T + Send + 'static,
+    ) -> Result<T, E>
+    where
+        R: 'static,
+        T: Send + 'static,
+        E: From<anyhow::Error> + From<PathPolicyError> + Send + 'static,
+    {
+        let committer = ConfigCommitter {
+            file: self.file.clone(),
+            overrides: self.overrides.clone(),
+            path_policy: self.path_policy.clone(),
+            config_path: self.config_path.clone(),
+            save: self.save_config.clone(),
+            rss_monitor_wake: self.rss_monitor_wake.clone(),
+            live: self.live(),
+        };
+        let config_write = self.config_write.clone();
+        join_update(tokio::spawn(async move {
+            // Taken before the blocking thread is, and moved into it: a
+            // waiting writer costs no thread, and the lock is only released
+            // when the write has really ended.
+            let guard = config_write.lock_owned().await;
+            join_update(tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                committer.run(edit, apply)
+            }))
+            .await
+        }))
+        .await
     }
 }
 
@@ -307,12 +461,11 @@ mod tests {
             }
             let state = state_with(tempdir.path(), &file, overrides.clone());
 
-            state
-                .update_config_with(|config| -> anyhow::Result<()> {
-                    config.general.speed_limit_bps = speed;
-                    Ok(())
-                })
-                .unwrap();
+            rt.block_on(state.update_config_with(move |config| -> anyhow::Result<()> {
+                config.general.speed_limit_bps = speed;
+                Ok(())
+            }))
+            .unwrap();
 
             let on_disk = AppConfig::load(&tempdir.path().join("config.toml")).unwrap();
             prop_assert_eq!(on_disk.general.speed_limit_bps, speed);
@@ -346,12 +499,11 @@ mod tests {
         );
         let state = state_with(tempdir.path(), &file, overrides);
 
-        state
-            .update_config_with(|config| -> anyhow::Result<()> {
-                config.general.speed_limit_bps = 4096;
-                Ok(())
-            })
-            .unwrap();
+        rt.block_on(state.update_config_with(|config| -> anyhow::Result<()> {
+            config.general.speed_limit_bps = 4096;
+            Ok(())
+        }))
+        .unwrap();
 
         let text = std::fs::read_to_string(tempdir.path().join("config.toml")).unwrap();
         assert!(text.contains("data_dir = \"/srv/rustnzb-file\""), "{text}");
@@ -383,13 +535,191 @@ mod tests {
         assert!(state.config().dav.enabled, "env should force DAV on");
         assert_eq!(std::fs::read(&config_path).unwrap(), before);
 
-        state
-            .update_config_with(|config| -> anyhow::Result<()> {
-                config.general.speed_limit_bps = 1;
-                Ok(())
-            })
-            .unwrap();
+        rt.block_on(state.update_config_with(|config| -> anyhow::Result<()> {
+            config.general.speed_limit_bps = 1;
+            Ok(())
+        }))
+        .unwrap();
         let on_disk = AppConfig::load(&config_path).unwrap();
         assert!(!on_disk.dav.enabled, "forced DAV leaked into the file");
+    }
+
+    const LONG: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn server(id: &str) -> crate::nzb_core::config::ServerConfig {
+        let mut server =
+            crate::nzb_core::config::ServerConfig::new(id, format!("{id}.example.com"));
+        server.enabled = true;
+        server
+    }
+
+    /// Add a server the way the API does.
+    async fn add_server(state: Arc<AppState>, id: &'static str) -> anyhow::Result<()> {
+        state
+            .update_config_and_apply(
+                move |config| {
+                    config.servers.push(server(id));
+                    Ok::<_, anyhow::Error>(())
+                },
+                |live, ()| live.apply_servers(),
+            )
+            .await
+    }
+
+    fn ids(servers: &[crate::nzb_core::config::ServerConfig]) -> Vec<String> {
+        servers.iter().map(|server| server.id.clone()).collect()
+    }
+
+    /// Saved file, memory, configured list and dispatcher list all hold
+    /// exactly `expected`.
+    fn assert_servers_everywhere(state: &AppState, expected: &[&str]) {
+        let on_disk = AppConfig::load(&state.config_path).unwrap();
+        assert_eq!(ids(&on_disk.servers), expected, "disk");
+        assert_eq!(ids(&state.file_config().servers), expected, "file layer");
+        assert_eq!(ids(&state.config().servers), expected, "effective config");
+        let manager = &state.queue_manager;
+        assert_eq!(ids(&manager.get_servers()), expected, "configured list");
+        assert_eq!(ids(&manager.live_servers()), expected, "live list");
+    }
+
+    /// A save that stops on every call until the test releases it.
+    struct StuckDisk {
+        entered: tokio::sync::mpsc::UnboundedReceiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    fn stick_disk(state: &mut AppState) -> StuckDisk {
+        let (entered_tx, entered) = tokio::sync::mpsc::unbounded_channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        state.save_config = Arc::new(move |config: &AppConfig, path: &Path| {
+            let _ = entered_tx.send(());
+            release_rx.lock().recv_timeout(LONG)?;
+            config.save(path)
+        });
+        StuckDisk { entered, release }
+    }
+
+    /// Issue #441: a request that has read the committed list but not yet
+    /// applied it must not overwrite the list of a request that commits and
+    /// applies meanwhile.
+    #[tokio::test]
+    async fn an_older_server_list_is_never_applied_over_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_with(dir.path(), &AppConfig::default(), OverrideSet::default());
+        // Pause the first apply only, between its read and its apply.
+        let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let first = Mutex::new(Some(release_rx));
+        state.server_apply_hook = Some(Arc::new(move || {
+            let paused = first.lock().take();
+            if let Some(release) = paused {
+                let _ = entered_tx.send(());
+                release.recv_timeout(LONG).unwrap();
+            }
+        }));
+        let state = Arc::new(state);
+
+        let a = tokio::spawn(add_server(state.clone(), "a"));
+        entered.recv().await.unwrap();
+        let mut b = tokio::spawn(add_server(state.clone(), "b"));
+        // An unserialised B would finish here, and A would then undo it.
+        let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut b).await;
+        assert!(early.is_err(), "B must wait until A has applied its list");
+
+        release.send(()).unwrap();
+        a.await.unwrap().unwrap();
+        b.await.unwrap().unwrap();
+        assert_servers_everywhere(&state, &["a", "b"]);
+    }
+
+    /// Issue #440: with one async worker and a hung disk, reads and unrelated
+    /// requests are answered, and a second save waits without a thread.
+    #[tokio::test]
+    async fn a_hung_save_does_not_block_reads_or_other_requests() {
+        use axum::response::IntoResponse;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_with(dir.path(), &AppConfig::default(), OverrideSet::default());
+        let mut disk = stick_disk(&mut state);
+        let state = Arc::new(state);
+
+        let first = tokio::spawn(add_server(state.clone(), "a"));
+        disk.entered.recv().await.unwrap();
+        let second = tokio::spawn(add_server(state.clone(), "b"));
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(state.file_config().servers.is_empty());
+        assert!(state.config().servers.is_empty());
+        let response = tokio::time::timeout(
+            LONG,
+            crate::sabnzbd_compat::h_sabnzbd_api_get(
+                axum::extract::State(state.clone()),
+                axum::extract::Query(crate::sabnzbd_compat::SabApiRequest {
+                    mode: Some("version".into()),
+                    ..Default::default()
+                }),
+                axum::http::HeaderMap::new(),
+            ),
+        )
+        .await
+        .expect("an unrelated request is answered during the save")
+        .unwrap_or_else(|error| panic!("{error}"))
+        .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        assert!(!first.is_finished() && !second.is_finished());
+        assert!(
+            disk.entered.try_recv().is_err(),
+            "the second save must wait for the first, not hang beside it"
+        );
+
+        disk.release.send(()).unwrap();
+        disk.release.send(()).unwrap();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        assert_servers_everywhere(&state, &["a", "b"]);
+    }
+
+    /// Issue #440: a client that disconnects during the save leaves disk,
+    /// memory and the live server list in agreement.
+    #[tokio::test]
+    async fn a_request_dropped_during_the_save_still_commits_and_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_with(dir.path(), &AppConfig::default(), OverrideSet::default());
+        let mut disk = stick_disk(&mut state);
+        let state = Arc::new(state);
+
+        let request = tokio::spawn(add_server(state.clone(), "a"));
+        disk.entered.recv().await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        disk.release.send(()).unwrap();
+
+        // The write lock is free again once the abandoned update has ended.
+        let _idle = tokio::time::timeout(LONG, state.config_write.lock())
+            .await
+            .expect("the abandoned update finishes");
+        assert_servers_everywhere(&state, &["a"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_publishes_and_applies_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_with(dir.path(), &AppConfig::default(), OverrideSet::default());
+        state.save_config = Arc::new(|_: &AppConfig, _: &Path| -> anyhow::Result<()> {
+            Err(anyhow::anyhow!("disk is read-only"))
+        });
+        let state = Arc::new(state);
+
+        let error = add_server(state.clone(), "a").await.unwrap_err();
+        assert!(error.to_string().contains("disk is read-only"), "{error}");
+        assert_servers_everywhere(&state, &[]);
+
+        // The failure released the write lock.
+        let again = tokio::time::timeout(LONG, add_server(state.clone(), "b")).await;
+        assert!(again.expect("a later update is not stuck").is_err());
     }
 }

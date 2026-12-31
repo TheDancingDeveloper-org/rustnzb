@@ -2287,6 +2287,14 @@ pub struct QueueManager {
     /// The configured server list, before the schedule's overlay. Held so the
     /// overlay can be recomputed whenever either side changes.
     configured_servers: Mutex<Vec<ServerConfig>>,
+    /// Held from changing either input of the live server list (the configured
+    /// list or the schedule's exclusions) until the dispatcher has the result,
+    /// so an older list can never be pushed after a newer one. Taken before
+    /// those two locks, and never held while resuming jobs.
+    server_apply: Mutex<()>,
+    /// Runs between computing the live server list and pushing it.
+    #[cfg(test)]
+    server_push_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The user's configured speed limit, which the schedule's cap overlays.
     /// Zero means unlimited.
     configured_speed_limit_bps: AtomicU64,
@@ -2495,6 +2503,9 @@ impl QueueManager {
             pause_holds: Mutex::new(PauseHolds::default()),
             schedule_disabled_servers: Mutex::new(Vec::new()),
             configured_servers: Mutex::new(configured_servers),
+            server_apply: Mutex::new(()),
+            #[cfg(test)]
+            server_push_hook: Mutex::new(None),
             configured_speed_limit_bps: AtomicU64::new(speed_limit_bps),
             scheduled_speed_cap: Mutex::new(None),
             speed: SpeedTracker::new(),
@@ -6574,10 +6585,14 @@ impl QueueManager {
         }
 
         // Server exclusions.
-        if *self.schedule_disabled_servers.lock() != decision.disabled_servers {
-            *self.schedule_disabled_servers.lock() = decision.disabled_servers.clone();
-            self.apply_server_overlay();
-        }
+        self.change_servers(|| {
+            let mut disabled = self.schedule_disabled_servers.lock();
+            let changed = *disabled != decision.disabled_servers;
+            if changed {
+                *disabled = decision.disabled_servers.clone();
+            }
+            changed
+        });
     }
 
     /// Whether the schedule is the reason the queue is paused right now.
@@ -6638,13 +6653,34 @@ impl QueueManager {
     /// automatically resumed.
     pub fn update_servers(self: &Arc<Self>, servers: Vec<ServerConfig>) {
         info!(total = servers.len(), "Updating server list");
-        *self.configured_servers.lock() = servers;
-        self.apply_server_overlay();
+        self.change_servers(|| {
+            *self.configured_servers.lock() = servers;
+            true
+        });
+    }
+
+    /// Change an input of the live server list and push the result to the
+    /// dispatcher as one step. `change` returns whether anything changed.
+    fn change_servers(self: &Arc<Self>, change: impl FnOnce() -> bool) {
+        let enabled = {
+            let _apply = self.server_apply.lock();
+            if !change() {
+                return;
+            }
+            self.push_server_overlay()
+        };
+
+        // Auto-resume jobs paused by server errors now that servers are back.
+        // This takes the pause and job locks, so the apply lock is released.
+        if enabled > 0 {
+            self.resume_server_paused_jobs();
+        }
     }
 
     /// Push the configured list, with the schedule's exclusions disabled, to
-    /// the dispatcher.
-    fn apply_server_overlay(self: &Arc<Self>) {
+    /// the dispatcher. The caller holds [`Self::server_apply`]. Returns the
+    /// number of enabled servers.
+    fn push_server_overlay(&self) -> usize {
         let disabled = self.schedule_disabled_servers.lock().clone();
         let effective: Vec<ServerConfig> = {
             let configured = self.configured_servers.lock();
@@ -6662,12 +6698,15 @@ impl QueueManager {
         let enabled = effective.iter().filter(|s| s.enabled).count();
         info!(total = effective.len(), enabled, "Applying server list");
 
-        self.dispatch.update_servers(effective);
-
-        // Auto-resume jobs paused by server errors now that servers are back.
-        if enabled > 0 {
-            self.resume_server_paused_jobs();
+        #[cfg(test)]
+        {
+            let hook = self.server_push_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
+        self.dispatch.update_servers(effective);
+        enabled
     }
 
     /// Resume jobs that were paused due to server unavailability.
@@ -10499,6 +10538,79 @@ mod global_pause_tests {
         );
         assert!(manager.schedule_disabled_servers().is_empty());
         assert!(manager.live_servers().iter().all(|s| s.enabled));
+    }
+
+    /// A schedule tick that computed its list from the old configuration must
+    /// not push it over a server edit that lands meanwhile.
+    #[tokio::test]
+    async fn schedule_exclusion_racing_a_server_edit_keeps_both_changes() {
+        let (manager, _tempdir) = manager();
+        let server = |id: &str| {
+            let mut config = ServerConfig::new(id, format!("{id}.example.com"));
+            config.enabled = true;
+            config
+        };
+        manager.update_servers(vec![server("primary"), server("backup")]);
+
+        // Pause the first push only: the schedule's.
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let first = Mutex::new(Some((entered_tx, release_rx)));
+        *manager.server_push_hook.lock() = Some(Arc::new(move || {
+            let paused = first.lock().take();
+            if let Some((entered, release)) = paused {
+                entered.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        }));
+
+        let tick = tokio::task::spawn_blocking({
+            let manager = manager.clone();
+            move || {
+                manager.apply_schedule(
+                    &crate::nzb_core::schedule::ScheduleDecision {
+                        disabled_servers: vec!["backup".into()],
+                        ..Default::default()
+                    },
+                    true,
+                );
+            }
+        });
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let (edited_tx, edited) = std::sync::mpsc::channel();
+        let edit = tokio::task::spawn_blocking({
+            let manager = manager.clone();
+            let servers = vec![server("primary"), server("backup"), server("extra")];
+            move || {
+                manager.update_servers(servers);
+                let _ = edited_tx.send(());
+            }
+        });
+        // Give an unserialised edit time to finish first; a serialised one
+        // waits for the tick.
+        assert!(
+            edited.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the edit must wait for the push in progress"
+        );
+        release.send(()).unwrap();
+        tick.await.unwrap();
+        edit.await.unwrap();
+
+        let live: Vec<(String, bool)> = manager
+            .live_servers()
+            .into_iter()
+            .map(|s| (s.id, s.enabled))
+            .collect();
+        assert_eq!(
+            live,
+            [
+                ("primary".to_string(), true),
+                ("backup".to_string(), false),
+                ("extra".to_string(), true),
+            ]
+        );
+        assert_eq!(manager.get_servers().len(), 3);
     }
 
     #[tokio::test]

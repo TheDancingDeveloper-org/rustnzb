@@ -73,6 +73,7 @@ async fn seeded_app() -> TestApp {
             config.otel.endpoint = format!("https://collector:{OTEL_SECRET}@otel.example:4317");
             Ok::<_, anyhow::Error>(())
         })
+        .await
         .unwrap();
     app
 }

@@ -223,6 +223,12 @@ pub async fn h_sabnzbd_api_get(
         .await;
     }
 
+    // A settings change waits for its save on the config writer's own
+    // blocking task.
+    if mode == "set_config" {
+        return Ok(handle_set_config(&state, &req).await);
+    }
+
     // Modes read the database and the job list under their mutexes; run them
     // on a blocking thread so a slow query never stalls an async worker.
     let result = tokio::task::spawn_blocking(move || {
@@ -749,6 +755,9 @@ pub async fn h_sabnzbd_api_post(
         .await;
     }
 
+    if mode == "set_config" {
+        return Ok(handle_set_config(&state, &req).await);
+    }
     let result = tokio::task::spawn_blocking(move || dispatch_mode(&state, &mode, &req))
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("SABnzbd API task failed: {e}")))?;
@@ -987,6 +996,9 @@ async fn dispatch_post(
                 password,
                 ..query_req
             };
+            if req.mode.as_deref() == Some("set_config") {
+                return Ok(handle_set_config(state, &req).await);
+            }
             Ok(dispatch_mode(state, &mode, &req))
         }
     }
@@ -1150,7 +1162,8 @@ async fn add_each_nzb(
     ))
 }
 
-/// Dispatch an API mode to the appropriate handler.
+/// Dispatch an API mode to the appropriate handler. `set_config` is async and
+/// is handled by the callers, see [`handle_set_config`].
 fn dispatch_mode(state: &AppState, mode: &str, req: &SabApiRequest) -> Json<serde_json::Value> {
     match mode {
         "version" => Json(serde_json::json!({
@@ -1162,8 +1175,6 @@ fn dispatch_mode(state: &AppState, mode: &str, req: &SabApiRequest) -> Json<serd
         "history" => handle_history(state, req),
 
         "get_config" => handle_get_config(state),
-
-        "set_config" => handle_set_config(state, req),
 
         "config" => handle_config(state, req),
 
@@ -2437,11 +2448,11 @@ categories.<name>.{name,dir,pp}";
 /// `mode=set_config&section=&keyword=&value=`.
 ///
 /// Only [`SAB_SET_CONFIG_ALLOWLIST`] is writable. Writes go through
-/// `AppState::update_config_with`, the same path as `PATCH /api/config`:
+/// `AppState::update_config_and_apply`, the same path as `PATCH /api/config`:
 /// registry type checks, override locks, and `RUSTNZB_ALLOWED_ROOTS`.
 /// Sensitive keys are refused even when a future mapping would name them,
 /// because the SAB API cannot step up.
-fn handle_set_config(state: &AppState, req: &SabApiRequest) -> Json<serde_json::Value> {
+async fn handle_set_config(state: &AppState, req: &SabApiRequest) -> Json<serde_json::Value> {
     let section = req.section.as_deref().unwrap_or("").trim();
     let keyword = req.keyword.as_deref().unwrap_or("").trim();
     let value = req.value.as_deref().unwrap_or("").trim();
@@ -2449,15 +2460,15 @@ fn handle_set_config(state: &AppState, req: &SabApiRequest) -> Json<serde_json::
         return sab_error("set_config requires section and keyword");
     }
     match section {
-        "misc" => set_config_misc(state, keyword, value),
-        "categories" => set_config_category(state, keyword, value),
+        "misc" => set_config_misc(state, keyword, value).await,
+        "categories" => set_config_category(state, keyword, value).await,
         _ => sab_error(format!(
             "{section}.{keyword} is not writable through set_config; allowlist: {SAB_SET_CONFIG_ALLOWLIST}"
         )),
     }
 }
 
-fn set_config_misc(state: &AppState, keyword: &str, value: &str) -> Json<serde_json::Value> {
+async fn set_config_misc(state: &AppState, keyword: &str, value: &str) -> Json<serde_json::Value> {
     let (key, json_value) = match keyword {
         "bandwidth_max" => {
             let Some(bytes) = parse_sab_units(value).filter(|amount| *amount <= u64::MAX as f64)
@@ -2483,15 +2494,15 @@ fn set_config_misc(state: &AppState, keyword: &str, value: &str) -> Json<serde_j
             ));
         }
     };
-    match apply_registry_setting(state, key, json_value) {
+    match apply_registry_setting(state, key, json_value).await {
         Ok(()) => Json(serde_json::json!({ "status": true })),
         Err(message) => sab_error(message),
     }
 }
 
 /// Write one registry leaf the way `PATCH /api/config` does: kind check,
-/// locked-key refusal, then `update_config_with` (path policy included).
-fn apply_registry_setting(
+/// locked-key refusal, then `update_config_and_apply` (path policy included).
+async fn apply_registry_setting(
     state: &AppState,
     key: &str,
     value: serde_json::Value,
@@ -2510,31 +2521,39 @@ fn apply_registry_setting(
     if let Some(over) = state.overrides().get(key) {
         return Err(format!("{key} is locked by {}", over.source));
     }
+    let key = setting.key;
     state
-        .update_config_with(|config| -> Result<(), anyhow::Error> {
-            let mut document = serde_json::to_value(&*config)?;
-            config_registry::set_leaf(&mut document, key, checked.clone())
-                .map_err(anyhow::Error::msg)?;
-            let next: crate::nzb_core::config::AppConfig = serde_json::from_value(document)?;
-            let problems = next.validate();
-            if let Some(problem) = problems.into_iter().next() {
-                anyhow::bail!(problem);
-            }
-            *config = next;
-            Ok(())
-        })
-        .map_err(|error| error.to_string())?;
-    if key == "general.speed_limit_bps" {
-        state
-            .queue_manager
-            .set_speed_limit(state.config().general.speed_limit_bps);
-    }
-    if key == "general.history_retention" {
-        state
-            .queue_manager
-            .set_history_retention(state.config().general.history_retention);
-    }
-    Ok(())
+        .update_config_and_apply(
+            move |config| -> Result<(), anyhow::Error> {
+                let mut document = serde_json::to_value(&*config)?;
+                config_registry::set_leaf(&mut document, key, checked)
+                    .map_err(anyhow::Error::msg)?;
+                let next: crate::nzb_core::config::AppConfig = serde_json::from_value(document)?;
+                let problems = next.validate();
+                if let Some(problem) = problems.into_iter().next() {
+                    anyhow::bail!(problem);
+                }
+                *config = next;
+                Ok(())
+            },
+            move |live, ()| {
+                let config = live.config();
+                let general = &config.general;
+                match key {
+                    "general.speed_limit_bps" => {
+                        live.queue_manager()
+                            .set_speed_limit(general.speed_limit_bps);
+                    }
+                    "general.history_retention" => {
+                        live.queue_manager()
+                            .set_history_retention(general.history_retention);
+                    }
+                    _ => {}
+                }
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// `section=categories&keyword=<name>.<field>`.
@@ -2543,7 +2562,11 @@ fn apply_registry_setting(
 /// folder and the processing level as later keywords) and renames it when it
 /// already exists. `dir` and `pp` update the existing category; `dir` is
 /// confined by the same allowed-roots check as the native category API.
-fn set_config_category(state: &AppState, keyword: &str, value: &str) -> Json<serde_json::Value> {
+async fn set_config_category(
+    state: &AppState,
+    keyword: &str,
+    value: &str,
+) -> Json<serde_json::Value> {
     let Some((raw_name, field)) = keyword.rsplit_once('.') else {
         return sab_error("categories keyword must be <name>.name, <name>.dir or <name>.pp");
     };
@@ -2553,13 +2576,14 @@ fn set_config_category(state: &AppState, keyword: &str, value: &str) -> Json<ser
         ));
     }
     let current_name = sab_resolve_category(raw_name).to_string();
-    let result = state.update_config_with(|config| -> Result<(), anyhow::Error> {
-        match field {
+    let (field, value) = (field.to_string(), value.to_string());
+    let result = state.update_config_and_apply(move |config| -> Result<(), anyhow::Error> {
+        match field.as_str() {
             "name" => {
                 let new_name = if value == SAB_DEFAULT_CATEGORY_SENTINEL {
                     "Default".to_string()
                 } else {
-                    value.to_string()
+                    value.clone()
                 };
                 if let Some(existing) = config
                     .categories
@@ -2589,7 +2613,7 @@ fn set_config_category(state: &AppState, keyword: &str, value: &str) -> Json<ser
                 category.output_dir = if value.is_empty() {
                     None
                 } else {
-                    Some(std::path::PathBuf::from(value))
+                    Some(std::path::PathBuf::from(&value))
                 };
             }
             "pp" => {
@@ -2612,14 +2636,14 @@ fn set_config_category(state: &AppState, keyword: &str, value: &str) -> Json<ser
             category.validate().map_err(anyhow::Error::msg)?;
         }
         Ok(())
-    });
+    },
+    |live, ()| {
+        live.queue_manager()
+            .set_categories(live.config().categories.clone());
+    },
+    ).await;
     match result {
-        Ok(()) => {
-            state
-                .queue_manager
-                .set_categories(state.config().categories.clone());
-            Json(serde_json::json!({ "status": true }))
-        }
+        Ok(()) => Json(serde_json::json!({ "status": true })),
         Err(error) => sab_error(error.to_string()),
     }
 }
@@ -5913,35 +5937,35 @@ mod tests {
     #[tokio::test]
     async fn set_config_category_round_trips_and_misc_maps_to_the_registry() {
         let test_state = test_state();
-        let created = dispatch_mode(
+        let created = handle_set_config(
             &test_state.state,
-            "set_config",
             &set_config_request("categories", "tv.name", "tv"),
         )
+        .await
         .0;
         assert_eq!(created, serde_json::json!({ "status": true }));
 
-        let directory = dispatch_mode(
+        let directory = handle_set_config(
             &test_state.state,
-            "set_config",
             &set_config_request("categories", "tv.dir", "series"),
         )
+        .await
         .0;
         assert_eq!(directory, serde_json::json!({ "status": true }));
 
-        let processing = dispatch_mode(
+        let processing = handle_set_config(
             &test_state.state,
-            "set_config",
             &set_config_request("categories", "tv.pp", "1"),
         )
+        .await
         .0;
         assert_eq!(processing, serde_json::json!({ "status": true }));
 
-        let renamed = dispatch_mode(
+        let renamed = handle_set_config(
             &test_state.state,
-            "set_config",
             &set_config_request("categories", "tv.name", "series-tv"),
         )
+        .await
         .0;
         assert_eq!(renamed, serde_json::json!({ "status": true }));
 
@@ -5969,11 +5993,11 @@ mod tests {
         assert_eq!(listed["dir"], "series");
         assert_eq!(listed["pp"], "1");
 
-        let speed = dispatch_mode(
+        let speed = handle_set_config(
             &test_state.state,
-            "set_config",
             &set_config_request("misc", "bandwidth_max", "2M"),
         )
+        .await
         .0;
         assert_eq!(speed, serde_json::json!({ "status": true }));
         assert_eq!(
@@ -5985,11 +6009,11 @@ mod tests {
             2 * 1024 * 1024
         );
 
-        let retention = dispatch_mode(
+        let retention = handle_set_config(
             &test_state.state,
-            "set_config",
             &set_config_request("misc", "history_retention", "14"),
         )
+        .await
         .0;
         assert_eq!(retention, serde_json::json!({ "status": true }));
         assert_eq!(
@@ -6005,11 +6029,11 @@ mod tests {
         let test_state = test_state();
         let before = test_state.state.config().general.api_key.clone();
 
-        let refused = dispatch_mode(
+        let refused = handle_set_config(
             &test_state.state,
-            "set_config",
             &set_config_request("misc", "api_key", "stolen"),
         )
+        .await
         .0;
         assert_eq!(refused["status"], serde_json::json!(false));
         assert!(
@@ -6021,11 +6045,11 @@ mod tests {
         );
         assert_eq!(test_state.state.config().general.api_key, before);
 
-        let sensitive_section = dispatch_mode(
+        let sensitive_section = handle_set_config(
             &test_state.state,
-            "set_config",
             &set_config_request("misc", "host", "0.0.0.0"),
         )
+        .await
         .0;
         assert_eq!(sensitive_section["status"], serde_json::json!(false));
 
@@ -6035,7 +6059,8 @@ mod tests {
             &test_state.state,
             "general.api_key",
             serde_json::json!("stolen"),
-        );
+        )
+        .await;
         let sensitive_message = sensitive_direct.expect_err("sensitive key must be refused");
         assert!(
             sensitive_message.contains("sensitive"),
@@ -6055,16 +6080,16 @@ mod tests {
         let locked_holder = make_state();
         let locked_state = locked_holder.state.with_extra_overrides_for_test(extra);
         let locked =
-            super::apply_registry_setting(&locked_state, "dav.enabled", serde_json::json!(true));
+            super::apply_registry_setting(&locked_state, "dav.enabled", serde_json::json!(true)).await;
         let locked_message = locked.expect_err("locked key must be refused");
         assert!(locked_message.contains("locked"), "{locked_message}");
         assert!(!locked_state.config().dav.enabled);
 
-        let created = dispatch_mode(
+        let created = handle_set_config(
             &test_state.state,
-            "set_config",
             &set_config_request("categories", "tv.name", "tv"),
         )
+        .await
         .0;
         assert_eq!(created["status"], serde_json::json!(true));
 
@@ -6074,18 +6099,18 @@ mod tests {
         let rooted_state = rooted.state.with_path_policy_for_test(
             crate::path_policy::ConfigPathPolicy::from_value(Some("/downloads")),
         );
-        let made = dispatch_mode(
+        let made = handle_set_config(
             &rooted_state,
-            "set_config",
             &set_config_request("categories", "tv.name", "tv"),
         )
+        .await
         .0;
         assert_eq!(made["status"], serde_json::json!(true), "{made}");
-        let escaped = dispatch_mode(
+        let escaped = handle_set_config(
             &rooted_state,
-            "set_config",
             &set_config_request("categories", "tv.dir", "/etc/passwd"),
         )
+        .await
         .0;
         assert_eq!(escaped["status"], serde_json::json!(false), "{escaped}");
         assert!(
@@ -6118,11 +6143,11 @@ mod tests {
                 .is_none(),
             "unsafe category dir must not be stored"
         );
-        let traversal = dispatch_mode(
+        let traversal = handle_set_config(
             &test_state.state,
-            "set_config",
             &set_config_request("categories", "tv.dir", "../outside"),
         )
+        .await
         .0;
         assert_eq!(traversal["status"], serde_json::json!(false), "{traversal}");
     }
@@ -6652,7 +6677,7 @@ mod tests {
     #[tokio::test]
     async fn history_delete_removes_retained_incomplete_work_dir() {
         let test_state = test_state();
-        set_keep_history_on_arr_delete(&test_state, false);
+        set_keep_history_on_arr_delete(&test_state, false).await;
         let incomplete = test_state.state.queue_manager.incomplete_dir();
         for (id, del_files) in [("sab-failed-keep", None), ("sab-failed-del", Some("1"))] {
             insert_history_status(&test_state, id, JobStatus::Failed, 10);
@@ -6703,7 +6728,7 @@ mod tests {
     #[tokio::test]
     async fn history_delete_failed_keeps_directory_shared_with_completed_entry() {
         let test_state = test_state();
-        set_keep_history_on_arr_delete(&test_state, false);
+        set_keep_history_on_arr_delete(&test_state, false).await;
         let shared = test_state
             .state
             .config()
@@ -6816,7 +6841,7 @@ mod tests {
             ] {
                 let case = format!("value={value} keep_rows={keep_rows}");
                 let test_state = test_state();
-                set_keep_history_on_arr_delete(&test_state, keep_rows);
+                set_keep_history_on_arr_delete(&test_state, keep_rows).await;
                 let done = insert_history_with_payload(
                     &test_state,
                     "job-done",
@@ -6864,7 +6889,7 @@ mod tests {
             for value in ["all", "failed", "job-failed", "job-failed,job-done"] {
                 let case = format!("value={value} keep_rows={keep_rows}");
                 let test_state = test_state();
-                set_keep_history_on_arr_delete(&test_state, keep_rows);
+                set_keep_history_on_arr_delete(&test_state, keep_rows).await;
                 insert_history_with_payload(
                     &test_state,
                     "job-failed",
@@ -6949,7 +6974,7 @@ mod tests {
             ] {
                 let case = format!("value={value} search={search:?} keep_rows={keep_rows}");
                 let test_state = test_state();
-                set_keep_history_on_arr_delete(&test_state, keep_rows);
+                set_keep_history_on_arr_delete(&test_state, keep_rows).await;
                 let payloads: Vec<_> = jobs
                     .iter()
                     .map(|(id, name, status)| {
@@ -6978,7 +7003,7 @@ mod tests {
     async fn history_delete_by_id_ignores_search() {
         for keep_rows in [true, false] {
             let test_state = test_state();
-            set_keep_history_on_arr_delete(&test_state, keep_rows);
+            set_keep_history_on_arr_delete(&test_state, keep_rows).await;
             let failed = insert_history_with_payload(
                 &test_state,
                 "job-failed",
@@ -7020,7 +7045,7 @@ mod tests {
     async fn history_delete_by_status_removes_only_matching_entries() {
         for (value, kept) in [("failed", "job-done"), ("completed", "job-failed")] {
             let test_state = test_state();
-            set_keep_history_on_arr_delete(&test_state, false);
+            set_keep_history_on_arr_delete(&test_state, false).await;
             insert_history_status(&test_state, "job-done", JobStatus::Completed, 1);
             insert_history_status(&test_state, "job-failed", JobStatus::Failed, 2);
 
@@ -7226,13 +7251,14 @@ mod tests {
         assert_eq!(repeat, serde_json::json!({ "status": [] }));
     }
 
-    fn set_keep_history_on_arr_delete(test_state: &TestState, keep: bool) {
+    async fn set_keep_history_on_arr_delete(test_state: &TestState, keep: bool) {
         test_state
             .state
-            .update_config_with(|config| -> anyhow::Result<()> {
+            .update_config_with(move |config| -> anyhow::Result<()> {
                 config.general.keep_history_on_arr_delete = keep;
                 Ok(())
             })
+            .await
             .expect("update keep_history_on_arr_delete");
     }
 
@@ -7330,7 +7356,7 @@ mod tests {
     #[tokio::test]
     async fn arr_history_delete_with_keep_off_removes_row_and_keeps_completed_files() {
         let test_state = test_state();
-        set_keep_history_on_arr_delete(&test_state, false);
+        set_keep_history_on_arr_delete(&test_state, false).await;
         let output_dir = test_state
             .state
             .config()
