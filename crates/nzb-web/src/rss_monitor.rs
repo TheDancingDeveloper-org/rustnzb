@@ -923,6 +923,7 @@ mod tests {
                 config.rss_feeds.push(feed("late", addr, 600));
                 Ok::<_, anyhow::Error>(())
             })
+            .await
             .expect("add feed");
 
         let fetched_at = requests.recv().await.expect("feed was fetched");
@@ -938,6 +939,7 @@ mod tests {
                 config.rss_feeds[0].poll_interval_secs = 60;
                 Ok::<_, anyhow::Error>(())
             })
+            .await
             .expect("edit feed");
         let refetched_at = requests.recv().await.expect("feed was re-fetched");
         let gap = refetched_at - fetched_at;
@@ -952,6 +954,7 @@ mod tests {
                 config.rss_feeds.clear();
                 Ok::<_, anyhow::Error>(())
             })
+            .await
             .expect("delete feed");
         tokio::time::sleep(std::time::Duration::from_hours(1)).await;
         while let Ok(at) = requests.try_recv() {

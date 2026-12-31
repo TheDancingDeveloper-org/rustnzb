@@ -46,7 +46,7 @@ use nzb_web::fetch_guard::{
 };
 use nzb_web::log_buffer::LogEntry;
 use nzb_web::nzb_archive::extract_nzbs;
-use nzb_web::state::AppState;
+use nzb_web::state::{AppState, LiveConfig};
 use nzb_web::step_up::{self, AuthMethod};
 
 use crate::admissions::{IdempotencyKey, payload_digest};
