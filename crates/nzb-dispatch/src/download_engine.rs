@@ -4486,7 +4486,25 @@ pub(crate) fn build_job_submission(
                     } else {
                         article.tried_servers.clone()
                     },
-                    provider_outcomes: HashMap::new(),
+                    // Servers that already failed this article are skipped by
+                    // pop_workable, so give them a conservative outcome up
+                    // front. Otherwise all_enabled_providers_definitive would
+                    // wait forever for a provider that will never be asked.
+                    provider_outcomes: if article.downloaded {
+                        HashMap::new()
+                    } else {
+                        article
+                            .tried_servers
+                            .iter()
+                            .filter(|server| enabled_server_ids.contains(server))
+                            .map(|server| {
+                                (
+                                    server.clone(),
+                                    crate::article_failure::ArticleFailureKind::DecodeError,
+                                )
+                            })
+                            .collect()
+                    },
                     tries_on_current: 0,
                     outage_tries: 0,
                     confirm_rounds: 0,
@@ -5588,6 +5606,16 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(ctx.articles_failed.load(Ordering::Relaxed), 0);
         assert_eq!(prior, PriorProgress::default());
+        let retried = items
+            .iter()
+            .find(|item| item.message_id == "failed")
+            .expect("the new server retries the article");
+        assert_eq!(retried.tried_servers, vec!["srv1"]);
+        assert_eq!(
+            retried.provider_outcomes.get("srv1"),
+            Some(&crate::article_failure::ArticleFailureKind::DecodeError),
+            "a server skipped from its earlier failure still has an outcome"
+        );
     }
 
     #[test]
