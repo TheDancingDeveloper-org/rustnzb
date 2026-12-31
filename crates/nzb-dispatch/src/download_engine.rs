@@ -5594,8 +5594,8 @@ mod tests {
     fn submission_reports_prior_progress_split_by_content_and_par2() {
         let temp = tempfile::tempdir().unwrap();
         let mut job = test_job("prior-progress", temp.path());
-        let article = |segment_number: u32, bytes: u64, downloaded: bool, tried: &[&str]| {
-            nzb_nntp::Article {
+        let article =
+            |segment_number: u32, bytes: u64, downloaded: bool, tried: &[&str]| nzb_nntp::Article {
                 message_id: format!("prior-{segment_number}-{bytes}"),
                 segment_number,
                 bytes,
@@ -5605,8 +5605,7 @@ mod tests {
                 crc32: None,
                 tried_servers: tried.iter().map(|s| s.to_string()).collect(),
                 tries: tried.len() as u32,
-            }
-        };
+            };
         let file = |id: &str, filename: &str, is_par2: bool, articles: Vec<nzb_nntp::Article>| {
             nzb_core::models::NzbFile {
                 id: id.into(),
