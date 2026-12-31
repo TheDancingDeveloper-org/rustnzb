@@ -697,7 +697,7 @@ async fn run_par2_stage(
                 .first()
                 .map(String::as_str)
                 .unwrap_or("no PAR2 index file found");
-            if config.articles_failed == 0 {
+            if config.content_articles_failed == 0 {
                 stages.push(StageResult {
                     name: "Verify".to_string(),
                     status: StageStatus::Skipped,
@@ -725,7 +725,7 @@ async fn run_par2_stage(
                 }
                 stages.push(repair_result);
             }
-        } else if config.articles_failed == 0 && !config.verify_required {
+        } else if config.content_articles_failed == 0 && !config.verify_required {
             // Files are known-good from CRC checks during yEnc decode, so the
             // expensive MD5 verification pass is skipped.
             //
@@ -2070,14 +2070,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_pipeline_ignores_an_optional_metadata_article_failure() {
+        let dir = make_test_dir(&["movie.mkv"]);
+        let config = PostProcConfig {
+            cleanup_after_extract: false,
+            articles_failed: 1,
+            content_articles_failed: 0,
+            ..Default::default()
+        };
+        let result = run_pipeline(dir.path(), &config).await;
+        assert!(result.success);
+        let verify_stage = result.stages.iter().find(|s| s.name == "Verify").unwrap();
+        assert_eq!(verify_stage.status, StageStatus::Skipped);
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_skips_broken_par2_for_an_optional_metadata_failure() {
+        let dir = make_test_dir(&["movie.par2", "movie.vol00+01.par2", "movie.mkv"]);
+        let config = PostProcConfig {
+            cleanup_after_extract: false,
+            articles_failed: 1,
+            content_articles_failed: 0,
+            ..Default::default()
+        };
+        let result = run_pipeline(dir.path(), &config).await;
+        assert!(result.success);
+        assert!(result.stages.iter().all(|stage| stage.name != "Repair"));
+    }
+
+    #[tokio::test]
     async fn test_pipeline_runs_verify_then_repair_when_failures() {
-        // With par2 files and articles_failed > 0, native verify should run first.
+        // With par2 files and content failures, native verify should run first.
         // Since these are dummy empty par2 files, native parse will fail and
         // the pipeline should fall back to par2cmdline for repair.
         let dir = make_test_dir(&["movie.par2", "movie.vol00+01.par2", "movie.mkv"]);
         let config = PostProcConfig {
             cleanup_after_extract: false,
             articles_failed: 3,
+            content_articles_failed: 3,
             ..Default::default()
         };
         let result = run_pipeline(dir.path(), &config).await;
