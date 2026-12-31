@@ -60,6 +60,11 @@ pub fn filter_is_debug(directive: &str) -> bool {
         })
 }
 
+/// Whether [`set_log_filter`] would accept this directive in this process.
+pub fn can_set_log_filter(directive: &str) -> bool {
+    LOG_FILTER.get().is_some() && EnvFilter::try_new(directive).is_ok()
+}
+
 /// Replace the live log filter. Returns false when no filter was installed or
 /// the directive does not parse.
 pub fn set_log_filter(directive: &str) -> bool {

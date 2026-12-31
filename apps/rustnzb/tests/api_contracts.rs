@@ -761,11 +761,11 @@ async fn setup_access(app: &ContractApp, client: &reqwest::Client) -> String {
         .to_string()
 }
 
-fn set_fetch_policy(app: &ContractApp, allow_private: bool, allowed_hosts: &[&str]) {
+async fn set_fetch_policy(app: &ContractApp, allow_private: bool, allowed_hosts: &[&str]) {
     let mut config = (*app.state.config()).clone();
     config.general.fetch_allow_private = allow_private;
     config.general.fetch_allowed_hosts = allowed_hosts.iter().map(|h| h.to_string()).collect();
-    app.state.update_config(config).unwrap();
+    app.state.update_config(config).await.unwrap();
 }
 
 /// Serve one HTTP response with `body` on a loopback port and return its URL.
@@ -805,7 +805,7 @@ async fn add_url_reaches_lan_indexer_only_when_allowed() {
     assert!(!refused.status().is_success());
     assert!(refused.text().await.unwrap().contains("private/reserved"));
 
-    set_fetch_policy(&app, false, &["127.0.0.0/8"]);
+    set_fetch_policy(&app, false, &["127.0.0.0/8"]).await;
     let url = serve_once(support::sample_nzb_bytes()).await;
     let added = client
         .post(format!("{}/api/queue/add-url", app.base_url))
@@ -840,7 +840,7 @@ async fn rss_feed_url_is_validated_when_saved() {
     assert!(rejected.text().await.unwrap().contains("Feed URL rejected"));
     assert!(app.state.config().rss_feeds.is_empty());
 
-    set_fetch_policy(&app, true, &[]);
+    set_fetch_policy(&app, true, &[]).await;
     assert_eq!(
         client
             .post(format!("{}/api/config/rss-feeds", app.base_url))
@@ -1034,7 +1034,7 @@ async fn upstream_error_statuses_are_502() {
     let app = start_app(false).await;
     let client = reqwest::Client::new();
     let access = setup_access(&app, &client).await;
-    set_fetch_policy(&app, false, &["127.0.0.0/8"]);
+    set_fetch_policy(&app, false, &["127.0.0.0/8"]).await;
 
     let base = serve_status_once("500 Internal Server Error").await;
     let (status, body) = call(

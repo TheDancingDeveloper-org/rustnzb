@@ -160,7 +160,11 @@ pub struct ServerAttemptStats {
 
 /// Dynamic-dispatch wrapper around `Arc<WorkerPool>` — the one concrete
 /// [`DispatchEngine`] impl today. Extract this into `nzb-dispatch` in Phase B.
-pub struct DispatchHandle(Arc<WorkerPool>);
+///
+/// The mutex serialises [`DispatchEngine::update_servers`]: the connection
+/// limits and the server list are separate locks, and two overlapping updates
+/// must not leave the limits of one with the list of the other.
+pub struct DispatchHandle(Arc<WorkerPool>, Mutex<()>);
 
 impl DispatchHandle {
     pub fn new(
@@ -188,12 +192,10 @@ impl DispatchHandle {
         for server in servers.lock().iter() {
             tracker.set_limit(&server.id, &server.name, server.connections as usize);
         }
-        Self(WorkerPool::new(
-            servers,
-            bandwidth,
-            tracker,
-            article_timeout_secs,
-        ))
+        Self(
+            WorkerPool::new(servers, bandwidth, tracker, article_timeout_secs),
+            Mutex::new(()),
+        )
     }
 }
 
@@ -249,6 +251,7 @@ impl DispatchEngine for DispatchHandle {
     }
 
     fn update_servers(&self, servers: Vec<ServerConfig>) {
+        let _update = self.1.lock();
         let new_ids: std::collections::HashSet<_> =
             servers.iter().map(|server| server.id.clone()).collect();
         for (old_id, _, _) in self.0.conn_tracker().snapshot() {
