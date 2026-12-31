@@ -2577,71 +2577,78 @@ async fn set_config_category(
     }
     let current_name = sab_resolve_category(raw_name).to_string();
     let (field, value) = (field.to_string(), value.to_string());
-    let result = state.update_config_and_apply(move |config| -> Result<(), anyhow::Error> {
-        match field.as_str() {
-            "name" => {
-                let new_name = if value == SAB_DEFAULT_CATEGORY_SENTINEL {
-                    "Default".to_string()
-                } else {
-                    value.clone()
-                };
-                if let Some(existing) = config
-                    .categories
-                    .iter_mut()
-                    .find(|category| category.name.eq_ignore_ascii_case(&current_name))
-                {
-                    existing.name = new_name;
-                } else if !config
-                    .categories
-                    .iter()
-                    .any(|category| category.name.eq_ignore_ascii_case(&new_name))
-                {
-                    config
-                        .categories
-                        .push(crate::nzb_core::config::CategoryConfig {
-                            name: new_name,
-                            ..crate::nzb_core::config::CategoryConfig::default()
-                        });
+    let result = state
+        .update_config_and_apply(
+            move |config| -> Result<(), anyhow::Error> {
+                match field.as_str() {
+                    "name" => {
+                        let new_name = if value == SAB_DEFAULT_CATEGORY_SENTINEL {
+                            "Default".to_string()
+                        } else {
+                            value.clone()
+                        };
+                        if let Some(existing) = config
+                            .categories
+                            .iter_mut()
+                            .find(|category| category.name.eq_ignore_ascii_case(&current_name))
+                        {
+                            existing.name = new_name;
+                        } else if !config
+                            .categories
+                            .iter()
+                            .any(|category| category.name.eq_ignore_ascii_case(&new_name))
+                        {
+                            config
+                                .categories
+                                .push(crate::nzb_core::config::CategoryConfig {
+                                    name: new_name,
+                                    ..crate::nzb_core::config::CategoryConfig::default()
+                                });
+                        }
+                    }
+                    "dir" => {
+                        let category = config
+                            .categories
+                            .iter_mut()
+                            .find(|category| category.name.eq_ignore_ascii_case(&current_name))
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("category '{current_name}' not found")
+                            })?;
+                        category.output_dir = if value.is_empty() {
+                            None
+                        } else {
+                            Some(std::path::PathBuf::from(&value))
+                        };
+                    }
+                    "pp" => {
+                        let level: u8 = value.parse().map_err(|_| {
+                            anyhow::anyhow!("Invalid post-processing level: {value}")
+                        })?;
+                        if level > 3 {
+                            anyhow::bail!("Invalid post-processing level: {value}");
+                        }
+                        let category = config
+                            .categories
+                            .iter_mut()
+                            .find(|category| category.name.eq_ignore_ascii_case(&current_name))
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("category '{current_name}' not found")
+                            })?;
+                        category.post_processing = level;
+                    }
+                    _ => unreachable!(),
                 }
-            }
-            "dir" => {
-                let category = config
-                    .categories
-                    .iter_mut()
-                    .find(|category| category.name.eq_ignore_ascii_case(&current_name))
-                    .ok_or_else(|| anyhow::anyhow!("category '{current_name}' not found"))?;
-                category.output_dir = if value.is_empty() {
-                    None
-                } else {
-                    Some(std::path::PathBuf::from(&value))
-                };
-            }
-            "pp" => {
-                let level: u8 = value
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("Invalid post-processing level: {value}"))?;
-                if level > 3 {
-                    anyhow::bail!("Invalid post-processing level: {value}");
+                for category in &config.categories {
+                    category.validate().map_err(anyhow::Error::msg)?;
                 }
-                let category = config
-                    .categories
-                    .iter_mut()
-                    .find(|category| category.name.eq_ignore_ascii_case(&current_name))
-                    .ok_or_else(|| anyhow::anyhow!("category '{current_name}' not found"))?;
-                category.post_processing = level;
-            }
-            _ => unreachable!(),
-        }
-        for category in &config.categories {
-            category.validate().map_err(anyhow::Error::msg)?;
-        }
-        Ok(())
-    },
-    |live, ()| {
-        live.queue_manager()
-            .set_categories(live.config().categories.clone());
-    },
-    ).await;
+                Ok(())
+            },
+            |live, ()| {
+                live.queue_manager()
+                    .set_categories(live.config().categories.clone());
+            },
+        )
+        .await;
     match result {
         Ok(()) => Json(serde_json::json!({ "status": true })),
         Err(error) => sab_error(error.to_string()),
@@ -6080,7 +6087,8 @@ mod tests {
         let locked_holder = make_state();
         let locked_state = locked_holder.state.with_extra_overrides_for_test(extra);
         let locked =
-            super::apply_registry_setting(&locked_state, "dav.enabled", serde_json::json!(true)).await;
+            super::apply_registry_setting(&locked_state, "dav.enabled", serde_json::json!(true))
+                .await;
         let locked_message = locked.expect_err("locked key must be refused");
         assert!(locked_message.contains("locked"), "{locked_message}");
         assert!(!locked_state.config().dav.enabled);
