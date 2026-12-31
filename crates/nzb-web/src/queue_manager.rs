@@ -1307,6 +1307,9 @@ struct HopelessTracker {
     unassociated_missing_bytes: u64,
     content_file_sets: HashMap<String, Option<String>>,
     pending_file_classifications: std::collections::HashSet<String>,
+    /// Content-adjacent files (NFO, artwork, checksums) whose missing
+    /// articles cannot make the media payload unusable.
+    optional_file_ids: HashSet<String>,
     /// Content bytes confirmed missing (failed articles in non-par2 files).
     content_bytes_missing: u64,
     /// Articles checked so far (downloaded + failed, not par2).
@@ -1362,6 +1365,7 @@ impl HopelessTracker {
         let mut content_bytes_by_set: HashMap<String, u64> = HashMap::new();
         let mut content_file_sets = HashMap::new();
         let mut pending_file_classifications = std::collections::HashSet::new();
+        let mut optional_file_ids = HashSet::new();
         let mut has_par2_set = false;
         let mut recovery_blocks_known = true;
 
@@ -1398,6 +1402,8 @@ impl HopelessTracker {
                     file.id.clone(),
                     file.par2_setname.as_deref().map(str::to_ascii_lowercase),
                 );
+            } else if nzb_dispatch::is_optional_metadata_file(&file.filename) {
+                optional_file_ids.insert(file.id.clone());
             } else {
                 content_bytes += file.bytes;
                 content_articles_total += file.articles.len();
@@ -1443,6 +1449,7 @@ impl HopelessTracker {
             unassociated_missing_bytes: 0,
             content_file_sets,
             pending_file_classifications,
+            optional_file_ids,
             content_bytes_missing: 0,
             content_articles_checked: 0,
             content_articles_failed: 0,
@@ -1460,6 +1467,16 @@ impl HopelessTracker {
         if !is_par2 {
             self.content_articles_checked += 1;
         }
+    }
+
+    /// Record a success for one file, leaving optional metadata out of the
+    /// content-health numbers.
+    fn record_success_for(&mut self, file_id: &str, is_par2: bool) {
+        if self.optional_file_ids.contains(file_id) {
+            self.last_progress_at = Instant::now();
+            return;
+        }
+        self.record_success(is_par2);
     }
 
     /// Account for articles an earlier run of the job resolved, so a restart
@@ -1563,6 +1580,9 @@ impl HopelessTracker {
         kind: nzb_dispatch::ArticleFailureKind,
     ) {
         self.last_progress_at = Instant::now();
+        if file_id.is_some_and(|id| self.optional_file_ids.contains(id)) {
+            return;
+        }
         if is_par2 {
             self.recovery_bytes_unavailable = self
                 .recovery_bytes_unavailable
@@ -4164,7 +4184,7 @@ impl QueueManager {
                                 .find(|f| f.id == file_id)
                                 .is_some_and(|f| f.is_par2);
                             if let Some(ref mut tracker) = state.hopeless_tracker {
-                                tracker.record_success(file_is_par2);
+                                tracker.record_success_for(&file_id, file_is_par2);
                             }
 
                             for file in &mut state.job.files {
@@ -13237,6 +13257,7 @@ mod hopeless_tests {
             unassociated_missing_bytes: 0,
             content_file_sets: HashMap::new(),
             pending_file_classifications: std::collections::HashSet::new(),
+            optional_file_ids: std::collections::HashSet::new(),
             content_bytes_missing: 0,
             content_articles_checked: 0,
             content_articles_failed: 0,
@@ -13262,6 +13283,48 @@ mod hopeless_tests {
 
     fn fail(t: &mut HopelessTracker, file: &str, kind: nzb_dispatch::ArticleFailureKind) {
         t.record_file_failure(Some(file), false, 750_000, kind);
+    }
+
+    #[test]
+    fn optional_metadata_files_are_identified() {
+        let root = std::path::Path::new("/unused");
+        let mut job = super::global_pause_tests::job(
+            "optional-files",
+            crate::nzb_core::models::JobStatus::Downloading,
+            root,
+        );
+        job.files.push(crate::nzb_core::models::NzbFile {
+            id: "nfo".into(),
+            filename: "release.nfo".into(),
+            bytes: 5_000,
+            bytes_downloaded: 0,
+            is_par2: false,
+            par2_setname: None,
+            par2_vol: None,
+            par2_blocks: None,
+            assembled: false,
+            groups: Vec::new(),
+            articles: Vec::new(),
+        });
+        let tracker = HopelessTracker::new(&job);
+        assert!(tracker.optional_file_ids.contains("nfo"));
+        assert_eq!(tracker.content_bytes, 0);
+        assert_eq!(tracker.content_articles_total, 0);
+    }
+
+    #[test]
+    fn missing_optional_metadata_article_does_not_fail_content() {
+        let mut t = make_tracker(20, 0);
+        t.optional_file_ids.insert("nfo".into());
+        t.record_file_failure(
+            Some("nfo"),
+            false,
+            5_000,
+            nzb_dispatch::ArticleFailureKind::NotFound,
+        );
+        assert_eq!(t.content_articles_failed, 0);
+        assert_eq!(t.content_bytes_missing, 0);
+        assert!(t.confirmed_missing_files.is_empty());
     }
 
     fn skipped(file_id: &str, segment_number: u32, is_par2: bool) -> nzb_dispatch::SkippedArticle {

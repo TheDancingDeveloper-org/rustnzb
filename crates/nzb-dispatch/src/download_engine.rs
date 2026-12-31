@@ -4388,6 +4388,36 @@ pub fn has_known_extension(name: &str) -> bool {
     }
 }
 
+/// Release metadata that does not carry the media payload. A missing article
+/// in one of these files must not fail an otherwise complete download.
+pub fn is_optional_metadata_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some((_, extension)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        extension,
+        "nfo"
+            | "sfv"
+            | "srr"
+            | "srs"
+            | "txt"
+            | "md5"
+            | "sha1"
+            | "sha256"
+            | "sha512"
+            | "url"
+            | "nzb"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "bmp"
+            | "webp"
+            | "ico"
+    )
+}
+
 /// Split a RAR volume name into its set name and whether it is the first
 /// volume: `set.rar`, `set.partNN.rar` (`NN` of 0 or 1 is first) or `set.rNN`.
 /// Mirrors `nzb_postproc::parse_rar_volume`, which this crate does not depend on.
@@ -5529,6 +5559,22 @@ mod tests {
         }
         for n in ["a.n64", "a.q01", "a.r1", "a.1234"] {
             assert!(!has_known_extension(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn optional_metadata_extension_is_not_content() {
+        for n in ["release.nfo", "RELEASE.NFO", "cover.jpg", "checksums.sfv"] {
+            assert!(is_optional_metadata_file(n), "{n}");
+        }
+        for n in [
+            "track.flac",
+            "album.rar",
+            "release.par2",
+            "release.vol00+01.par2",
+            "noext",
+        ] {
+            assert!(!is_optional_metadata_file(n), "{n}");
         }
     }
 
