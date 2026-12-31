@@ -19,6 +19,7 @@ pub mod error;
 pub mod overview;
 pub mod pipeline;
 pub mod pool;
+mod resolve;
 pub mod server;
 
 /// Test utilities: in-process mock NNTP server. Only available with the `test-support` feature.

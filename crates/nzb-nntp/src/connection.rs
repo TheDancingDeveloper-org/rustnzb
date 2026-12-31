@@ -502,7 +502,7 @@ impl NntpConnection {
                 })?
                 .into_inner()
         } else {
-            TcpStream::connect(&addr).await.map_err(|e| {
+            crate::resolve::connect(&addr).await.map_err(|e| {
                 self.state = ConnectionState::Error;
                 NntpError::Connection(format!("TCP connect to {addr}: {e}"))
             })?
