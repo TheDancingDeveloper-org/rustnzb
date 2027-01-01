@@ -1,1 +1,0 @@
-- **Added** a rolling "Nightly" pre-release and README guidance on which image tag to use.
