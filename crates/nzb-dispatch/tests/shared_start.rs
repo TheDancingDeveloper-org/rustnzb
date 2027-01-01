@@ -9,43 +9,69 @@ use std::time::Duration;
 use mock_nntp_server::SAMPLE_GROUP;
 use mock_nntp_server::damage::{DAMAGE_SLICE_SIZE, DamageRelease, seeded_bytes};
 use nzb_core::models::SliceMapSummary;
+use nzb_decode::SharedFold;
 use nzb_dispatch::bandwidth::{BandwidthConfig, BandwidthLimiter};
 use nzb_dispatch::{DispatchEngine, DispatchHandle, ProgressUpdate};
 use nzb_nntp::testutil::{MockConfig, MockNntpServer, test_config};
+use nzb_postproc::{ContentCheckConfig, PostProcConfig, run_pipeline};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 const SLICE: usize = DAMAGE_SLICE_SIZE as usize;
 const FILES: u64 = 6;
 
-/// Files that differ only in their last, short slice. `corrupt` ones are
-/// posted with that slice zeroed.
-fn release(corrupt: &[usize]) -> (DamageRelease, DamageRelease) {
-    let files = |corrupt: &[usize]| -> Vec<(String, Vec<u8>)> {
+/// How the files are made and posted.
+#[derive(Clone, Copy, Default)]
+struct Post {
+    /// Files posted with their last slice zeroed.
+    bad_tails: &'static [usize],
+    /// A file also posted with a bad byte in slice 5, which all files share.
+    bad_middle: Option<usize>,
+    /// Every file has the same content.
+    identical: bool,
+    /// Hold recovery volumes until the slice map shows damage.
+    defer: bool,
+}
+
+/// Files that differ only in their last, short slice, intact and as posted.
+fn release(post: Post) -> (DamageRelease, DamageRelease) {
+    let files = |damaged: bool| -> Vec<(String, Vec<u8>)> {
         (0..FILES)
             .map(|n| {
                 let mut bytes = seeded_bytes(99, SLICE);
                 bytes.resize(SLICE * 6, 0xff);
-                let tail = if corrupt.contains(&(n as usize)) {
+                let file = n as usize;
+                let tail = if damaged && post.bad_tails.contains(&file) {
                     vec![0; 20]
                 } else {
-                    seeded_bytes(n, 20)
+                    seeded_bytes(if post.identical { 7 } else { n }, 20)
                 };
                 bytes.extend(tail);
+                if damaged && post.bad_middle == Some(file) {
+                    bytes[SLICE * 5 + 5] = 1;
+                }
                 (format!("movie.part{n}.bin"), bytes)
             })
             .collect()
     };
     (
-        DamageRelease::from_files("movie", files(&[]), &[1, 2, 4, 8]),
-        DamageRelease::from_files("movie", files(corrupt), &[1, 2, 4, 8]),
+        DamageRelease::from_files("movie", files(false), &[1, 2, 4, 8]),
+        DamageRelease::from_files("movie", files(true), &[1, 2, 4, 8]),
     )
 }
 
-/// Download the release under obfuscated names, its files listed in reverse,
-/// and return the slice map and how many recovery volumes were fetched.
-async fn download(corrupt: &[usize]) -> (SliceMapSummary, usize) {
-    let (release, posted) = release(corrupt);
+struct Download {
+    release: DamageRelease,
+    map: SliceMapSummary,
+    fold: Option<SharedFold>,
+    /// Recovery volumes fetched.
+    volumes: usize,
+    dir: tempfile::TempDir,
+}
+
+/// Download the release under obfuscated names, its files listed in reverse.
+async fn download(post: Post) -> Download {
+    let (release, posted) = release(post);
     let mut articles = release.encoded_articles();
     let served = posted.encoded_articles();
     for segment in posted.data_files.iter().flat_map(|file| &file.segments) {
@@ -68,7 +94,7 @@ async fn download(corrupt: &[usize]) -> (SliceMapSummary, usize) {
         Arc::new(BandwidthLimiter::new(BandwidthConfig::default())),
         0,
     );
-    pool.set_defer_par2_volumes(true);
+    pool.set_defer_par2_volumes(post.defer);
     pool.start();
 
     let mut xml = String::from_utf8(release.nzb_xml(&[])).unwrap();
@@ -86,16 +112,21 @@ async fn download(corrupt: &[usize]) -> (SliceMapSummary, usize) {
 
     let (tx, mut rx) = mpsc::channel(10_000);
     pool.submit_job(&job, tx);
-    let map = tokio::time::timeout(Duration::from_mins(1), async {
+    let (map, fold) = tokio::time::timeout(Duration::from_mins(1), async {
         loop {
-            if let ProgressUpdate::JobFinished { slice_map, .. } = rx.recv().await.unwrap() {
-                return slice_map.expect("no slice map");
+            if let ProgressUpdate::JobFinished {
+                slice_map,
+                repair_fold,
+                ..
+            } = rx.recv().await.unwrap()
+            {
+                return (slice_map.expect("no slice map"), repair_fold);
             }
         }
     })
     .await
     .expect("timed out before JobFinished");
-    let fetched = release
+    let volumes = release
         .volumes
         .iter()
         .filter(|volume| {
@@ -103,20 +134,88 @@ async fn download(corrupt: &[usize]) -> (SliceMapSummary, usize) {
                 .is_ok_and(|bytes| bytes.iter().any(|byte| *byte != 0))
         })
         .count();
-    (map, fetched)
+    Download {
+        release,
+        map,
+        fold,
+        volumes,
+        dir: root,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn intact_files_sharing_their_start_show_no_damage() {
-    let (map, fetched) = download(&[]).await;
+    let Download { map, volumes, .. } = download(Post {
+        defer: true,
+        ..Post::default()
+    })
+    .await;
     assert_eq!((map.damaged, map.unknown), (0, 0), "{map:?}");
-    assert_eq!(fetched, 0, "recovery volumes were fetched for no damage");
+    assert_eq!(volumes, 0, "recovery volumes were fetched for no damage");
 }
 
 /// Files damaged where they differ take the PAR2 files the others leave over,
 /// so the map shows one damaged slice each and not whole files unknown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn damaged_files_sharing_their_start_show_only_their_damage() {
-    let (map, _) = download(&[1, 4]).await;
+    let Download { map, .. } = download(Post {
+        bad_tails: &[1, 4],
+        defer: true,
+        ..Post::default()
+    })
+    .await;
     assert_eq!((map.damaged, map.unknown), (2, 0), "{map:?}");
+}
+
+/// Download and post-process, and check that every file was restored. The
+/// order in which files finish varies, so this takes several tries.
+async fn assert_repaired(post: Post) {
+    for attempt in 0..6 {
+        let done = download(post).await;
+        let config = PostProcConfig {
+            verify_required: true,
+            skip_extract: true,
+            cleanup_after_extract: false,
+            slice_map: Some(done.map),
+            repair_fold: done.fold,
+            content_check: ContentCheckConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let result = run_pipeline(done.dir.path(), &config).await;
+        assert!(result.success, "try {attempt}: {:?}", result.stages);
+        for file in &done.release.data_files {
+            assert!(
+                std::fs::read(done.dir.path().join(&file.filename))
+                    .is_ok_and(|bytes| bytes == file.payload),
+                "try {attempt}: {} is corrupt after a repair reported as good: {:?}",
+                file.filename,
+                result.stages
+            );
+        }
+    }
+}
+
+/// Nothing tells the two damaged files apart, so the download and
+/// post-processing may give them different names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_damaged_where_they_differ_are_repaired() {
+    assert_repaired(Post {
+        bad_tails: &[1, 2],
+        bad_middle: Some(1),
+        ..Post::default()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn damaged_copy_of_identical_files_is_repaired() {
+    assert_repaired(Post {
+        bad_middle: Some(1),
+        identical: true,
+        ..Post::default()
+    })
+    .await;
 }
