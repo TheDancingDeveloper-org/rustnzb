@@ -745,7 +745,7 @@ async fn run_par2_stage(
                 recovery_sets = file_sets.len(),
                 "Skipping PAR2 verification — zero article failures (CRC-verified)"
             );
-            let file_sets = rename_sets(file_sets, job_dir).await;
+            let file_sets = rename_sets(file_sets, job_dir, false).await;
             stages.push(StageResult {
                 name: "Verify".to_string(),
                 status: StageStatus::Skipped,
@@ -763,7 +763,7 @@ async fn run_par2_stage(
             };
             // Deobfuscate before verification so damaged obfuscated posts match
             // their PAR2-expected names. Every distinct recovery set participates.
-            let file_sets = rename_sets(file_sets, job_dir).await;
+            let file_sets = rename_sets(file_sets, job_dir, true).await;
             let recovery_set_count = file_sets.len();
             let dir = job_dir.to_path_buf();
             let maps: Vec<Option<SliceMapSummary>> = maps_for_sets(&file_sets, config)
@@ -1007,11 +1007,7 @@ async fn run_content_check_stage(job_dir: &Path, config: &PostProcConfig) -> Sta
 /// stores for each file) and renames them to what PAR2 expects. This is the
 /// same approach used by SABnzbd's `decode_par2()`.
 ///
-/// A file damaged in its first 16 KiB does not match that hash. Left under its
-/// own name it would count as missing in full, which needs far more recovery
-/// blocks than its damage does (rustnzb#460), so files still unmatched are then
-/// identified by any intact slice. This reads files, so call it from a
-/// blocking thread.
+/// This reads files, so call it from a blocking thread.
 fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path) {
     // Map expected hash_16k → par2 filename, for the files not yet present
     // under their PAR2 name. A set where some files kept their names and
@@ -1036,7 +1032,6 @@ fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path) {
     };
 
     let mut renamed = 0u32;
-    let mut unmatched = Vec::new();
     for entry in &entries {
         let path = entry.path();
         if !path.is_file() {
@@ -1058,22 +1053,7 @@ fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path) {
             Err(_) => continue,
         };
 
-        match expected.get(&hash) {
-            Some(&par2_name) => renamed += u32::from(rename_to(&path, dir, par2_name)),
-            None => unmatched.push(path),
-        }
-    }
-
-    for path in unmatched {
-        let missing: Vec<_> = file_set
-            .files
-            .values()
-            .filter(|file| !file.slices.is_empty() && !dir.join(&file.filename).exists())
-            .collect();
-        if missing.is_empty() {
-            break;
-        }
-        if let Some(par2_name) = match_by_slice(&path, file_set.slice_size, &missing) {
+        if let Some(&par2_name) = expected.get(&hash) {
             renamed += u32::from(rename_to(&path, dir, par2_name));
         }
     }
@@ -1108,60 +1088,161 @@ fn rename_to(path: &Path, dir: &Path, par2_name: &str) -> bool {
     true
 }
 
-/// Slices read from a file before giving up on identifying it.
+/// Limits on what is read from one file to identify it. The slice size comes
+/// from the post, so it can't be trusted to be reasonable.
 const MAX_IDENTIFY_SLICES: usize = 64;
+const MAX_IDENTIFY_BYTES: u64 = 256 * 1024 * 1024;
 
-/// The name of the one file in `candidates` with an intact slice at the same
-/// position in the file at `path`. A slice that several candidates share, such
-/// as zero padding, identifies none of them.
-fn match_by_slice<'a>(
-    path: &Path,
-    slice_size: u64,
-    candidates: &[&'a rust_par2::Par2File],
-) -> Option<&'a str> {
-    use md5::{Digest, Md5};
-    use std::io::Read;
-
-    let slice_count = candidates
+/// Rename files that are damaged in their first 16 KiB, which
+/// [`rename_to_par2_names`] can't match, by any slice that is still intact.
+/// Under its own name such a file counts as missing in full, which needs far
+/// more recovery blocks than its damage does (rustnzb#460).
+///
+/// Only for sets that are verified afterwards. Files that already carry a name
+/// from any of `file_sets` are left alone.
+fn rename_damaged_to_par2_names(file_sets: &[rust_par2::Par2FileSet], dir: &Path) {
+    let missing = |file: &rust_par2::Par2File| !dir.join(&file.filename).exists();
+    if !file_sets.iter().flat_map(|set| set.files.values()).any(missing) {
+        return;
+    }
+    let known: HashSet<&str> = file_sets
         .iter()
-        .map(|file| file.slices.len())
-        .max()?
-        .min(MAX_IDENTIFY_SLICES);
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut slice = Vec::new();
-    for index in 0..slice_count {
-        slice.clear();
-        if (&mut file).take(slice_size).read_to_end(&mut slice).ok()? == 0 {
-            return None;
-        }
-        slice.resize(usize::try_from(slice_size).ok()?, 0);
-        let crc32 = crc32fast::hash(&slice);
-        let mut matches = candidates
-            .iter()
-            .filter(|file| file.slices.get(index).is_some_and(|s| s.crc32 == crc32))
-            .peekable();
-        if matches.peek().is_none() {
+        .flat_map(|set| set.files.values())
+        .map(|file| file.filename.as_str())
+        .collect();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut renamed = 0u32;
+    for entry in entries.filter_map(Result::ok).collect::<Vec<_>>() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !path.is_file() || known.contains(name) || name.to_lowercase().ends_with(".par2") {
             continue;
         }
-        let md5: [u8; 16] = Md5::digest(&slice).into();
-        let mut matches = matches.filter(|file| file.slices[index].md5 == md5);
+        let Ok(size) = entry.metadata().map(|metadata| metadata.len()) else {
+            continue;
+        };
+        for set in file_sets {
+            // Lost articles can only make a file shorter than it was.
+            if !set.files.values().any(|file| size <= file.size && missing(file)) {
+                continue;
+            }
+            if let Some(file) = match_by_slice(&path, set)
+                && size <= file.size
+                && missing(file)
+            {
+                renamed += u32::from(rename_to(&path, dir, &file.filename));
+                break;
+            }
+        }
+    }
+    if renamed > 0 {
+        info!(renamed, "Renamed damaged files by their intact PAR2 slices");
+    }
+}
+
+/// The one file in `set` with a slice that is intact, at the same position, in
+/// the file at `path`. A slice that several files share, or that repeats a
+/// single byte such as a gap left by a lost article, identifies nothing.
+fn match_by_slice<'a>(
+    path: &Path,
+    set: &'a rust_par2::Par2FileSet,
+) -> Option<&'a rust_par2::Par2File> {
+    if set.slice_size == 0 {
+        return None;
+    }
+    let most_slices = set.files.values().map(|file| file.slices.len()).max()?;
+    let affordable = usize::try_from(MAX_IDENTIFY_BYTES / set.slice_size).unwrap_or(usize::MAX);
+    let mut file = std::fs::File::open(path).ok()?;
+    for index in 0..most_slices.min(MAX_IDENTIFY_SLICES).min(affordable) {
+        let (crc32, md5) = match hash_slice(&mut file, set.slice_size).ok()? {
+            SliceRead::End => return None,
+            SliceRead::Uniform => continue,
+            SliceRead::Hashed { crc32, md5 } => (crc32, md5),
+        };
+        let mut matches = set.files.values().filter(|file| {
+            file.slices
+                .get(index)
+                .is_some_and(|slice| slice.crc32 == crc32 && slice.md5 == md5)
+        });
         if let (Some(only), None) = (matches.next(), matches.next()) {
-            return Some(&only.filename);
+            return Some(only);
         }
     }
     None
 }
 
-/// Run [`rename_to_par2_names`] for every set on a blocking thread.
+enum SliceRead {
+    End,
+    /// Every byte read was the same.
+    Uniform,
+    Hashed {
+        crc32: u32,
+        md5: [u8; 16],
+    },
+}
+
+/// Hash the next slice of `file`, zero-padded to `slice_size` as PAR2 does,
+/// without holding it in memory.
+fn hash_slice(file: &mut std::fs::File, slice_size: u64) -> std::io::Result<SliceRead> {
+    use md5::{Digest, Md5};
+    use std::io::Read;
+
+    let mut buffer = vec![0u8; 64 * 1024];
+    let (mut crc32, mut md5) = (crc32fast::Hasher::new(), Md5::new());
+    let mut remaining = slice_size;
+    let mut first = None;
+    let mut uniform = true;
+    while remaining > 0 {
+        let want = usize::try_from(remaining).map_or(buffer.len(), |n| n.min(buffer.len()));
+        let read = file.read(&mut buffer[..want])?;
+        if read == 0 {
+            break;
+        }
+        let first = *first.get_or_insert(buffer[0]);
+        uniform = uniform && buffer[..read].iter().all(|byte| *byte == first);
+        crc32.update(&buffer[..read]);
+        md5.update(&buffer[..read]);
+        remaining -= read as u64;
+    }
+    if first.is_none() {
+        return Ok(SliceRead::End);
+    }
+    if uniform {
+        return Ok(SliceRead::Uniform);
+    }
+    buffer.fill(0);
+    while remaining > 0 {
+        let pad = usize::try_from(remaining).map_or(buffer.len(), |n| n.min(buffer.len()));
+        crc32.update(&buffer[..pad]);
+        md5.update(&buffer[..pad]);
+        remaining -= pad as u64;
+    }
+    Ok(SliceRead::Hashed {
+        crc32: crc32.finalize(),
+        md5: md5.finalize().into(),
+    })
+}
+
+/// Give the files of every set their PAR2 names, on a blocking thread.
+/// `damaged` also identifies files that are damaged at the start; use it only
+/// when the sets are verified afterwards.
 async fn rename_sets(
     file_sets: Vec<rust_par2::Par2FileSet>,
     dir: &Path,
+    damaged: bool,
 ) -> Vec<rust_par2::Par2FileSet> {
     let file_sets = Arc::new(file_sets);
     let (sets, dir) = (Arc::clone(&file_sets), dir.to_path_buf());
     let renamed = tokio::task::spawn_blocking(move || {
         for file_set in sets.iter() {
             rename_to_par2_names(file_set, &dir);
+        }
+        if damaged {
+            rename_damaged_to_par2_names(&sets, &dir);
         }
     })
     .await;
