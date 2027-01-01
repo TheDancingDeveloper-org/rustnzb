@@ -16,7 +16,7 @@ use mock_nntp_server::SAMPLE_GROUP;
 use mock_nntp_server::damage::DamageRelease;
 use nzb_nntp::testutil::MockConfig;
 use nzb_web::nzb_core::db::Database;
-use nzb_web::nzb_core::models::{HistoryEntry, JobFailureCode, JobStatus};
+use nzb_web::nzb_core::models::{HistoryEntry, JobFailureCode, JobStatus, StageStatus};
 use nzb_web::nzb_core::nzb_parser;
 use tempfile::TempDir;
 
@@ -333,4 +333,89 @@ async fn post_processing_resumed_with_only_par2_failures_completes() {
 async fn post_processing_resumed_with_content_failures_fails() {
     let entry = resume_post_processing("restart-post-content", "post-payload-2").await;
     assert_articles_unavailable(&entry);
+}
+
+/// Run a job of a payload, a photo and an NFO that misses one article, both
+/// as a fresh download and resumed after that article had already failed.
+async fn run_mixed_job(name: &str, missing: &'static str) -> [HistoryEntry; 2] {
+    let fixture = NzbFixture::new(name)
+        .add_file("payload.bin", &[("mixed-payload", b"payload")])
+        .add_file("photo.jpg", &[("mixed-photo", b"photo")])
+        .add_file("release.nfo", &[("mixed-nfo", b"info")])
+        .build();
+    let mut entries = Vec::new();
+    for before in [Before::Pending, Before::Failed("srv")] {
+        let interrupted = Interrupted::new(
+            name,
+            &fixture.xml,
+            JobStatus::Downloading,
+            &[(missing, before)],
+            &[],
+        );
+        let servers = vec![server("srv", &fixture, &[missing]).await];
+        let (_engine, entry) = interrupted.resume(servers).await;
+        entries.push(entry);
+    }
+    entries.try_into().expect("two runs")
+}
+
+#[tokio::test]
+async fn missing_nfo_leaves_the_job_completed_before_and_after_restart() {
+    for entry in run_mixed_job("mixed-nfo", "mixed-nfo").await {
+        assert_eq!(entry.status, JobStatus::Completed, "{:?}", entry.stages);
+    }
+}
+
+#[tokio::test]
+async fn missing_photo_fails_the_job_before_and_after_restart() {
+    for entry in run_mixed_job("mixed-photo", "mixed-photo").await {
+        assert_articles_unavailable(&entry);
+    }
+}
+
+#[tokio::test]
+async fn missing_only_nfo_of_a_job_without_other_content_fails_it() {
+    let fixture = NzbFixture::new("nfo-only")
+        .add_file("release.nfo", &[("only-1", b"in"), ("only-2", b"fo")])
+        .build();
+    let interrupted = Interrupted::new("nfo-only", &fixture.xml, JobStatus::Downloading, &[], &[]);
+    let servers = vec![server("srv", &fixture, &["only-2"]).await];
+    let (_engine, entry) = interrupted.resume(servers).await;
+    assert_articles_unavailable(&entry);
+}
+
+/// `volumes` are the block counts of the release's recovery volumes.
+async fn run_release_missing_nfo(name: &str, volumes: &[u32]) -> HistoryEntry {
+    let release = DamageRelease::generate_with_volumes(name, 0x0489_0001, volumes);
+    let lost = release.data_message_id(1, 1);
+    let interrupted = Interrupted::new(
+        name,
+        &release.nzb_xml(&[]),
+        JobStatus::Downloading,
+        &[],
+        &[],
+    );
+    let servers = vec![release_server(&release, &lost).await];
+    let (_engine, entry) = interrupted.resume(servers).await;
+    entry
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_nfo_is_still_repaired_when_par2_can() {
+    let entry = run_release_missing_nfo("nforepair", &[1, 2, 4]).await;
+    assert_eq!(entry.status, JobStatus::Completed, "{:?}", entry.stages);
+    assert!(
+        entry
+            .stages
+            .iter()
+            .any(|stage| stage.name == "Repair" && stage.status == StageStatus::Success),
+        "{:?}",
+        entry.stages
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_nfo_par2_cannot_repair_leaves_the_job_completed() {
+    let entry = run_release_missing_nfo("nfonoblocks", &[]).await;
+    assert_eq!(entry.status, JobStatus::Completed, "{:?}", entry.stages);
 }

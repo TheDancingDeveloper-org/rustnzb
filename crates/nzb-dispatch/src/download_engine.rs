@@ -4388,36 +4388,6 @@ pub fn has_known_extension(name: &str) -> bool {
     }
 }
 
-/// Release metadata that does not carry the media payload. A missing article
-/// in one of these files must not fail an otherwise complete download.
-pub fn is_optional_metadata_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let Some((_, extension)) = lower.rsplit_once('.') else {
-        return false;
-    };
-    matches!(
-        extension,
-        "nfo"
-            | "sfv"
-            | "srr"
-            | "srs"
-            | "txt"
-            | "md5"
-            | "sha1"
-            | "sha256"
-            | "sha512"
-            | "url"
-            | "nzb"
-            | "jpg"
-            | "jpeg"
-            | "png"
-            | "gif"
-            | "bmp"
-            | "webp"
-            | "ico"
-    )
-}
-
 /// Split a RAR volume name into its set name and whether it is the first
 /// volume: `set.rar`, `set.partNN.rar` (`NN` of 0 or 1 is first) or `set.rNN`.
 /// Mirrors `nzb_postproc::parse_rar_volume`, which this crate does not depend on.
@@ -4480,7 +4450,8 @@ pub struct PriorProgress {
     /// Articles counted as failed without being fetched again. An earlier
     /// failure that is retried in this run is not listed.
     pub failed: Vec<SkippedArticle>,
-    /// Content (non-PAR2) articles already downloaded.
+    /// Content articles already downloaded: neither PAR2 nor a sidecar
+    /// (see [`nzb_core::sidecar`]).
     pub completed_content_articles: usize,
     /// Declared size of the content articles already downloaded.
     pub completed_content_bytes: u64,
@@ -4591,6 +4562,7 @@ pub(crate) fn build_job_submission(
                 .iter()
                 .all(|server| article.tried_servers.iter().any(|tried| tried == server))
     };
+    let sidecars = nzb_core::sidecar::sidecar_file_ids(job);
     let mut prior = PriorProgress::default();
     for file in job
         .files
@@ -4602,7 +4574,7 @@ pub(crate) fn build_job_submission(
                 if file.is_par2 {
                     prior.completed_par2_articles += 1;
                     prior.completed_par2_bytes += article.bytes;
-                } else {
+                } else if !sidecars.contains(&file.id) {
                     prior.completed_content_articles += 1;
                     prior.completed_content_bytes += article.bytes;
                 }
@@ -5559,22 +5531,6 @@ mod tests {
         }
         for n in ["a.n64", "a.q01", "a.r1", "a.1234"] {
             assert!(!has_known_extension(n), "{n}");
-        }
-    }
-
-    #[test]
-    fn optional_metadata_extension_is_not_content() {
-        for n in ["release.nfo", "RELEASE.NFO", "cover.jpg", "checksums.sfv"] {
-            assert!(is_optional_metadata_file(n), "{n}");
-        }
-        for n in [
-            "track.flac",
-            "album.rar",
-            "release.par2",
-            "release.vol00+01.par2",
-            "noext",
-        ] {
-            assert!(!is_optional_metadata_file(n), "{n}");
         }
     }
 

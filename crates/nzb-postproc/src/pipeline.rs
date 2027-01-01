@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nzb_core::models::{JobFailureCode, SliceMapSummary, StageResult, StageStatus};
+use nzb_core::sidecar::is_sidecar_name;
 use tracing::{debug, error, info, warn};
 
 use crate::content_check::{self, ContentCheckConfig};
@@ -71,6 +72,9 @@ enum VerifyRepairOutcome {
         missing: usize,
         blocks_needed: u32,
         blocks_available: u32,
+        /// Every damaged or missing file is a sidecar and other files are
+        /// intact, so a failed repair leaves the content usable.
+        sidecars_only: bool,
         repair_result: Result<rust_par2::RepairResult, rust_par2::RepairError>,
     },
 }
@@ -328,6 +332,16 @@ fn verify_repair_set(
     let missing = verify_result.missing.len();
     let blocks_needed = verify_result.blocks_needed();
     let blocks_available = verify_result.recovery_blocks_available;
+    let sidecars_only = verify_result
+        .damaged
+        .iter()
+        .map(|file| &file.filename)
+        .chain(verify_result.missing.iter().map(|file| &file.filename))
+        .all(|name| is_sidecar_name(name))
+        && verify_result
+            .intact
+            .iter()
+            .any(|file| !is_sidecar_name(&file.filename));
     info!(
         intact,
         damaged,
@@ -361,6 +375,7 @@ fn verify_repair_set(
                         missing,
                         blocks_needed,
                         blocks_available,
+                        sidecars_only,
                         repair_result: Ok(rust_par2::RepairResult {
                             success: true,
                             blocks_repaired: done.blocks_repaired,
@@ -407,6 +422,7 @@ fn verify_repair_set(
         missing,
         blocks_needed,
         blocks_available,
+        sidecars_only,
         repair_result,
     }
 }
@@ -470,6 +486,9 @@ pub struct PostProcConfig {
     /// Failed articles belonging to source/content files. PAR2 volume
     /// failures do not make an otherwise intact archive unextractable.
     pub content_articles_failed: usize,
+    /// Failed articles belonging to sidecars (see [`nzb_core::sidecar`]).
+    /// Counted in `articles_failed`, not in `content_articles_failed`.
+    pub sidecar_articles_failed: usize,
     /// When true, the extract stage is skipped because direct unpack already
     /// handled RAR extraction during the download phase.
     pub skip_extract: bool,
@@ -503,6 +522,7 @@ impl Default for PostProcConfig {
             articles_failed: 0,
             verify_required: false,
             content_articles_failed: 0,
+            sidecar_articles_failed: 0,
             skip_extract: false,
             password: None,
             password_candidates: Vec::new(),
@@ -865,13 +885,16 @@ async fn run_par2_stage(
                 .first()
                 .map(String::as_str)
                 .unwrap_or("no PAR2 index file found");
-            if config.articles_failed == 0 && !verify_required {
+            if config.articles_failed <= config.sidecar_articles_failed && !verify_required {
+                let failures = if config.articles_failed == 0 {
+                    "zero article failures"
+                } else {
+                    "no content article failed"
+                };
                 stages.push(StageResult {
                     name: "Verify".to_string(),
                     status: StageStatus::Skipped,
-                    message: Some(format!(
-                        "PAR2 parse failed ({error}), but zero article failures"
-                    )),
+                    message: Some(format!("PAR2 parse failed ({error}), but {failures}")),
                     duration_secs: started.elapsed().as_secs_f64(),
                 });
             } else if rejected > 0 {
@@ -1000,6 +1023,7 @@ async fn run_par2_stage(
                                 missing,
                                 blocks_needed,
                                 blocks_available,
+                                sidecars_only,
                                 repair_result,
                             } => {
                                 record_verify(&verify);
@@ -1013,6 +1037,23 @@ async fn run_par2_stage(
                                     duration_secs: duration,
                                 });
                                 match repair_result {
+                                    Ok(rust_par2::RepairResult { success: false, .. }) | Err(_)
+                                        if sidecars_only && config.content_articles_failed == 0 =>
+                                    {
+                                        info!(
+                                            set_number,
+                                            recovery_set_count,
+                                            "PAR2 could not repair a sidecar; the content is intact"
+                                        );
+                                        stages.push(StageResult {
+                                            name: "Repair".to_string(),
+                                            status: StageStatus::Skipped,
+                                            message: Some(format!(
+                                                "Recovery set {set_number}/{recovery_set_count}: only release info or checksum files are damaged and could not be repaired; the content is intact"
+                                            )),
+                                            duration_secs: duration,
+                                        });
+                                    }
                                     Ok(result) => {
                                         increment_counter(if result.success {
                                             "par2.repair_success"
