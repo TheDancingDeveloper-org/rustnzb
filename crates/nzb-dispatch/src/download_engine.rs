@@ -71,8 +71,8 @@ fn increment_counter(name: &'static str) {
 const MAX_TRIES_PER_SERVER: u32 = 3;
 /// Minimum attempts before a persistent transport error triggers failover.
 const OUTAGE_TRIES_BEFORE_FAILOVER: u32 = 3;
-/// Allow brief connection failures to clear before abandoning an article.
-const OUTAGE_RECOVERY_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum grace period for a burst of transport errors on one server.
+const MAX_OUTAGE_RECOVERY_WINDOW: Duration = Duration::from_secs(60);
 /// Delay between reconnection attempts.
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 /// Max reconnect attempts before giving up on a server for this session.
@@ -4053,7 +4053,12 @@ fn charge_outage(
         pool.work_queue.push_front(item);
         return false;
     }
-    if outage.started_at.elapsed() < OUTAGE_RECOVERY_WINDOW {
+    let recovery_window = pool
+        .stall_timeout
+        .map_or(MAX_OUTAGE_RECOVERY_WINDOW, |timeout| {
+            timeout.saturating_mul(2).min(MAX_OUTAGE_RECOVERY_WINDOW)
+        });
+    if outage.started_at.elapsed() < recovery_window {
         pool.work_queue.push_back(item);
         return false;
     }
@@ -8496,7 +8501,7 @@ mod tests {
             let mut queue = self.pool.work_queue.inner.lock();
             let outages = queue.items.front_mut().unwrap().outages.as_mut().unwrap();
             let outage = &mut outages.servers[0];
-            outage.started_at = Instant::now() - OUTAGE_RECOVERY_WINDOW;
+            outage.started_at = Instant::now() - MAX_OUTAGE_RECOVERY_WINDOW;
         }
     }
 
@@ -8660,7 +8665,8 @@ mod tests {
 
         for pipelining in [1, 4] {
             let mut server = cap_server("main", dropping.port(), pipelining);
-            let rig = CapRig::new(vec![server.clone()], &["poison@test"]);
+            let mut rig = CapRig::new(vec![server.clone()], &["poison@test"]);
+            Arc::get_mut(&mut rig.pool).unwrap().stall_timeout = Some(Duration::from_secs(30));
             for _ in 0..3 {
                 assert!(matches!(rig.run_once(&server).await, WorkerExit::Reconnect));
             }
