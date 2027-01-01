@@ -1527,8 +1527,8 @@ fn hash_slice(file: &mut std::fs::File, slice_size: u64) -> std::io::Result<Opti
 }
 
 /// Give the files of every set their PAR2 names, on a blocking thread.
-/// `damaged` also identifies files that are damaged at the start; use it only
-/// when the sets are verified afterwards.
+/// `damaged` also names files that are damaged at the start or can only be
+/// guessed; use it only when the sets are verified afterwards.
 async fn rename_sets(
     file_sets: Vec<rust_par2::Par2FileSet>,
     dir: &Path,
@@ -1542,10 +1542,11 @@ async fn rename_sets(
         }
         if damaged {
             rename_damaged_to_par2_names(&sets, &dir);
-        }
-        // Only once every file that can be identified has its name.
-        for file_set in sets.iter() {
-            rename_to_par2_names(file_set, &dir, true);
+            // Only once every file that can be identified has its name, and
+            // only here: nothing would catch a wrong guess without verifying.
+            for file_set in sets.iter() {
+                rename_to_par2_names(file_set, &dir, true);
+            }
         }
     })
     .await;
