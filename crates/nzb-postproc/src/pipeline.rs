@@ -1102,7 +1102,11 @@ const MAX_IDENTIFY_BYTES: u64 = 256 * 1024 * 1024;
 /// from any of `file_sets` are left alone.
 fn rename_damaged_to_par2_names(file_sets: &[rust_par2::Par2FileSet], dir: &Path) {
     let missing = |file: &rust_par2::Par2File| !dir.join(&file.filename).exists();
-    if !file_sets.iter().flat_map(|set| set.files.values()).any(missing) {
+    if !file_sets
+        .iter()
+        .flat_map(|set| set.files.values())
+        .any(missing)
+    {
         return;
     }
     let known: HashSet<&str> = file_sets
@@ -1127,7 +1131,11 @@ fn rename_damaged_to_par2_names(file_sets: &[rust_par2::Par2FileSet], dir: &Path
         };
         for set in file_sets {
             // Lost articles can only make a file shorter than it was.
-            if !set.files.values().any(|file| size <= file.size && missing(file)) {
+            if !set
+                .files
+                .values()
+                .any(|file| size <= file.size && missing(file))
+            {
                 continue;
             }
             if let Some(file) = match_by_slice(&path, set)
