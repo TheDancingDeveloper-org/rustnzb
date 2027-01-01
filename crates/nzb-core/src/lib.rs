@@ -27,4 +27,6 @@ pub use nzb_nntp;
 pub use overrides::{
     OverrideSet, OverrideSource, OverrideValue, config_managed, generic_env_override,
 };
-pub use par2_match::{CandidateFile, PAR2_HASH_16K_LEN, Par2FileRef, match_files_by_hash16k};
+pub use par2_match::{
+    CandidateFile, PAR2_HASH_16K_LEN, Par2FileRef, distinguishing_slices, match_files_by_hash16k,
+};

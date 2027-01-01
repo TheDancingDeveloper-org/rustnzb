@@ -28,8 +28,10 @@
 //!   before the restart, the verifier installs on the first write.
 //! - **Obfuscated names.** An NZB file whose name matches no PAR2 file is
 //!   matched by the MD5 of its first 16 KiB once those bytes have landed, then
-//!   its buffered writes are replayed. A file that never matches leaves its
-//!   slices `Unknown`.
+//!   its buffered writes are replayed. PAR2 files that share those 16 KiB
+//!   (volumes full of padding) are told apart by the slices in which they
+//!   differ, once the whole file has landed (rustnzb#460). A file that never
+//!   matches leaves its slices `Unknown`.
 //!
 //! WI-148 adds the repair fold. Once damage is first seen, the tracker opens a
 //! [`RepairFold`] with rows sized to the damage (bounded by the fold's memory
@@ -51,7 +53,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use md5::{Digest, Md5};
 use nzb_core::models::{NzbJob, SliceMapSummary, SliceVerdict};
-use nzb_core::{CandidateFile, PAR2_HASH_16K_LEN, Par2FileRef, match_files_by_hash16k};
+use nzb_core::{
+    CandidateFile, PAR2_HASH_16K_LEN, Par2FileRef, distinguishing_slices, match_files_by_hash16k,
+};
 use nzb_decode::repair_fold::{GrowthTicket, batch_len, max_rows};
 use nzb_decode::{RepairFold, SharedFold, SliceState, SliceVerifier};
 use parking_lot::Mutex;
@@ -92,13 +96,39 @@ struct Tracked {
     /// (NZB file id, prefix length) pairs already hashed, so each prefix is
     /// read from disk at most once.
     hashed: HashSet<(String, u64)>,
+    /// Unmatched NZB files whose prefix fits several unclaimed PAR2 files,
+    /// with that prefix's MD5.
+    shared_start: HashMap<String, [u8; 16]>,
+    /// The slice MD5s of every layout file, by layout index.
+    slice_md5s: Vec<Vec<[u8; 16]>>,
+}
+
+impl Tracked {
+    /// Map an unmatched NZB file to layout file `index` and replay its writes.
+    /// Returns the slices the replay completed.
+    fn claim(&mut self, file_id: &str, index: usize, path: &Path) -> Vec<PendingSlice> {
+        let Some(writes) = self.unmatched.remove(file_id) else {
+            return Vec::new();
+        };
+        self.shared_start.remove(file_id);
+        self.claimed.insert(index);
+        self.untracked.remove(&index);
+        self.files
+            .insert(file_id.to_string(), (index, path.to_path_buf()));
+        let mut pending = Vec::new();
+        for w in writes {
+            let done = self.verifier.mark_written(index, w.offset, w.len);
+            pending.extend(pending_for(&self.verifier, path, done));
+        }
+        pending
+    }
 }
 
 /// What one write asks of the caller beyond verifying `pending`.
 struct Marked {
     pending: Vec<PendingSlice>,
-    /// The write landed in the first 16 KiB of an unmatched file; try the
-    /// hash matcher.
+    /// The write landed in the first 16 KiB of an unmatched file, or completed
+    /// one while files with a shared start wait; try the hash matcher.
     try_match: bool,
 }
 
@@ -158,6 +188,11 @@ pub(crate) struct JobSlices {
     work_dir: PathBuf,
     /// NZB file id → NZB filename (the name the assembler writes under).
     filenames: HashMap<String, String>,
+    /// NZB file id → how many articles it has.
+    article_counts: HashMap<String, usize>,
+    /// Held while files with a shared start are told apart, so that one pass
+    /// sees every file that is ready.
+    resolving: Mutex<()>,
     /// NZB files resumed with a downloaded segment of unknown offset. They are
     /// never tracked.
     resumed: HashSet<String>,
@@ -237,6 +272,12 @@ impl JobSlices {
                 .iter()
                 .map(|f| (f.id.clone(), f.filename.clone()))
                 .collect(),
+            article_counts: job
+                .files
+                .iter()
+                .map(|f| (f.id.clone(), f.articles.len()))
+                .collect(),
+            resolving: Mutex::new(()),
             resumed,
             index_on_disk,
             state: Mutex::new(state),
@@ -268,9 +309,12 @@ impl JobSlices {
             State::Ready(tracked) => {
                 if let Some(writes) = tracked.unmatched.get_mut(file_id) {
                     writes.push(Write { offset, len });
+                    let try_match = offset < PAR2_HASH_16K_LEN as u64
+                        || (!tracked.shared_start.is_empty()
+                            && self.landed_size(file_id, writes).is_some());
                     return Marked {
                         pending: Vec::new(),
-                        try_match: offset < PAR2_HASH_16K_LEN as u64,
+                        try_match,
                     };
                 }
                 let Some((index, path)) = tracked.files.get(file_id) else {
@@ -478,6 +522,12 @@ impl JobSlices {
             claimed,
             unmatched,
             hashed: HashSet::new(),
+            shared_start: HashMap::new(),
+            slice_md5s: layout
+                .files
+                .iter()
+                .map(|f| f.slices.iter().map(|s| s.md5).collect())
+                .collect(),
         });
         info!(
             slices = tracked.verifier.total_slices(),
@@ -569,30 +619,124 @@ impl JobSlices {
                 let State::Ready(tracked) = &mut *state else {
                     return pending;
                 };
-                let found = tracked
+                let mut found = tracked
                     .par2_files
                     .iter()
                     .enumerate()
-                    .position(|(i, (h, s))| {
-                        !tracked.claimed.contains(&i)
+                    .filter(|(i, (h, s))| {
+                        !tracked.claimed.contains(i)
                             && *h == digest
                             && (*s).min(PAR2_HASH_16K_LEN as u64) == len
-                    });
-                let Some(index) = found else {
+                    })
+                    .map(|(i, _)| i);
+                let Some(index) = found.next() else {
                     continue;
                 };
-                let Some(writes) = tracked.unmatched.remove(file_id) else {
+                if found.next().is_some() {
+                    if tracked.unmatched.contains_key(file_id) {
+                        tracked.shared_start.insert(file_id.clone(), digest);
+                    }
                     break;
-                };
-                tracked.claimed.insert(index);
-                tracked.untracked.remove(&index);
-                tracked.files.insert(file_id.clone(), (index, path.clone()));
-                info!(file = %self.filenames[file_id], par2_file = index, "Obfuscated file matched to PAR2 by 16 KiB hash");
-                for w in writes {
-                    let done = tracked.verifier.mark_written(index, w.offset, w.len);
-                    pending.extend(pending_for(&tracked.verifier, &path, done));
                 }
+                if !tracked.unmatched.contains_key(file_id) {
+                    break;
+                }
+                info!(file = %self.filenames[file_id], par2_file = index, "Obfuscated file matched to PAR2 by 16 KiB hash");
+                pending.extend(tracked.claim(file_id, index, &path));
                 break;
+            }
+        }
+        pending.extend(self.match_shared_starts());
+        pending
+    }
+
+    /// The size of an NZB file whose every article has landed without a gap.
+    fn landed_size(&self, file_id: &str, writes: &[Write]) -> Option<u64> {
+        let articles = *self.article_counts.get(file_id)?;
+        if writes.len() < articles {
+            return None;
+        }
+        let offsets: HashSet<u64> = writes.iter().map(|w| w.offset).collect();
+        let end = writes.iter().map(|w| w.offset + w.len).max()?;
+        (offsets.len() >= articles && covered_prefix(writes) == end).then_some(end)
+    }
+
+    /// Map the files whose first 16 KiB fit several PAR2 files, by the slices
+    /// in which those differ. A complete file that fits none of them is
+    /// damaged there. It gets a PAR2 file left over once no other file can
+    /// still claim one. Runs on a blocking task.
+    fn match_shared_starts(&self) -> Vec<PendingSlice> {
+        let _resolving = self.resolving.lock();
+        let mut pending = Vec::new();
+        for leftovers in [false, true] {
+            let mut ready: Vec<(String, [u8; 16], u64)> = {
+                let state = self.state.lock();
+                let State::Ready(tracked) = &*state else {
+                    return pending;
+                };
+                if tracked.shared_start.is_empty() {
+                    return pending;
+                }
+                if leftovers
+                    && tracked
+                        .unmatched
+                        .iter()
+                        .any(|(id, writes)| self.landed_size(id, writes).is_none())
+                {
+                    return pending;
+                }
+                tracked
+                    .shared_start
+                    .iter()
+                    .filter_map(|(id, hash)| {
+                        let size = self.landed_size(id, tracked.unmatched.get(id)?)?;
+                        Some((id.clone(), *hash, size))
+                    })
+                    .collect()
+            };
+            ready.sort_unstable();
+            for (file_id, hash, size) in ready {
+                let Some(path) =
+                    nzb_core::path::safe_join(&self.work_dir, &self.filenames[&file_id])
+                else {
+                    continue;
+                };
+                let (free, md5s, slice_size) = {
+                    let state = self.state.lock();
+                    let State::Ready(tracked) = &*state else {
+                        return pending;
+                    };
+                    let free: Vec<usize> = (0..tracked.par2_files.len())
+                        .filter(|i| {
+                            let (known, known_size) = tracked.par2_files[*i];
+                            !tracked.claimed.contains(i)
+                                && known == hash
+                                && (leftovers || known_size == size)
+                        })
+                        .collect();
+                    let md5s: Vec<Vec<[u8; 16]>> = free
+                        .iter()
+                        .map(|i| tracked.slice_md5s[*i].clone())
+                        .collect();
+                    (free, md5s, tracked.verifier.slice_size())
+                };
+                let index = if leftovers {
+                    free.first().copied()
+                } else {
+                    match_by_slices(&path, size, slice_size, &md5s).map(|i| free[i])
+                };
+                let Some(index) = index else {
+                    continue;
+                };
+                let mut state = self.state.lock();
+                let State::Ready(tracked) = &mut *state else {
+                    return pending;
+                };
+                if tracked.claimed.contains(&index) {
+                    continue;
+                }
+                info!(file = %self.filenames[&file_id], par2_file = index, leftovers, "Obfuscated file with a shared start matched to PAR2");
+                pending.extend(tracked.claim(&file_id, index, &path));
             }
         }
         pending
@@ -1024,6 +1168,32 @@ fn covered_prefix(writes: &[Write]) -> u64 {
         end = end.max(w.offset + w.len);
     }
     end
+}
+
+/// Which of `files`, given as slice MD5s, the file at `path` equals in every
+/// slice where they differ.
+fn match_by_slices(
+    path: &Path,
+    size: u64,
+    slice_size: u64,
+    files: &[Vec<[u8; 16]>],
+) -> Option<usize> {
+    let mut matches: Vec<usize> = (0..files.len()).collect();
+    for index in distinguishing_slices(files) {
+        let offset = index as u64 * slice_size;
+        let len = size.saturating_sub(offset).min(slice_size);
+        let mut bytes = match read_range(path, offset, len) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                debug!(path = %path.display(), slice = index, "Slice unreadable: {e}");
+                return None;
+            }
+        };
+        bytes.resize(slice_size as usize, 0);
+        let md5: [u8; 16] = Md5::digest(&bytes).into();
+        matches.retain(|i| files[*i].get(index) == Some(&md5));
+    }
+    matches.first().copied()
 }
 
 fn read_range(path: &Path, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
