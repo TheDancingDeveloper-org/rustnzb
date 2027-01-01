@@ -86,6 +86,10 @@ const CIRCUIT_BREAK_THRESHOLD: u32 = 3;
 const AUTH_FAILURE_COOLDOWN: Duration = Duration::from_mins(2);
 /// Cooldown after transient connection failures exceed threshold.
 const TRANSIENT_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+/// How long new logins to a server wait after it refused one with a 502 while
+/// other sessions to it were open (typically its session limit). The open
+/// sessions keep working meanwhile.
+const LOGIN_REFUSED_BACKOFF: Duration = Duration::from_secs(30);
 /// Supervisor tick interval for detecting stuck jobs.
 const SUPERVISOR_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -317,6 +321,14 @@ impl ConnectionTracker {
                 }
             }
         }
+    }
+
+    /// Workers' currently open (authenticated) sockets to `server_id`.
+    fn open_count(&self, server_id: &str) -> usize {
+        self.pools
+            .lock()
+            .get(server_id)
+            .map_or(0, |slot| slot.open.load(Ordering::Relaxed))
     }
 
     /// Forget a server entirely (e.g. on `update_servers` removing it).
@@ -572,6 +584,9 @@ pub struct ServerHealth {
     pub disabled_until: Option<Instant>,
     pub reason: Option<String>,
     pub is_auth_failure: bool,
+    /// No new logins until then. Unlike `disabled_until` this leaves the
+    /// server available: its open sessions keep fetching.
+    login_backoff_until: Option<Instant>,
 }
 
 impl Default for ServerHealth {
@@ -587,7 +602,21 @@ impl ServerHealth {
             disabled_until: None,
             reason: None,
             is_auth_failure: false,
+            login_backoff_until: None,
         }
+    }
+
+    /// Whether a worker may open a new session now.
+    fn may_login(&self) -> bool {
+        self.is_available()
+            && self
+                .login_backoff_until
+                .is_none_or(|until| Instant::now() >= until)
+    }
+
+    /// The server refused a login while other sessions to it were open.
+    fn back_off_logins(&mut self) {
+        self.login_backoff_until = Some(Instant::now() + LOGIN_REFUSED_BACKOFF);
     }
 
     pub fn is_available(&self) -> bool {
@@ -612,8 +641,13 @@ impl ServerHealth {
         }
     }
 
+    /// A login succeeded. A login backoff runs its course: a session that
+    /// connected says nothing about room for another one.
     pub fn record_success(&mut self) {
-        *self = Self::new();
+        *self = Self {
+            login_backoff_until: self.login_backoff_until,
+            ..Self::new()
+        };
     }
 
     fn snapshot(&self) -> ServerHealthSnapshot {
@@ -2491,6 +2525,23 @@ async fn pool_worker(
             continue 'reconnect;
         }
 
+        // The server refused a login while it kept serving other sessions:
+        // wait before asking for another one. Waiting is not a stall, and the
+        // permit goes back so WebDAV or repair can use it. Once no session is
+        // left, log in at once: nothing else would fetch this server's
+        // articles, and a refusal then opens the circuit.
+        let may_login = pool
+            .server_health
+            .lock()
+            .get(&primary_server.id)
+            .is_none_or(ServerHealth::may_login);
+        if !may_login && pool.conn_tracker.open_count(&primary_server.id) > 0 {
+            conn_slot.release_permit();
+            last_progress.store(pool.elapsed_ms(), Ordering::Relaxed);
+            tokio::time::sleep(WORKER_IDLE_POLL).await;
+            continue 'reconnect;
+        }
+
         // An idle worker gave its permit back; take one again before
         // opening a socket.
         if !conn_slot.has_permit()
@@ -2538,6 +2589,7 @@ async fn pool_worker(
                 &worker_id,
                 &pool.server_health,
                 &pool.servers,
+                &pool.conn_tracker,
             ),
             connect_span,
         )
@@ -3727,6 +3779,7 @@ async fn connect_with_retry(
     worker_id: &str,
     server_health: &ServerHealthMap,
     all_servers: &Arc<Mutex<Vec<ServerConfig>>>,
+    conn_tracker: &ConnectionTracker,
 ) -> Result<(), String> {
     for attempt in 1..=MAX_RECONNECT_ATTEMPTS {
         {
@@ -3772,6 +3825,29 @@ async fn connect_with_retry(
                     .or_default()
                     .record_success();
                 return Ok(());
+            }
+            // A 502 while other sessions are open is about this login (most
+            // often the account's session limit), not about the server.
+            // Opening the circuit would drop the sessions that work and hold
+            // every article only this server has. If the server really is
+            // down, those sessions fail too and the next refusal opens it.
+            Err(e @ NntpError::ServiceUnavailable(_))
+                if conn_tracker.open_count(&server.id) > 0 =>
+            {
+                server_health
+                    .lock()
+                    .entry(server.id.clone())
+                    .or_default()
+                    .back_off_logins();
+                warn!(
+                    worker = %worker_id,
+                    server = %current_config.name,
+                    host = %current_config.host,
+                    error = %e,
+                    backoff_secs = LOGIN_REFUSED_BACKOFF.as_secs(),
+                    "Login refused while other sessions are open — delaying new logins"
+                );
+                return Err(format!("Login refused: {e}"));
             }
             Err(e) => {
                 let is_auth = matches!(e, NntpError::Auth(_) | NntpError::ServiceUnavailable(_));
@@ -6959,6 +7035,27 @@ mod tests {
             progress_rx.recv().await,
             Some(ProgressUpdate::ProvidersAvailable { .. })
         ));
+    }
+
+    #[test]
+    fn refused_login_delays_logins_but_keeps_the_server_available() {
+        let mut health = ServerHealth::new();
+        assert!(health.may_login());
+
+        health.back_off_logins();
+        assert!(health.is_available());
+        assert!(!health.may_login());
+
+        // Another login finishing does not mean there is room for more.
+        health.record_success();
+        assert!(!health.may_login());
+
+        health.login_backoff_until = Some(Instant::now());
+        assert!(health.may_login());
+
+        // An open circuit refuses logins too.
+        health.record_failure(true, "502 on connect");
+        assert!(!health.may_login());
     }
 
     #[test]
