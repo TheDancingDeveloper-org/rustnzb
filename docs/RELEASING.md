@@ -30,11 +30,11 @@ Prefer shipping a stable release only after a pre-release has soaked:
    The release workflow publishes `:v1.5.0-beta.1` + `:beta` and a GitHub
    pre-release. `:latest` is untouched.
 2. Let it soak. Bump the suffix (`-beta.2`, …) for fixes during soak.
-3. When satisfied, run the **Promote pre-release to stable** workflow
-   (`workflow_dispatch`) with the soaked tag. It copies the **exact image
-   digest** that soaked to `:v1.5.0` + `:latest`, then rebuilds the standalone
-   release binaries from the same commit and publishes the stable GitHub
-   release.
+3. When satisfied, check in `docs/releases/vX.Y.Z.md` on `main`, then run the
+   **Promote pre-release to stable** workflow (`workflow_dispatch`) with the
+   soaked tag. It rebuilds the standalone binaries from that commit with stable
+   version metadata and publishes the GitHub release. It then copies the
+   **exact image digest** that soaked to `:v1.5.0` and `:latest`.
 
 Because promotion copies the soaked image by digest, `:v1.5.0` is byte-identical
 to the beta that was tested; only the tag changes. The image's own embedded
@@ -118,9 +118,8 @@ release body. Review the notes before publishing.
 Check in a notes file for every tag you push, in the release pull request.
 Each entry in it, and in the `CHANGELOG.md` section it is built from, links the
 pull request and the commits that made the change, as full URLs;
-[`docs/releases/v1.8.2.md`](releases/v1.8.2.md) is the model. A stable release
-created by the promotion workflow gets GitHub-generated notes even when a
-notes file exists; edit the release body afterwards if the file should be used.
+[`docs/releases/v1.8.2.md`](releases/v1.8.2.md) is the model. The promotion
+workflow reads the stable notes from the `main` revision that launched it.
 
 ## AppImage and macOS dmg
 
