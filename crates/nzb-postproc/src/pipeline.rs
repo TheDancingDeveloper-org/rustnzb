@@ -1,8 +1,8 @@
 //! Post-processing pipeline orchestrator.
 //!
 //! Stages:
-//! - **Verify** — native PAR2 verification (skipped when articles_failed == 0,
-//!   unless the download asks for it with `verify_required`)
+//! - **Verify** — native PAR2 verification (skipped when all articles arrived
+//!   and neither the download nor its in-flight slice map calls for a check)
 //! - **Repair** — native PAR2 repair when files are damaged
 //! - **Extract** — unpack RAR, 7z, ZIP archives
 //! - **Cleanup** — remove archive/par2 files
@@ -77,41 +77,154 @@ enum VerifyRepairOutcome {
 
 /// Parse every distinct PAR2 recovery set present in `paths`.
 ///
-/// Index files are preferred because every PAR2 file in a set describes the
-/// same recovery set. Duplicate index files are collapsed by
-/// `recovery_set_id`. A post may omit the plain `.par2` index and ship only
-/// `.volNNN+NNN.par2` volumes; when no index parses, the volumes carry the
-/// same critical packets, so they are tried as a fallback. Parse failures are
-/// collected so the caller can report them without aborting the other sets.
-/// A job that carries two independently posted releases yields two sets here;
-/// earlier code only ever inspected `par2_files[0]`, silently ignoring the
-/// rest.
-fn parse_par2_sets(paths: &[PathBuf]) -> (Vec<rust_par2::Par2FileSet>, Vec<String>) {
-    let mut recovery_set_ids = HashSet::new();
-    let mut sets = Vec::new();
+/// Every PAR2 file of a set carries the same file and slice metadata, so the
+/// small index files are read first. Volumes (`*.volNNN+NNN.par2`) are large
+/// and are only read for a set none of whose files gave complete metadata: a
+/// post may ship without an index, or with a damaged one. They are read in
+/// turn until the set is complete, and what each one still carries is merged.
+///
+/// Files describing the same recovery set are collapsed by `recovery_set_id`.
+/// A job that carries two independently posted releases yields two sets.
+/// Failures are collected so the caller can report them without aborting the
+/// other sets. This reads whole files, so call it from a blocking thread.
+fn parse_par2_sets(paths: &[PathBuf]) -> ParsedPar2Sets {
+    let mut sets: Vec<rust_par2::Par2FileSet> = Vec::new();
     let mut errors = Vec::new();
-    let (volume_paths, index_paths): (Vec<_>, Vec<_>) = paths.iter().partition(|path| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| is_par2_volume(&name.to_ascii_lowercase()))
-    });
-    for path in index_paths {
+    // Names (without `.volNNN+NNN.par2`) whose metadata is complete.
+    let mut complete_names = HashSet::new();
+    let (volumes, indexes): (Vec<_>, Vec<_>) = paths
+        .iter()
+        .map(|path| (path, par2_set_name(path)))
+        .partition(|(path, _)| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| is_par2_volume(&name.to_ascii_lowercase()))
+        });
+    let mut index_ids = HashSet::new();
+    for (path, name) in indexes {
         match rust_par2::parse(path) {
-            Ok(set) if recovery_set_ids.insert(set.recovery_set_id) => sets.push(set),
-            Ok(_) => {}
+            Ok(set) => {
+                index_ids.insert(set.recovery_set_id);
+                if merge_par2_set(&mut sets, set) {
+                    complete_names.insert(name);
+                }
+            }
             Err(error) => errors.push(format!("{}: {error}", path.display())),
         }
     }
-    if sets.is_empty() {
-        for path in volume_paths {
-            match rust_par2::parse(path) {
-                Ok(set) if recovery_set_ids.insert(set.recovery_set_id) => sets.push(set),
-                Ok(_) => {}
-                Err(error) => errors.push(format!("{}: {error}", path.display())),
+    for (path, name) in volumes {
+        if complete_names.contains(&name) {
+            continue;
+        }
+        match rust_par2::parse(path) {
+            Ok(set) => {
+                if merge_par2_set(&mut sets, set) {
+                    complete_names.insert(name);
+                }
+            }
+            Err(error) => errors.push(format!("{}: {error}", path.display())),
+        }
+    }
+    // Incomplete metadata from volumes alone would vouch for files it does
+    // not mention. An incomplete index is still used, as it always was.
+    let found = sets.len();
+    let mut unsafe_names = false;
+    sets.retain(|set| {
+        let problem = if !par2_names_stay_in_job(set) {
+            unsafe_names = true;
+            "PAR2 metadata names a file outside the download folder"
+        } else if !index_ids.contains(&set.recovery_set_id) && !par2_set_is_complete(set) {
+            "PAR2 volumes carry incomplete file metadata"
+        } else {
+            return true;
+        };
+        warn!("Recovery set not used: {problem}");
+        errors.insert(0, problem.to_string());
+        false
+    });
+    ParsedPar2Sets {
+        rejected: found - sets.len(),
+        unsafe_names,
+        sets,
+        errors,
+    }
+}
+
+/// What [`parse_par2_sets`] found.
+#[derive(Default)]
+struct ParsedPar2Sets {
+    sets: Vec<rust_par2::Par2FileSet>,
+    /// Sets that were readable but can't be trusted to verify the job.
+    rejected: usize,
+    /// Whether one of them was rejected for its filenames.
+    unsafe_names: bool,
+    errors: Vec<String>,
+}
+
+/// Whether every filename in `set` stays below the job directory. The names
+/// come from the post, and both rename and repair write to them.
+fn par2_names_stay_in_job(set: &rust_par2::Par2FileSet) -> bool {
+    set.files.values().all(|file| {
+        Path::new(&file.filename).components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+    })
+}
+
+/// The set name a PAR2 file belongs to, going by its filename.
+fn par2_set_name(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let stem = name.strip_suffix(".par2").unwrap_or(&name);
+    match stem.rfind(".vol") {
+        Some(end) if is_par2_volume(&name) => stem[..end].to_string(),
+        _ => stem.to_string(),
+    }
+}
+
+/// Whether `set` describes every file of the recovery set, slices included.
+fn par2_set_is_complete(set: &rust_par2::Par2FileSet) -> bool {
+    !set.file_order.is_empty()
+        && set.slice_size > 0
+        && set.file_order.iter().all(|id| {
+            set.files
+                .get(id)
+                .is_some_and(|file| file.slices.len() as u64 == file.size.div_ceil(set.slice_size))
+        })
+}
+
+/// Add `set` to `sets`, filling gaps when that recovery set is already there.
+/// Returns whether the recovery set is now complete.
+fn merge_par2_set(sets: &mut Vec<rust_par2::Par2FileSet>, set: rust_par2::Par2FileSet) -> bool {
+    let Some(known) = sets
+        .iter_mut()
+        .find(|known| known.recovery_set_id == set.recovery_set_id)
+    else {
+        let complete = par2_set_is_complete(&set);
+        sets.push(set);
+        return complete;
+    };
+    if known.file_order.is_empty() {
+        known.file_order = set.file_order;
+    }
+    for (id, file) in set.files {
+        match known.files.entry(id) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(file);
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if entry.get().slices.is_empty() {
+                    entry.get_mut().slices = file.slices;
+                }
             }
         }
     }
-    (sets, errors)
+    par2_set_is_complete(known)
 }
 
 /// How one recovery set was verified, for its stage result (WI-147).
@@ -659,7 +772,7 @@ async fn run_par2_stage(
     //
     // When articles_failed == 0 the files are known-good from CRC checks
     // during yEnc decode, so we skip the expensive MD5 verification pass,
-    // unless the download could not prove the bytes were placed correctly.
+    // unless the download or slice map could not verify the assembled bytes.
     // Obfuscated posts may carry PAR2 files with no `.par2` extension
     // (rustnzb#368); name them by content so the set is found below.
     let labelled = label_unnamed_par2_files(job_dir);
@@ -667,6 +780,11 @@ async fn run_par2_stage(
         info!(labelled, "Labelled PAR2 files identified by content");
     }
     let par2_files = find_par2_files(job_dir);
+    let verify_required = config.verify_required
+        || config
+            .slice_map
+            .as_ref()
+            .is_some_and(|map| map.damaged > 0 || map.unknown > 0);
 
     info!(
         par2_files = par2_files.len(),
@@ -696,12 +814,49 @@ async fn run_par2_stage(
         }
     } else {
         let started = Instant::now();
-        let (file_sets, parse_errors) = parse_par2_sets(&par2_files);
+        let ParsedPar2Sets {
+            sets: file_sets,
+            rejected,
+            unsafe_names,
+            errors: parse_errors,
+        } = match tokio::task::spawn_blocking(move || parse_par2_sets(&par2_files)).await {
+            Ok(parsed) => parsed,
+            Err(error) => ParsedPar2Sets {
+                errors: vec![format!("PAR2 parser stopped: {error}")],
+                ..Default::default()
+            },
+        };
         debug!(
             recovery_sets = file_sets.len(),
             parse_failures = parse_errors.len(),
             "Parsed distinct PAR2 recovery sets"
         );
+
+        if rejected > 0 && !file_sets.is_empty() && (config.articles_failed > 0 || verify_required)
+        {
+            // The other sets say nothing about the files of this one. Stray
+            // volumes may leave a set incomplete in a good download, so that
+            // alone is only reported.
+            if unsafe_names {
+                *pipeline_ok = false;
+                *failure_code = Some(JobFailureCode::RepairFailed);
+            }
+            stages.push(StageResult {
+                name: "Verify".to_string(),
+                status: if unsafe_names {
+                    StageStatus::Failed
+                } else {
+                    StageStatus::Skipped
+                },
+                message: Some(format!(
+                    "{rejected} recovery set(s) not used: {}",
+                    parse_errors
+                        .first()
+                        .map_or("unusable metadata", String::as_str)
+                )),
+                duration_secs: started.elapsed().as_secs_f64(),
+            });
+        }
 
         if file_sets.is_empty() {
             // Nothing parsed into a usable recovery set (every index file failed
@@ -710,13 +865,23 @@ async fn run_par2_stage(
                 .first()
                 .map(String::as_str)
                 .unwrap_or("no PAR2 index file found");
-            if config.articles_failed == 0 {
+            if config.articles_failed == 0 && !verify_required {
                 stages.push(StageResult {
                     name: "Verify".to_string(),
                     status: StageStatus::Skipped,
                     message: Some(format!(
                         "PAR2 parse failed ({error}), but zero article failures"
                     )),
+                    duration_secs: started.elapsed().as_secs_f64(),
+                });
+            } else if rejected > 0 {
+                // Repairing straight from the files would use the same metadata.
+                *pipeline_ok = false;
+                *failure_code = Some(JobFailureCode::RepairFailed);
+                stages.push(StageResult {
+                    name: "Verify".to_string(),
+                    status: StageStatus::Failed,
+                    message: Some(format!("The download can't be verified: {error}")),
                     duration_secs: started.elapsed().as_secs_f64(),
                 });
             } else {
@@ -738,7 +903,7 @@ async fn run_par2_stage(
                 }
                 stages.push(repair_result);
             }
-        } else if config.articles_failed == 0 && !config.verify_required {
+        } else if config.articles_failed == 0 && !verify_required {
             // Files are known-good from CRC checks during yEnc decode, so the
             // expensive MD5 verification pass is skipped.
             //
