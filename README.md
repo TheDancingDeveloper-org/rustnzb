@@ -95,7 +95,7 @@ Choose a build by its image tag:
 | Tag | What you get |
 | --- | --- |
 | `:latest` | The newest stable release. |
-| `:beta` | The newest pre-release, being tested before it becomes stable. |
+| `:beta` | The most recent pre-release. Can be older than `:latest` between beta cycles. |
 | `:nightly` | `main`, rebuilt at most once a day. Newest fixes, least tested ([Nightly release](https://github.com/TheDancingDeveloper-org/rustnzb/releases/tag/nightly)). |
 
 | Variable | Meaning |
