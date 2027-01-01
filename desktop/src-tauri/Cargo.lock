@@ -4348,7 +4348,7 @@ dependencies = [
 
 [[package]]
 name = "rustnzb"
-version = "1.8.3"
+version = "1.8.4-beta.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -4387,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "rustnzb-desktop"
-version = "1.8.3"
+version = "1.8.4-beta.1"
 dependencies = [
  "anyhow",
  "directories",
