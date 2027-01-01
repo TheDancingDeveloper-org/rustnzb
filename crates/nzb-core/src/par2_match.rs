@@ -76,9 +76,57 @@ where
     out
 }
 
+/// The slice indices that tell `files` apart, each given as its slice
+/// checksums in order.
+///
+/// Files can share their first 16 KiB, and so their `hash_16k`: archive
+/// volumes full of padding differ only in their last slice. Files that are
+/// still equal at every returned index have the same checksums throughout.
+pub fn distinguishing_slices<T: Eq + Hash>(files: &[Vec<T>]) -> Vec<usize> {
+    let longest = files.iter().map(Vec::len).max().unwrap_or(0);
+    let mut class = vec![0usize; files.len()];
+    let mut classes = 1;
+    let mut indices = Vec::new();
+    for index in 0..longest {
+        if classes >= files.len() {
+            break;
+        }
+        let mut split: HashMap<(usize, Option<&T>), usize> = HashMap::new();
+        let refined: Vec<usize> = files
+            .iter()
+            .zip(&class)
+            .map(|(file, class)| {
+                let next = split.len();
+                *split.entry((*class, file.get(index))).or_insert(next)
+            })
+            .collect();
+        if split.len() > classes {
+            classes = split.len();
+            class = refined;
+            indices.push(index);
+        }
+    }
+    indices
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishing_slices_are_the_ones_that_split_the_group() {
+        // Only the last slice differs.
+        let files = [vec![1, 2, 3], vec![1, 2, 4], vec![1, 2, 5]];
+        assert_eq!(distinguishing_slices(&files), [2]);
+        // No single slice is enough; index 1 adds nothing.
+        let files = [vec![1, 7, 3], vec![1, 7, 4], vec![2, 8, 4]];
+        assert_eq!(distinguishing_slices(&files), [0, 2]);
+        // A shorter file differs where it has no slice.
+        assert_eq!(distinguishing_slices(&[vec![1], vec![1, 1]]), [1]);
+        // Nothing tells equal files apart.
+        assert!(distinguishing_slices(&[vec![1, 2], vec![1, 2]]).is_empty());
+        assert!(distinguishing_slices::<u8>(&[]).is_empty());
+    }
 
     fn p(id: u8, name: &str, h: u8, size: u64) -> Par2FileRef<'_, u8> {
         Par2FileRef {

@@ -7,7 +7,7 @@
 //! - **Extract** — unpack RAR, 7z, ZIP archives
 //! - **Cleanup** — remove archive/par2 files
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -1221,18 +1221,26 @@ async fn run_content_check_stage(job_dir: &Path, config: &PostProcConfig) -> Sta
 /// stores for each file) and renames them to what PAR2 expects. This is the
 /// same approach used by SABnzbd's `decode_par2()`.
 ///
+/// Several PAR2 files can share that hash, such as volumes full of padding.
+/// Those are told apart by the slices in which they differ. A file that fits
+/// none of them is left alone, unless `guess` is set: then it gets one of the
+/// names left over, because its start still says it belongs to the group.
+///
 /// This reads files, so call it from a blocking thread.
-fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path) {
-    // Map expected hash_16k → par2 filename, for the files not yet present
+fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path, guess: bool) {
+    // Map expected hash_16k → par2 files, for the files not yet present
     // under their PAR2 name. A set where some files kept their names and
     // others were obfuscated (rustnzb#368) still gets the rest renamed.
-    let mut expected: std::collections::HashMap<[u8; 16], &str> = std::collections::HashMap::new();
+    let mut expected: HashMap<[u8; 16], Vec<&rust_par2::Par2File>> = HashMap::new();
     let mut present: HashSet<&str> = HashSet::new();
     for par2_file in file_set.files.values() {
         if dir.join(&par2_file.filename).exists() {
             present.insert(&par2_file.filename);
         } else {
-            expected.insert(par2_file.hash_16k, &par2_file.filename);
+            expected
+                .entry(par2_file.hash_16k)
+                .or_default()
+                .push(par2_file);
         }
     }
     if expected.is_empty() {
@@ -1245,7 +1253,7 @@ fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path) {
         Err(_) => return,
     };
 
-    let mut renamed = 0u32;
+    let mut found: HashMap<[u8; 16], Vec<PathBuf>> = HashMap::new();
     for entry in &entries {
         let path = entry.path();
         if !path.is_file() {
@@ -1267,8 +1275,37 @@ fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path) {
             Err(_) => continue,
         };
 
-        if let Some(&par2_name) = expected.get(&hash) {
-            renamed += u32::from(rename_to(&path, dir, par2_name));
+        if expected.contains_key(&hash) {
+            found.entry(hash).or_default().push(path);
+        }
+    }
+
+    let mut renamed = 0u32;
+    for (hash, mut paths) in found {
+        let mut files = expected.remove(&hash).unwrap_or_default();
+        paths.sort();
+        files.sort_by(|a, b| a.filename.cmp(&b.filename));
+        if files.len() > 1 {
+            let slices: Vec<Vec<[u8; 16]>> = files
+                .iter()
+                .map(|file| file.slices.iter().map(|slice| slice.md5).collect())
+                .collect();
+            let mut differing = nzb_core::distinguishing_slices(&slices);
+            differing.truncate(MAX_IDENTIFY_SLICES);
+            paths.retain(|path| {
+                let Some(index) = match_by_content(path, &files, &differing, file_set.slice_size)
+                else {
+                    return true;
+                };
+                renamed += u32::from(rename_to(path, dir, &files.remove(index).filename));
+                false
+            });
+            if !guess {
+                continue;
+            }
+        }
+        for (path, file) in paths.iter().zip(files) {
+            renamed += u32::from(rename_to(path, dir, &file.filename));
         }
     }
 
@@ -1278,6 +1315,33 @@ fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path) {
             "PAR2-guided deobfuscation: renamed files to match PAR2 expected names"
         );
     }
+}
+
+/// The index of the file in `files` that the one at `path` equals in size and
+/// in every slice listed in `differing`.
+fn match_by_content(
+    path: &Path,
+    files: &[&rust_par2::Par2File],
+    differing: &[usize],
+    slice_size: u64,
+) -> Option<usize> {
+    use std::io::{Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let mut slices = Vec::with_capacity(differing.len());
+    for &index in differing {
+        let offset = (index as u64).checked_mul(slice_size)?;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        slices.push(hash_slice(&mut file, slice_size).ok()?.map(|hash| hash.md5));
+    }
+    files.iter().position(|known| {
+        known.size == size
+            && differing
+                .iter()
+                .zip(&slices)
+                .all(|(&index, md5)| known.slices.get(index).map(|slice| slice.md5) == *md5)
+    })
 }
 
 /// Rename `path` to `par2_name` in `dir` unless that name is taken.
@@ -1380,11 +1444,14 @@ fn match_by_slice<'a>(
     let affordable = usize::try_from(MAX_IDENTIFY_BYTES / set.slice_size).unwrap_or(usize::MAX);
     let mut file = std::fs::File::open(path).ok()?;
     for index in 0..most_slices.min(MAX_IDENTIFY_SLICES).min(affordable) {
-        let (crc32, md5) = match hash_slice(&mut file, set.slice_size).ok()? {
-            SliceRead::End => return None,
-            SliceRead::Uniform => continue,
-            SliceRead::Hashed { crc32, md5 } => (crc32, md5),
-        };
+        let SliceHash {
+            crc32,
+            md5,
+            uniform,
+        } = hash_slice(&mut file, set.slice_size).ok()??;
+        if uniform {
+            continue;
+        }
         let mut matches = set.files.values().filter(|file| {
             file.slices
                 .get(index)
@@ -1397,19 +1464,16 @@ fn match_by_slice<'a>(
     None
 }
 
-enum SliceRead {
-    End,
+struct SliceHash {
+    crc32: u32,
+    md5: [u8; 16],
     /// Every byte read was the same.
-    Uniform,
-    Hashed {
-        crc32: u32,
-        md5: [u8; 16],
-    },
+    uniform: bool,
 }
 
 /// Hash the next slice of `file`, zero-padded to `slice_size` as PAR2 does,
-/// without holding it in memory.
-fn hash_slice(file: &mut std::fs::File, slice_size: u64) -> std::io::Result<SliceRead> {
+/// without holding it in memory. `None` at the end of the file.
+fn hash_slice(file: &mut std::fs::File, slice_size: u64) -> std::io::Result<Option<SliceHash>> {
     use md5::{Digest, Md5};
     use std::io::Read;
 
@@ -1431,10 +1495,7 @@ fn hash_slice(file: &mut std::fs::File, slice_size: u64) -> std::io::Result<Slic
         remaining -= read as u64;
     }
     if first.is_none() {
-        return Ok(SliceRead::End);
-    }
-    if uniform {
-        return Ok(SliceRead::Uniform);
+        return Ok(None);
     }
     buffer.fill(0);
     while remaining > 0 {
@@ -1443,10 +1504,11 @@ fn hash_slice(file: &mut std::fs::File, slice_size: u64) -> std::io::Result<Slic
         md5.update(&buffer[..pad]);
         remaining -= pad as u64;
     }
-    Ok(SliceRead::Hashed {
+    Ok(Some(SliceHash {
         crc32: crc32.finalize(),
         md5: md5.finalize().into(),
-    })
+        uniform,
+    }))
 }
 
 /// Give the files of every set their PAR2 names, on a blocking thread.
@@ -1461,10 +1523,14 @@ async fn rename_sets(
     let (sets, dir) = (Arc::clone(&file_sets), dir.to_path_buf());
     let renamed = tokio::task::spawn_blocking(move || {
         for file_set in sets.iter() {
-            rename_to_par2_names(file_set, &dir);
+            rename_to_par2_names(file_set, &dir, false);
         }
         if damaged {
             rename_damaged_to_par2_names(&sets, &dir);
+        }
+        // Only once every file that can be identified has its name.
+        for file_set in sets.iter() {
+            rename_to_par2_names(file_set, &dir, true);
         }
     })
     .await;
@@ -2549,7 +2615,7 @@ mod tests {
             ],
         );
 
-        rename_to_par2_names(&file_set, dir.path());
+        rename_to_par2_names(&file_set, dir.path(), true);
 
         // Files should be renamed to PAR2 expected names
         assert!(
@@ -2580,7 +2646,7 @@ mod tests {
 
         let file_set = make_par2_file_set(dir.path(), &[("xY7kQ3.part01.rar", content)]);
 
-        rename_to_par2_names(&file_set, dir.path());
+        rename_to_par2_names(&file_set, dir.path(), true);
 
         // File should still exist with same name (no rename needed)
         assert!(dir.path().join("xY7kQ3.part01.rar").exists());
@@ -2597,7 +2663,7 @@ mod tests {
 
         let file_set = make_par2_file_set(dir.path(), &[("obfuscated.par2", content)]);
 
-        rename_to_par2_names(&file_set, dir.path());
+        rename_to_par2_names(&file_set, dir.path(), true);
 
         // PAR2 file should NOT be renamed
         assert!(
@@ -2618,7 +2684,7 @@ mod tests {
             &[("xY7kQ3.part01.rar", b"different data" as &[u8])],
         );
 
-        rename_to_par2_names(&file_set, dir.path());
+        rename_to_par2_names(&file_set, dir.path(), true);
 
         // File should remain with original name (no hash match)
         assert!(dir.path().join("Movie.Name.part01.rar").exists());
