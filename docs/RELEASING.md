@@ -14,7 +14,8 @@ The container image is published to GHCR (`…/rustnzbd`) on these tag channels:
 - **`:vX.Y.Z`** / **`:vX.Y.Z-beta.N`** — immutable, one per tag.
 - **`:nightly`** — `main` as of the last nightly run (16:17 UTC), built only
   when `main` has changed, with `:nightly-YYYYMMDD-<sha>` for pinning. Untested
-  beyond CI and a startup smoke test. No git tag or GitHub release
+  beyond CI and a startup smoke test. One rolling "Nightly" pre-release (tag
+  `nightly`) describes the current build
   (`.github/workflows/nightly.yml`).
 
 Pre-release tags use a suffix: `vX.Y.Z-beta.N` (also `-rc.N` / `-alpha.N`).
