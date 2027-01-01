@@ -1,8 +1,8 @@
 //! Post-processing pipeline orchestrator.
 //!
 //! Stages:
-//! - **Verify** — native PAR2 verification (skipped when articles_failed == 0,
-//!   unless the download asks for it with `verify_required`)
+//! - **Verify** — native PAR2 verification (skipped when all articles arrived
+//!   and neither the download nor its in-flight slice map calls for a check)
 //! - **Repair** — native PAR2 repair when files are damaged
 //! - **Extract** — unpack RAR, 7z, ZIP archives
 //! - **Cleanup** — remove archive/par2 files
@@ -646,7 +646,7 @@ async fn run_par2_stage(
     //
     // When articles_failed == 0 the files are known-good from CRC checks
     // during yEnc decode, so we skip the expensive MD5 verification pass,
-    // unless the download could not prove the bytes were placed correctly.
+    // unless the download or slice map could not verify the assembled bytes.
     // Obfuscated posts may carry PAR2 files with no `.par2` extension
     // (rustnzb#368); name them by content so the set is found below.
     let labelled = label_unnamed_par2_files(job_dir);
@@ -654,6 +654,11 @@ async fn run_par2_stage(
         info!(labelled, "Labelled PAR2 files identified by content");
     }
     let par2_files = find_par2_files(job_dir);
+    let verify_required = config.verify_required
+        || config
+            .slice_map
+            .as_ref()
+            .is_some_and(|map| map.damaged > 0 || map.unknown > 0);
 
     info!(
         par2_files = par2_files.len(),
@@ -697,7 +702,7 @@ async fn run_par2_stage(
                 .first()
                 .map(String::as_str)
                 .unwrap_or("no PAR2 index file found");
-            if config.articles_failed == 0 {
+            if config.articles_failed == 0 && !verify_required {
                 stages.push(StageResult {
                     name: "Verify".to_string(),
                     status: StageStatus::Skipped,
@@ -725,7 +730,7 @@ async fn run_par2_stage(
                 }
                 stages.push(repair_result);
             }
-        } else if config.articles_failed == 0 && !config.verify_required {
+        } else if config.articles_failed == 0 && !verify_required {
             // Files are known-good from CRC checks during yEnc decode, so the
             // expensive MD5 verification pass is skipped.
             //
