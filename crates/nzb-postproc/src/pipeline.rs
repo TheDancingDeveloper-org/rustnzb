@@ -723,12 +723,15 @@ async fn run_par2_stage(
                 .map(String::as_str)
                 .unwrap_or("no PAR2 index file found");
             if config.articles_failed <= config.sidecar_articles_failed && !verify_required {
+                let failures = if config.articles_failed == 0 {
+                    "zero article failures"
+                } else {
+                    "no content article failed"
+                };
                 stages.push(StageResult {
                     name: "Verify".to_string(),
                     status: StageStatus::Skipped,
-                    message: Some(format!(
-                        "PAR2 parse failed ({error}), but no content article failed"
-                    )),
+                    message: Some(format!("PAR2 parse failed ({error}), but {failures}")),
                     duration_secs: started.elapsed().as_secs_f64(),
                 });
             } else {
