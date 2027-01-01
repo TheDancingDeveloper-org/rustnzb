@@ -32,6 +32,5 @@ pub use dispatch_engine::{DispatchEngine, DispatchHandle};
 pub use download_engine::{
     ConnectionSlot, ConnectionTracker, PriorProgress, ProgressUpdate, ServerHealth,
     ServerHealthSnapshot, SkippedArticle, SlotStatus, WorkerPool, has_known_extension,
-    is_optional_metadata_file,
 };
 pub use slice_layout::slice_layout_from_par2;
