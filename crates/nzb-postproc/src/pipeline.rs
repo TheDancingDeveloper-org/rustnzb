@@ -745,9 +745,7 @@ async fn run_par2_stage(
                 recovery_sets = file_sets.len(),
                 "Skipping PAR2 verification — zero article failures (CRC-verified)"
             );
-            for file_set in &file_sets {
-                rename_to_par2_names(file_set, job_dir);
-            }
+            let file_sets = rename_sets(file_sets, job_dir).await;
             stages.push(StageResult {
                 name: "Verify".to_string(),
                 status: StageStatus::Skipped,
@@ -765,9 +763,7 @@ async fn run_par2_stage(
             };
             // Deobfuscate before verification so damaged obfuscated posts match
             // their PAR2-expected names. Every distinct recovery set participates.
-            for file_set in &file_sets {
-                rename_to_par2_names(file_set, job_dir);
-            }
+            let file_sets = rename_sets(file_sets, job_dir).await;
             let recovery_set_count = file_sets.len();
             let dir = job_dir.to_path_buf();
             let maps: Vec<Option<SliceMapSummary>> = maps_for_sets(&file_sets, config)
@@ -1010,6 +1006,12 @@ async fn run_content_check_stage(job_dir: &Path, config: &PostProcConfig) -> Sta
 /// This function matches files by MD5 hash of their first 16 KiB (which PAR2
 /// stores for each file) and renames them to what PAR2 expects. This is the
 /// same approach used by SABnzbd's `decode_par2()`.
+///
+/// A file damaged in its first 16 KiB does not match that hash. Left under its
+/// own name it would count as missing in full, which needs far more recovery
+/// blocks than its damage does (rustnzb#460), so files still unmatched are then
+/// identified by any intact slice. This reads files, so call it from a
+/// blocking thread.
 fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path) {
     // Map expected hash_16k → par2 filename, for the files not yet present
     // under their PAR2 name. A set where some files kept their names and
@@ -1034,6 +1036,7 @@ fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path) {
     };
 
     let mut renamed = 0u32;
+    let mut unmatched = Vec::new();
     for entry in &entries {
         let path = entry.path();
         if !path.is_file() {
@@ -1055,26 +1058,23 @@ fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path) {
             Err(_) => continue,
         };
 
-        if let Some(&par2_name) = expected.get(&hash)
-            && current_name != par2_name
-        {
-            let new_path = dir.join(par2_name);
-            if !new_path.exists() {
-                if let Err(e) = std::fs::rename(&path, &new_path) {
-                    warn!(
-                        from = %current_name,
-                        to = %par2_name,
-                        "Failed to rename file to PAR2 expected name: {e}"
-                    );
-                } else {
-                    renamed += 1;
-                    debug!(
-                        from = %current_name,
-                        to = %par2_name,
-                        "Renamed file to match PAR2 metadata"
-                    );
-                }
-            }
+        match expected.get(&hash) {
+            Some(&par2_name) => renamed += u32::from(rename_to(&path, dir, par2_name)),
+            None => unmatched.push(path),
+        }
+    }
+
+    for path in unmatched {
+        let missing: Vec<_> = file_set
+            .files
+            .values()
+            .filter(|file| !file.slices.is_empty() && !dir.join(&file.filename).exists())
+            .collect();
+        if missing.is_empty() {
+            break;
+        }
+        if let Some(par2_name) = match_by_slice(&path, file_set.slice_size, &missing) {
+            renamed += u32::from(rename_to(&path, dir, par2_name));
         }
     }
 
@@ -1084,6 +1084,91 @@ fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path) {
             "PAR2-guided deobfuscation: renamed files to match PAR2 expected names"
         );
     }
+}
+
+/// Rename `path` to `par2_name` in `dir` unless that name is taken.
+fn rename_to(path: &Path, dir: &Path, par2_name: &str) -> bool {
+    let new_path = dir.join(par2_name);
+    if new_path.exists() {
+        return false;
+    }
+    if let Err(e) = std::fs::rename(path, &new_path) {
+        warn!(
+            from = %path.display(),
+            to = %par2_name,
+            "Failed to rename file to PAR2 expected name: {e}"
+        );
+        return false;
+    }
+    debug!(
+        from = %path.display(),
+        to = %par2_name,
+        "Renamed file to match PAR2 metadata"
+    );
+    true
+}
+
+/// Slices read from a file before giving up on identifying it.
+const MAX_IDENTIFY_SLICES: usize = 64;
+
+/// The name of the one file in `candidates` with an intact slice at the same
+/// position in the file at `path`. A slice that several candidates share, such
+/// as zero padding, identifies none of them.
+fn match_by_slice<'a>(
+    path: &Path,
+    slice_size: u64,
+    candidates: &[&'a rust_par2::Par2File],
+) -> Option<&'a str> {
+    use md5::{Digest, Md5};
+    use std::io::Read;
+
+    let slice_count = candidates
+        .iter()
+        .map(|file| file.slices.len())
+        .max()?
+        .min(MAX_IDENTIFY_SLICES);
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut slice = Vec::new();
+    for index in 0..slice_count {
+        slice.clear();
+        if (&mut file).take(slice_size).read_to_end(&mut slice).ok()? == 0 {
+            return None;
+        }
+        slice.resize(usize::try_from(slice_size).ok()?, 0);
+        let crc32 = crc32fast::hash(&slice);
+        let mut matches = candidates
+            .iter()
+            .filter(|file| file.slices.get(index).is_some_and(|s| s.crc32 == crc32))
+            .peekable();
+        if matches.peek().is_none() {
+            continue;
+        }
+        let md5: [u8; 16] = Md5::digest(&slice).into();
+        let mut matches = matches.filter(|file| file.slices[index].md5 == md5);
+        if let (Some(only), None) = (matches.next(), matches.next()) {
+            return Some(&only.filename);
+        }
+    }
+    None
+}
+
+/// Run [`rename_to_par2_names`] for every set on a blocking thread.
+async fn rename_sets(
+    file_sets: Vec<rust_par2::Par2FileSet>,
+    dir: &Path,
+) -> Vec<rust_par2::Par2FileSet> {
+    let file_sets = Arc::new(file_sets);
+    let (sets, dir) = (Arc::clone(&file_sets), dir.to_path_buf());
+    let renamed = tokio::task::spawn_blocking(move || {
+        for file_set in sets.iter() {
+            rename_to_par2_names(file_set, &dir);
+        }
+    })
+    .await;
+    if let Err(error) = renamed {
+        warn!("PAR2-guided rename stopped: {error}");
+    }
+    Arc::unwrap_or_clone(file_sets)
 }
 
 // ---------------------------------------------------------------------------
