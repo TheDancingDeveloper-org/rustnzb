@@ -135,7 +135,7 @@ mod tests {
             tried_servers: Vec::new(),
             provider_outcomes: HashMap::new(),
             tries_on_current: 0,
-            outage_tries: 0,
+            outages: None,
             confirm_rounds: 0,
         }
     }

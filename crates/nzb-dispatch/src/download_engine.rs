@@ -22,9 +22,9 @@
 //! 2. On `ArticleNotFound` (430) — requeue with the current server added to
 //!    `tried_servers`; another worker on a different server picks it up.
 //! 3. On a stall, read timeout or connection loss — requeue and reconnect.
-//!    After [`MAX_OUTAGE_TRIES_PER_SERVER`] of them the article moves on to
-//!    another server. When pipelining, only the oldest unanswered request is
-//!    charged.
+//!    An article moves to another server after both the attempt threshold and
+//!    the recovery window have passed. When pipelining, only the oldest
+//!    unanswered request is charged.
 //! 4. On decode error — treated like "not available on this server", try
 //!    another.
 //! 5. An article is missing only when every enabled provider explicitly
@@ -69,12 +69,10 @@ fn increment_counter(name: &'static str) {
 
 /// Max times to retry an article on the SAME server before trying the next.
 const MAX_TRIES_PER_SERVER: u32 = 3;
-/// How many stalls, timeouts, dropped connections or unclassified errors one
-/// article absorbs on a server that is otherwise up, before the error counts as
-/// that server's definitive outcome. The same limit applies with and without
-/// pipelining. A server-wide outage (502, 480, 403) is not counted: the circuit
-/// breaker handles those.
-const MAX_OUTAGE_TRIES_PER_SERVER: u32 = 3;
+/// Minimum attempts before a persistent transport error triggers failover.
+const OUTAGE_TRIES_BEFORE_FAILOVER: u32 = 3;
+/// Allow brief connection failures to clear before abandoning an article.
+const OUTAGE_RECOVERY_WINDOW: Duration = Duration::from_secs(60);
 /// Delay between reconnection attempts.
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 /// Max reconnect attempts before giving up on a server for this session.
@@ -779,12 +777,23 @@ pub(crate) struct WorkItem {
     pub(crate) provider_outcomes: HashMap<String, crate::article_failure::ArticleFailureKind>,
     /// Number of attempts on the current server.
     pub(crate) tries_on_current: u32,
-    /// Timeouts and dropped connections seen for this article while the
-    /// server was otherwise healthy. Reset when the article moves server.
-    pub(crate) outage_tries: u32,
+    /// Transient failures tracked independently for each server that tries this article.
+    pub(crate) outages: Option<Box<ArticleOutages>>,
     /// Confirm rounds already spent on this article; see
     /// [`CONFIRM_ASKS_PER_SERVER`].
     pub(crate) confirm_rounds: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ArticleOutages {
+    servers: Vec<ArticleOutage>,
+}
+
+#[derive(Debug, Clone)]
+struct ArticleOutage {
+    server_id: String,
+    attempts: u32,
+    started_at: Instant,
 }
 
 // ---------------------------------------------------------------------------
@@ -1052,7 +1061,7 @@ impl JobContext {
                 tried_servers: Vec::new(),
                 provider_outcomes: HashMap::new(),
                 tries_on_current: 0,
-                outage_tries: 0,
+                outages: None,
                 confirm_rounds: 0,
             });
         }
@@ -1477,8 +1486,7 @@ impl SharedWorkQueue {
         self.notify.notify_waiters();
     }
 
-    /// Push a single item to the back (used after handle_article_not_available
-    /// when another server can still try it).
+    /// Push a single item to the back so other eligible articles can run first.
     fn push_back(&self, item: WorkItem) {
         self.inner.lock().items.push_back(item);
         self.notify.notify_waiters();
@@ -3902,7 +3910,11 @@ fn handle_article_not_available(
         item.tried_servers.push(primary_server.id.clone());
     }
     item.tries_on_current = 0;
-    item.outage_tries = 0;
+    if let Some(outages) = &mut item.outages {
+        outages
+            .servers
+            .retain(|outage| outage.server_id != primary_server.id);
+    }
 
     let all_definitive = all_enabled_providers_definitive(
         &all_servers.lock(),
@@ -4005,9 +4017,8 @@ fn is_article_outage(kind: crate::article_failure::ArticleFailureKind) -> bool {
 }
 
 /// Charge `item` one stall, read timeout or disconnect on `primary_server`.
-/// Below [`MAX_OUTAGE_TRIES_PER_SERVER`] it goes back to the head of the queue.
-/// At the limit the error becomes this server's outcome straight away, without
-/// the further attempts [`retry_or_fail_over`] would allow.
+/// Give three attempts priority. If those happen in quick succession, let
+/// other queued articles through while the server has a chance to recover.
 ///
 /// Returns `true` when the article was resolved as failed.
 fn charge_outage(
@@ -4019,11 +4030,34 @@ fn charge_outage(
     kind: crate::article_failure::ArticleFailureKind,
     message: &str,
 ) -> bool {
-    item.outage_tries += 1;
-    if item.outage_tries < MAX_OUTAGE_TRIES_PER_SERVER {
+    let outages = item.outages.get_or_insert_with(|| {
+        Box::new(ArticleOutages {
+            servers: Vec::new(),
+        })
+    });
+    let Some(outage) = outages
+        .servers
+        .iter_mut()
+        .find(|outage| outage.server_id == primary_server.id)
+    else {
+        outages.servers.push(ArticleOutage {
+            server_id: primary_server.id.clone(),
+            attempts: 1,
+            started_at: Instant::now(),
+        });
+        pool.work_queue.push_front(item);
+        return false;
+    };
+    outage.attempts = outage.attempts.saturating_add(1);
+    if outage.attempts < OUTAGE_TRIES_BEFORE_FAILOVER {
         pool.work_queue.push_front(item);
         return false;
     }
+    if outage.started_at.elapsed() < OUTAGE_RECOVERY_WINDOW {
+        pool.work_queue.push_back(item);
+        return false;
+    }
+    let attempts = outage.attempts;
     handle_article_not_available(
         &mut item,
         primary_server,
@@ -4033,9 +4067,7 @@ fn charge_outage(
         &pool.work_queue,
         worker_id,
         kind,
-        &format!(
-            "Article failed on every server; last error after {MAX_OUTAGE_TRIES_PER_SERVER} attempts: {message}"
-        ),
+        &format!("Article failed on every server; last error after {attempts} attempts: {message}"),
     )
 }
 
@@ -4522,7 +4554,7 @@ pub(crate) fn build_job_submission(
                             .collect()
                     },
                     tries_on_current: 0,
-                    outage_tries: 0,
+                    outages: None,
                     confirm_rounds: 0,
                 })
         })
@@ -6818,7 +6850,7 @@ mod tests {
             tried_servers: Vec::new(),
             provider_outcomes: HashMap::new(),
             tries_on_current: 0,
-            outage_tries: 0,
+            outages: None,
             confirm_rounds: 0,
         }
     }
@@ -8438,7 +8470,7 @@ mod tests {
                 .expect("worker did not return")
         }
 
-        /// `(message_id, outage_tries, tries_on_current, tried_servers)`.
+        /// `(message_id, outage attempts, tries_on_current, tried_servers)`.
         fn queued(&self) -> Vec<(String, u32, u32, usize)> {
             self.pool
                 .work_queue
@@ -8449,12 +8481,22 @@ mod tests {
                 .map(|i| {
                     (
                         i.message_id.clone(),
-                        i.outage_tries,
+                        i.outages
+                            .as_ref()
+                            .and_then(|outages| outages.servers.first())
+                            .map_or(0, |outage| outage.attempts),
                         i.tries_on_current,
                         i.tried_servers.len(),
                     )
                 })
                 .collect()
+        }
+
+        fn elapse_recovery_window(&self) {
+            let mut queue = self.pool.work_queue.inner.lock();
+            let outages = queue.items.front_mut().unwrap().outages.as_mut().unwrap();
+            let outage = &mut outages.servers[0];
+            outage.started_at = Instant::now() - OUTAGE_RECOVERY_WINDOW;
         }
     }
 
@@ -8502,12 +8544,12 @@ mod tests {
         backup.priority = main.priority + 1;
         let mut rig = CapRig::new(vec![main.clone(), backup.clone()], &["poison@test"]);
 
-        for attempt in 1..MAX_OUTAGE_TRIES_PER_SERVER {
+        for attempt in 1..OUTAGE_TRIES_BEFORE_FAILOVER {
             assert!(matches!(rig.run_once(&main).await, WorkerExit::Reconnect));
             assert_eq!(rig.queued(), [("poison@test".into(), attempt, 0, 0)]);
         }
+        rig.elapse_recovery_window();
         assert!(matches!(rig.run_once(&main).await, WorkerExit::Reconnect));
-        assert_eq!(MAX_OUTAGE_TRIES_PER_SERVER, 3);
         assert_eq!(rig.queued(), [("poison@test".into(), 0, 0, 1)]);
 
         assert!(matches!(rig.run_once(&backup).await, WorkerExit::Idle));
@@ -8551,6 +8593,7 @@ mod tests {
                 ]
             );
         }
+        rig.elapse_recovery_window();
         rig.run_once(&main).await;
         assert_eq!(
             rig.queued(),
@@ -8570,11 +8613,12 @@ mod tests {
         let main = cap_server("main", mock.port(), pipelining);
         let mut rig = CapRig::new(vec![main.clone()], &["poison@test"]);
 
-        for attempt in 1..MAX_OUTAGE_TRIES_PER_SERVER {
+        for attempt in 1..OUTAGE_TRIES_BEFORE_FAILOVER {
             rig.run_once(&main).await;
             assert_eq!(rig.queued(), [("poison@test".into(), attempt, 0, 0)]);
             assert_eq!(rig.ctx.articles_failed.load(Ordering::Relaxed), 0);
         }
+        rig.elapse_recovery_window();
         rig.run_once(&main).await;
         assert!(rig.queued().is_empty());
         assert_eq!(rig.ctx.articles_failed.load(Ordering::Relaxed), 1);
@@ -8602,6 +8646,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn short_disconnect_burst_does_not_lose_available_articles() {
+        use nzb_nntp::testutil::{MockConfig, MockNntpServer};
+
+        let (dropping, gate) = poison_server().await;
+        drop(gate);
+        let (encoded, _) = yenc_simd::encode_article(b"payload", "out.bin", 1, 1, 0, 7);
+        let healthy = MockNntpServer::start(MockConfig {
+            articles: HashMap::from([("poison@test".to_string(), encoded)]),
+            ..MockConfig::default()
+        })
+        .await;
+
+        for pipelining in [1, 4] {
+            let mut server = cap_server("main", dropping.port(), pipelining);
+            let rig = CapRig::new(vec![server.clone()], &["poison@test"]);
+            for _ in 0..3 {
+                assert!(matches!(rig.run_once(&server).await, WorkerExit::Reconnect));
+            }
+            server.port = healthy.port();
+            assert!(matches!(rig.run_once(&server).await, WorkerExit::Idle));
+            assert_eq!(rig.ctx.articles_failed.load(Ordering::Relaxed), 0);
+            assert_eq!(rig.ctx.articles_remaining.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn server_wide_errors_do_not_consume_article_attempts() {
         use nzb_nntp::testutil::{MockConfig, MockNntpServer};
 
@@ -8615,7 +8685,7 @@ mod tests {
                 let main = cap_server("main", mock.port(), pipelining);
                 let rig = CapRig::new(vec![main.clone()], &["poison@test"]);
 
-                for _ in 0..=MAX_OUTAGE_TRIES_PER_SERVER {
+                for _ in 0..=OUTAGE_TRIES_BEFORE_FAILOVER {
                     // Close the circuit breaker again so the article is retried.
                     rig.pool.server_health.lock().clear();
                     assert!(matches!(rig.run_once(&main).await, WorkerExit::Reconnect));
