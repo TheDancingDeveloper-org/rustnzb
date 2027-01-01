@@ -90,6 +90,14 @@ docker run -d \
 
 Open `http://localhost:9090` and add your NNTP servers via the web UI.
 
+Choose a build by its image tag:
+
+| Tag | What you get |
+| --- | --- |
+| `:latest` | The newest stable release. |
+| `:beta` | The most recent pre-release. Can be older than `:latest` between beta cycles. |
+| `:nightly` | `main`, rebuilt at most once a day. Newest fixes, least tested ([Nightly release](https://github.com/TheDancingDeveloper-org/rustnzb/releases/tag/nightly)). |
+
 | Variable | Meaning |
 |----------|---------|
 | `PUID` / `PGID` | User and group IDs that own `/config`, `/data` and the download directories, and that rustnzb runs as. Match them to the owner of your host directories (`id -u`, `id -g`). |
@@ -122,7 +130,7 @@ PGID=1000
 
 ### Binaries
 
-Download the latest release from [GitHub Releases](https://github.com/TheDancingDeveloper-org/rustnzb/releases):
+Download the latest stable release from [GitHub Releases](https://github.com/TheDancingDeveloper-org/rustnzb/releases/latest):
 
 - **Linux** — `tar.gz` (x86_64, aarch64), `.deb` (amd64, arm64, installs a systemd service) or AppImage (x86_64, aarch64: `chmod +x rustnzb-*.AppImage` and run it; without FUSE, add `--appimage-extract-and-run`)
 - **Windows** — NSIS installer

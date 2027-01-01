@@ -41,11 +41,12 @@ jobs:
           # so the dispatch input cannot inject shell.
           BETA_INPUT: ${{ inputs.beta_tag }}
         run: |
+          set -euo pipefail
           beta="$BETA_INPUT"
-          case "$beta" in
-            v[0-9]*-alpha*|v[0-9]*-beta*|v[0-9]*-rc*) ;;
-            *) echo "not a pre-release tag: $beta" >&2; exit 1 ;;
-          esac
+          if ! printf '%s\n' "$beta" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-(alpha|beta|rc)[0-9A-Za-z.-]*$'; then
+            echo "not a pre-release tag: $beta" >&2
+            exit 1
+          fi
           git fetch --no-tags origin main
           git fetch origin "refs/tags/$beta:refs/tags/$beta"
           sha=$(git rev-parse "refs/tags/$beta^{commit}")
@@ -53,7 +54,12 @@ jobs:
             || { echo "$beta is not reachable from main" >&2; exit 1; }
           # Strip the first -suffix: v1.5.0-beta.3 -> v1.5.0
           stable="${beta%%-*}"
-          case "$stable" in v[0-9]*) ;; *) echo "bad stable version: $stable" >&2; exit 1 ;; esac
+          if git show-ref --verify --quiet "refs/tags/$stable" &&
+              [ "$(git rev-parse "refs/tags/$stable^{commit}")" != "$sha" ]; then
+            echo "$stable already refers to a different commit" >&2
+            exit 1
+          fi
+          test -s "docs/releases/$stable.md"
           {
             echo "beta_tag=$beta"
             echo "stable_tag=$stable"
@@ -62,7 +68,7 @@ jobs:
           printf 'promoting %s -> %s (%s)\n' "$beta" "$stable" "$sha"
 
   promote-image:
-    needs: resolve
+    needs: [resolve, publish-stable-release]
     permissions:
       contents: read
       packages: write
@@ -74,7 +80,7 @@ jobs:
     steps:
       - name: Digest-copy the soaked beta image to :stable and :latest
         env:
-          GH_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FORGEJO_TOKEN: ${{ secrets.FORGEJO_CARGO_TOKEN }}
           OLD_GHCR_TOKEN: ${{ secrets.OLD_GHCR_TOKEN }}
         run: |
@@ -113,6 +119,7 @@ jobs:
       id-token: write
     runs-on: [self-hosted, docker, publish]
     env:
+      BETA: ${{ needs.resolve.outputs.beta_tag }}
       STABLE: ${{ needs.resolve.outputs.stable_tag }}
       SHA: ${{ needs.resolve.outputs.sha }}
       CROSS_IMAGE: repo.indexarr.net/indexarr/rustnzb-ci-cross@sha256:0e13e607c7477fd4c69d21170479ef99ffc97c4ee24e3be23df2a1b86bee1fc5
@@ -121,10 +128,22 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.sha }}
           fetch-depth: 0
+      - name: Set stable versions in the build checkout
+        run: |
+          set -euo pipefail
+          sh ci/check-version.sh "$BETA"
+          # The validated beta version has only dots to escape in a literal BRE.
+          beta_pattern=$(printf '%s' "${BETA#v}" | sed 's/\./\\./g')
+          for file in Cargo.toml Cargo.lock desktop/package.json desktop/package-lock.json \
+              desktop/src-tauri/Cargo.toml desktop/src-tauri/Cargo.lock; do
+            sed -i "s/\"$beta_pattern\"/\"${STABLE#v}\"/g" "$file"
+          done
+          sh ci/check-version.sh "$STABLE"
       - name: Build stable release assets from the soaked commit
         env:
           GIT_AUTH_TOKEN: ${{ secrets.FORGEJO_CARGO_TOKEN }}
         run: |
+          set -euo pipefail
           printf '%s' "$GIT_AUTH_TOKEN" | docker login repo.indexarr.net --username x-access-token --password-stdin >/dev/null
           container="rustnzb-promote-assets-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           cleanup() { docker rm -f "$container" >/dev/null 2>&1 || true; }
@@ -204,12 +223,16 @@ jobs:
           # overwrite :latest.
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
           auth=(-H 'Accept: application/vnd.github+json' -H "Authorization: Bearer $GH_TOKEN" -H 'X-GitHub-Api-Version: 2022-11-28')
+          notes=$(mktemp)
+          trap 'rm -f "$notes"' EXIT
+          git show "$GITHUB_SHA:docs/releases/$STABLE.md" >"$notes"
           release_id=$(curl -fsS "${auth[@]}" "$api/releases/tags/$STABLE" | jq -r .id 2>/dev/null || true)
           if [ -z "$release_id" ] || [ "$release_id" = null ]; then
-            payload=$(jq -nc --arg tag "$STABLE" --arg sha "$SHA" \
-              '{tag_name:$tag,target_commitish:$sha,name:("rustnzb "+$tag),draft:false,prerelease:false,generate_release_notes:true}')
+            payload=$(jq -nc --arg tag "$STABLE" --arg sha "$SHA" --rawfile body "$notes" \
+              '{tag_name:$tag,target_commitish:$sha,name:("rustnzb "+$tag),draft:false,prerelease:false,body:$body}')
             release_id=$(curl -fsS -X POST "${auth[@]}" -H 'Content-Type: application/json' \
               --data "$payload" "$api/releases" | jq -r .id)
           fi
