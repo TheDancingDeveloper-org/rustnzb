@@ -1,7 +1,7 @@
 {
   "name": "rustnzb-desktop",
   "private": true,
-  "version": "1.8.2",
+  "version": "1.8.3-beta.1",
   "scripts": {
     "tauri": "tauri"
   },
