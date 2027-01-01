@@ -36,6 +36,7 @@ jobs:
     outputs:
       build: ${{ steps.check.outputs.build }}
       tag: ${{ steps.check.outputs.tag }}
+      created: ${{ steps.check.outputs.created }}
     env:
       REPOSITORY: thedancingdeveloper-org/rustnzbd
       IMAGE: ghcr.io/thedancingdeveloper-org/rustnzbd
@@ -48,7 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           accept='Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json'
-          # Prints the revision label of :nightly, or nothing if there is none.
+          # Prints "revision tag created" from the :nightly labels, or nothing.
           published() {
             token=$(curl -fsS "https://ghcr.io/token?service=ghcr.io&scope=repository:$REPOSITORY:pull" | jq -r .token)
             auth="Authorization: Bearer $token"
@@ -57,12 +58,17 @@ jobs:
               | jq -er '.manifests[] | select(.platform.architecture == "amd64") | .digest') || return 0
             config=$(curl -fsS -H "$auth" -H "$accept" "$api/manifests/$manifest" | jq -er .config.digest) || return 0
             curl -fsSL -H "$auth" "$api/blobs/$config" \
-              | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty'
+              | jq -r '.config.Labels | [."org.opencontainers.image.revision",
+                  ."org.opencontainers.image.version", ."org.opencontainers.image.created"]
+                  | map(. // "") | join(" ")'
           }
-          last=$(published || true)
+          read -r last last_tag last_created <<<"$(published || true)"
           if [[ "$last" == "$GITHUB_SHA" && "$FORCE" != true ]]; then
             echo "main is unchanged since the last nightly ($last): nothing to build" | tee -a "$GITHUB_STEP_SUMMARY"
             echo "build=false" >> "$GITHUB_OUTPUT"
+            # Lets release-entry repair a Nightly entry that failed to update.
+            echo "tag=$last_tag" >> "$GITHUB_OUTPUT"
+            echo "created=$last_created" >> "$GITHUB_OUTPUT"
           else
             echo "building $GITHUB_SHA (last nightly: ${last:-none})"
             echo "build=true" >> "$GITHUB_OUTPUT"
@@ -139,14 +145,13 @@ jobs:
 
   release-entry:
     needs: nightly
-    if: needs.nightly.outputs.build == 'true'
     runs-on: [self-hosted, docker, publish]
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      # If only this job fails, use "Re-run failed jobs": a later night skips an
-      # unchanged main and would leave the entry stale.
+      # Runs every night, so a failed update is retried even when main is
+      # unchanged. Does nothing if the entry already names the published image.
       # Updated in place, so watchers are not notified of every build. The
       # `nightly` tag does not match `v*`, so no release workflow runs.
       - name: Update the rolling Nightly pre-release
@@ -154,6 +159,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.nightly.outputs.tag }}
+          CREATED: ${{ needs.nightly.outputs.created }}
         run: |
           set -euo pipefail
           api="https://api.github.com/repos/$GITHUB_REPOSITORY"
@@ -161,6 +167,11 @@ jobs:
             curl -fsS -H 'Accept: application/vnd.github+json' -H "Authorization: Bearer $GH_TOKEN" "$@"
           }
           image="ghcr.io/thedancingdeveloper-org/rustnzbd"
+          current=$(call "$api/releases/tags/nightly" 2>/dev/null || true)
+          if [[ "$(jq -r '.body // empty' <<<"$current")" == *"$image:$TAG\`"* ]]; then
+            echo "Nightly entry already describes $TAG"
+            exit 0
+          fi
           previous=$(call "$api/releases?per_page=50" \
             | jq -r '[.[] | select(.draft == false and (.tag_name | startswith("v")))][0].tag_name // empty')
           changes=""
@@ -174,13 +185,13 @@ jobs:
             "docker pull $image:nightly" \
             '```' \
             "" \
-            "- Built: $(date -u '+%Y-%m-%d %H:%M UTC') from $GITHUB_SHA" \
+            "- Built: $CREATED from $GITHUB_SHA" \
             "- Pin this build: \`$image:$TAG\`" \
             "" \
             "$changes")
           payload=$(jq -nc --arg body "$body" --arg sha "$GITHUB_SHA" \
             '{tag_name:"nightly",target_commitish:$sha,name:"Nightly",body:$body,draft:false,prerelease:true,make_latest:"false"}')
-          id=$(call "$api/releases/tags/nightly" 2>/dev/null | jq -r .id || true)
+          id=$(jq -r '.id // empty' <<<"$current")
           if [[ -n "$id" ]]; then
             call -X PATCH "$api/git/refs/tags/nightly" --data "{\"sha\":\"$GITHUB_SHA\",\"force\":true}" >/dev/null
             call -X PATCH "$api/releases/$id" --data "$payload" >/dev/null
