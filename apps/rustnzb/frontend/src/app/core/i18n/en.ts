@@ -21,6 +21,7 @@ export const EN = {
   'status.offline': 'Offline',
   'status.paused': 'Paused',
   'status.live': 'Live',
+  'status.liveInterval': 'Live update interval',
   'status.queued': '{count} queued',
   'status.free': '{size} free',
   'status.left': '{count} left',
