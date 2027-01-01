@@ -1197,21 +1197,25 @@ fn placement_unproven(job: &NzbJob, stored: Option<&JobCheckpoint>) -> bool {
     })
 }
 
-/// Content articles a finished download did not get, for a job whose live
-/// tracker is gone. `articles_failed` also counts PAR2 articles, whose loss
-/// leaves the content intact, so it is only an upper bound; it is the answer
-/// itself when the job's articles could not be loaded.
-fn missing_content_articles(job: &NzbJob, articles_failed: usize) -> usize {
+/// Content and sidecar articles a finished download did not get, for a job
+/// whose live tracker is gone. `articles_failed` also counts PAR2 articles,
+/// whose loss leaves the content intact, so it is only an upper bound; it is
+/// the content answer itself when the job's articles could not be loaded.
+fn missing_articles(job: &NzbJob, articles_failed: usize) -> (usize, usize) {
     if job.files.is_empty() {
-        return articles_failed;
+        return (articles_failed, 0);
     }
-    job.files
-        .iter()
-        .filter(|file| !file.is_par2)
-        .flat_map(|file| &file.articles)
-        .filter(|article| !article.downloaded)
-        .count()
-        .min(articles_failed)
+    let sidecars = crate::nzb_core::sidecar::sidecar_file_ids(job);
+    let missing = |sidecar: bool| {
+        job.files
+            .iter()
+            .filter(|file| !file.is_par2 && sidecars.contains(&file.id) == sidecar)
+            .flat_map(|file| &file.articles)
+            .filter(|article| !article.downloaded)
+            .count()
+            .min(articles_failed)
+    };
+    (missing(false), missing(true))
 }
 
 // ---------------------------------------------------------------------------
@@ -1307,9 +1311,11 @@ struct HopelessTracker {
     unassociated_missing_bytes: u64,
     content_file_sets: HashMap<String, Option<String>>,
     pending_file_classifications: std::collections::HashSet<String>,
-    /// Content-adjacent files (NFO, artwork, checksums) whose missing
-    /// articles cannot make the media payload unusable.
-    optional_file_ids: HashSet<String>,
+    /// Files such as an NFO or a checksum list, whose loss leaves the
+    /// content usable (see [`crate::nzb_core::sidecar`]). They are counted
+    /// neither as content nor as content damage.
+    sidecar_file_ids: HashSet<String>,
+    sidecar_articles_failed: usize,
     /// Content bytes confirmed missing (failed articles in non-par2 files).
     content_bytes_missing: u64,
     /// Articles checked so far (downloaded + failed, not par2).
@@ -1365,7 +1371,7 @@ impl HopelessTracker {
         let mut content_bytes_by_set: HashMap<String, u64> = HashMap::new();
         let mut content_file_sets = HashMap::new();
         let mut pending_file_classifications = std::collections::HashSet::new();
-        let mut optional_file_ids = HashSet::new();
+        let sidecar_file_ids = crate::nzb_core::sidecar::sidecar_file_ids(job);
         let mut has_par2_set = false;
         let mut recovery_blocks_known = true;
 
@@ -1402,9 +1408,7 @@ impl HopelessTracker {
                     file.id.clone(),
                     file.par2_setname.as_deref().map(str::to_ascii_lowercase),
                 );
-            } else if nzb_dispatch::is_optional_metadata_file(&file.filename) {
-                optional_file_ids.insert(file.id.clone());
-            } else {
+            } else if !sidecar_file_ids.contains(&file.id) {
                 content_bytes += file.bytes;
                 content_articles_total += file.articles.len();
                 let filename = file.filename.to_ascii_lowercase();
@@ -1449,7 +1453,8 @@ impl HopelessTracker {
             unassociated_missing_bytes: 0,
             content_file_sets,
             pending_file_classifications,
-            optional_file_ids,
+            sidecar_file_ids,
+            sidecar_articles_failed: 0,
             content_bytes_missing: 0,
             content_articles_checked: 0,
             content_articles_failed: 0,
@@ -1469,10 +1474,10 @@ impl HopelessTracker {
         }
     }
 
-    /// Record a success for one file, leaving optional metadata out of the
+    /// Record a success for one file, leaving sidecars out of the
     /// content-health numbers.
     fn record_success_for(&mut self, file_id: &str, is_par2: bool) {
-        if self.optional_file_ids.contains(file_id) {
+        if self.sidecar_file_ids.contains(file_id) {
             self.last_progress_at = Instant::now();
             return;
         }
@@ -1509,8 +1514,11 @@ impl HopelessTracker {
         blocks: Option<u32>,
         set_name: Option<&str>,
     ) {
-        self.content_bytes = self.content_bytes.saturating_sub(file_bytes);
-        self.content_articles_total = self.content_articles_total.saturating_sub(article_count);
+        // A sidecar was never part of the content totals.
+        if !self.sidecar_file_ids.remove(file_id) {
+            self.content_bytes = self.content_bytes.saturating_sub(file_bytes);
+            self.content_articles_total = self.content_articles_total.saturating_sub(article_count);
+        }
         self.has_par2_set = true;
         if volume.is_some() && blocks.is_none() {
             self.recovery_blocks_known = false;
@@ -1580,7 +1588,8 @@ impl HopelessTracker {
         kind: nzb_dispatch::ArticleFailureKind,
     ) {
         self.last_progress_at = Instant::now();
-        if file_id.is_some_and(|id| self.optional_file_ids.contains(id)) {
+        if file_id.is_some_and(|id| self.sidecar_file_ids.contains(id)) {
+            self.sidecar_articles_failed += 1;
             return;
         }
         if is_par2 {
@@ -4499,6 +4508,13 @@ impl QueueManager {
                             let map = slice_map.as_ref()?;
                             let jobs = self.jobs.lock();
                             let tracker = jobs.get(&job_id)?.hopeless_tracker.as_ref()?;
+                            // The map does not say which files are damaged.
+                            // When only sidecars lost articles, let PAR2 look.
+                            if tracker.sidecar_articles_failed > 0
+                                && tracker.content_articles_failed == 0
+                            {
+                                return None;
+                            }
                             let declared = tracker
                                 .recovery_blocks_known
                                 .then(|| tracker.recovery_blocks_available());
@@ -4869,6 +4885,7 @@ impl QueueManager {
             direct_unpacker,
             password,
             content_articles_failed,
+            sidecar_articles_failed,
             delete_archives,
             slice_map,
             repair_fold,
@@ -4900,9 +4917,14 @@ impl QueueManager {
             let du = state.direct_unpacker.take();
             let pw = state.job.password.clone();
             // Post-processing resumed after a restart has no live tracker.
-            let content_failed = state.hopeless_tracker.as_ref().map_or_else(
-                || missing_content_articles(&state.job, articles_failed),
-                |tracker| tracker.content_articles_failed,
+            let (content_failed, sidecar_failed) = state.hopeless_tracker.as_ref().map_or_else(
+                || missing_articles(&state.job, articles_failed),
+                |tracker| {
+                    (
+                        tracker.content_articles_failed,
+                        tracker.sidecar_articles_failed,
+                    )
+                },
             );
             (
                 state.job.work_dir.clone(),
@@ -4912,6 +4934,7 @@ impl QueueManager {
                 du,
                 pw,
                 content_failed,
+                sidecar_failed,
                 state.job.delete_archives.unwrap_or(true),
                 state.job.slice_map.clone(),
                 state.repair_fold.take(),
@@ -5052,6 +5075,7 @@ impl QueueManager {
                 articles_failed,
                 verify_required,
                 content_articles_failed,
+                sidecar_articles_failed,
                 skip_extract: direct_unpack_success,
                 password: password.clone(),
                 password_candidates,
@@ -13257,7 +13281,8 @@ mod hopeless_tests {
             unassociated_missing_bytes: 0,
             content_file_sets: HashMap::new(),
             pending_file_classifications: std::collections::HashSet::new(),
-            optional_file_ids: std::collections::HashSet::new(),
+            sidecar_file_ids: std::collections::HashSet::new(),
+            sidecar_articles_failed: 0,
             content_bytes_missing: 0,
             content_articles_checked: 0,
             content_articles_failed: 0,
@@ -13286,17 +13311,17 @@ mod hopeless_tests {
     }
 
     #[test]
-    fn optional_metadata_files_are_identified() {
+    fn sidecars_are_left_out_of_the_content_totals() {
         let root = std::path::Path::new("/unused");
         let mut job = super::global_pause_tests::job(
-            "optional-files",
+            "sidecar-files",
             crate::nzb_core::models::JobStatus::Downloading,
             root,
         );
-        job.files.push(crate::nzb_core::models::NzbFile {
-            id: "nfo".into(),
-            filename: "release.nfo".into(),
-            bytes: 5_000,
+        let file = |id: &str, filename: &str, bytes| crate::nzb_core::models::NzbFile {
+            id: id.into(),
+            filename: filename.into(),
+            bytes,
             bytes_downloaded: 0,
             is_par2: false,
             par2_setname: None,
@@ -13305,17 +13330,27 @@ mod hopeless_tests {
             assembled: false,
             groups: Vec::new(),
             articles: Vec::new(),
-        });
+        };
+        job.files.push(file("nfo", "release.nfo", 5_000));
+        // On its own the NFO is what was asked for.
         let tracker = HopelessTracker::new(&job);
-        assert!(tracker.optional_file_ids.contains("nfo"));
-        assert_eq!(tracker.content_bytes, 0);
-        assert_eq!(tracker.content_articles_total, 0);
+        assert!(tracker.sidecar_file_ids.is_empty());
+        assert_eq!(tracker.content_bytes, 5_000);
+
+        job.files.push(file("movie", "movie.mkv", 70_000));
+        let mut tracker = HopelessTracker::new(&job);
+        assert!(tracker.sidecar_file_ids.contains("nfo"));
+        assert_eq!(tracker.content_bytes, 70_000);
+
+        // Turning out to be PAR2 takes nothing off the content totals.
+        tracker.reclassify_as_par2("nfo", 5_000, 1, None, None, None);
+        assert_eq!(tracker.content_bytes, 70_000);
     }
 
     #[test]
-    fn missing_optional_metadata_article_does_not_fail_content() {
+    fn missing_sidecar_article_does_not_fail_content() {
         let mut t = make_tracker(20, 0);
-        t.optional_file_ids.insert("nfo".into());
+        t.sidecar_file_ids.insert("nfo".into());
         t.record_file_failure(
             Some("nfo"),
             false,

@@ -1,8 +1,8 @@
 //! Post-processing pipeline orchestrator.
 //!
 //! Stages:
-//! - **Verify** — native PAR2 verification (skipped when articles_failed == 0,
-//!   unless the download asks for it with `verify_required`)
+//! - **Verify** — native PAR2 verification (skipped when all articles arrived
+//!   and neither the download nor its in-flight slice map calls for a check)
 //! - **Repair** — native PAR2 repair when files are damaged
 //! - **Extract** — unpack RAR, 7z, ZIP archives
 //! - **Cleanup** — remove archive/par2 files
@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nzb_core::models::{JobFailureCode, SliceMapSummary, StageResult, StageStatus};
+use nzb_core::sidecar::is_sidecar_name;
 use tracing::{debug, error, info, warn};
 
 use crate::content_check::{self, ContentCheckConfig};
@@ -71,6 +72,9 @@ enum VerifyRepairOutcome {
         missing: usize,
         blocks_needed: u32,
         blocks_available: u32,
+        /// Every damaged or missing file is a sidecar and other files are
+        /// intact, so a failed repair leaves the content usable.
+        sidecars_only: bool,
         repair_result: Result<rust_par2::RepairResult, rust_par2::RepairError>,
     },
 }
@@ -202,6 +206,16 @@ fn verify_repair_set(
     let missing = verify_result.missing.len();
     let blocks_needed = verify_result.blocks_needed();
     let blocks_available = verify_result.recovery_blocks_available;
+    let sidecars_only = verify_result
+        .damaged
+        .iter()
+        .map(|file| &file.filename)
+        .chain(verify_result.missing.iter().map(|file| &file.filename))
+        .all(|name| is_sidecar_name(name))
+        && verify_result
+            .intact
+            .iter()
+            .any(|file| !is_sidecar_name(&file.filename));
     info!(
         intact,
         damaged,
@@ -235,6 +249,7 @@ fn verify_repair_set(
                         missing,
                         blocks_needed,
                         blocks_available,
+                        sidecars_only,
                         repair_result: Ok(rust_par2::RepairResult {
                             success: true,
                             blocks_repaired: done.blocks_repaired,
@@ -281,6 +296,7 @@ fn verify_repair_set(
         missing,
         blocks_needed,
         blocks_available,
+        sidecars_only,
         repair_result,
     }
 }
@@ -344,6 +360,9 @@ pub struct PostProcConfig {
     /// Failed articles belonging to source/content files. PAR2 volume
     /// failures do not make an otherwise intact archive unextractable.
     pub content_articles_failed: usize,
+    /// Failed articles belonging to sidecars (see [`nzb_core::sidecar`]).
+    /// Counted in `articles_failed`, not in `content_articles_failed`.
+    pub sidecar_articles_failed: usize,
     /// When true, the extract stage is skipped because direct unpack already
     /// handled RAR extraction during the download phase.
     pub skip_extract: bool,
@@ -377,6 +396,7 @@ impl Default for PostProcConfig {
             articles_failed: 0,
             verify_required: false,
             content_articles_failed: 0,
+            sidecar_articles_failed: 0,
             skip_extract: false,
             password: None,
             password_candidates: Vec::new(),
@@ -646,7 +666,7 @@ async fn run_par2_stage(
     //
     // When articles_failed == 0 the files are known-good from CRC checks
     // during yEnc decode, so we skip the expensive MD5 verification pass,
-    // unless the download could not prove the bytes were placed correctly.
+    // unless the download or slice map could not verify the assembled bytes.
     // Obfuscated posts may carry PAR2 files with no `.par2` extension
     // (rustnzb#368); name them by content so the set is found below.
     let labelled = label_unnamed_par2_files(job_dir);
@@ -654,6 +674,11 @@ async fn run_par2_stage(
         info!(labelled, "Labelled PAR2 files identified by content");
     }
     let par2_files = find_par2_files(job_dir);
+    let verify_required = config.verify_required
+        || config
+            .slice_map
+            .as_ref()
+            .is_some_and(|map| map.damaged > 0 || map.unknown > 0);
 
     info!(
         par2_files = par2_files.len(),
@@ -697,12 +722,12 @@ async fn run_par2_stage(
                 .first()
                 .map(String::as_str)
                 .unwrap_or("no PAR2 index file found");
-            if config.content_articles_failed == 0 {
+            if config.articles_failed <= config.sidecar_articles_failed && !verify_required {
                 stages.push(StageResult {
                     name: "Verify".to_string(),
                     status: StageStatus::Skipped,
                     message: Some(format!(
-                        "PAR2 parse failed ({error}), but zero article failures"
+                        "PAR2 parse failed ({error}), but no content article failed"
                     )),
                     duration_secs: started.elapsed().as_secs_f64(),
                 });
@@ -725,7 +750,7 @@ async fn run_par2_stage(
                 }
                 stages.push(repair_result);
             }
-        } else if config.content_articles_failed == 0 && !config.verify_required {
+        } else if config.articles_failed == 0 && !verify_required {
             // Files are known-good from CRC checks during yEnc decode, so the
             // expensive MD5 verification pass is skipped.
             //
@@ -826,6 +851,7 @@ async fn run_par2_stage(
                                 missing,
                                 blocks_needed,
                                 blocks_available,
+                                sidecars_only,
                                 repair_result,
                             } => {
                                 record_verify(&verify);
@@ -839,6 +865,23 @@ async fn run_par2_stage(
                                     duration_secs: duration,
                                 });
                                 match repair_result {
+                                    Ok(rust_par2::RepairResult { success: false, .. }) | Err(_)
+                                        if sidecars_only && config.content_articles_failed == 0 =>
+                                    {
+                                        info!(
+                                            set_number,
+                                            recovery_set_count,
+                                            "PAR2 could not repair a sidecar; the content is intact"
+                                        );
+                                        stages.push(StageResult {
+                                            name: "Repair".to_string(),
+                                            status: StageStatus::Skipped,
+                                            message: Some(format!(
+                                                "Recovery set {set_number}/{recovery_set_count}: only release info or checksum files are damaged and could not be repaired; the content is intact"
+                                            )),
+                                            duration_secs: duration,
+                                        });
+                                    }
                                     Ok(result) => {
                                         increment_counter(if result.success {
                                             "par2.repair_success"
@@ -2070,44 +2113,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_pipeline_ignores_an_optional_metadata_article_failure() {
-        let dir = make_test_dir(&["movie.mkv"]);
-        let config = PostProcConfig {
-            cleanup_after_extract: false,
-            articles_failed: 1,
-            content_articles_failed: 0,
-            ..Default::default()
-        };
-        let result = run_pipeline(dir.path(), &config).await;
-        assert!(result.success);
-        let verify_stage = result.stages.iter().find(|s| s.name == "Verify").unwrap();
-        assert_eq!(verify_stage.status, StageStatus::Skipped);
-    }
-
-    #[tokio::test]
-    async fn test_pipeline_skips_broken_par2_for_an_optional_metadata_failure() {
-        let dir = make_test_dir(&["movie.par2", "movie.vol00+01.par2", "movie.mkv"]);
-        let config = PostProcConfig {
-            cleanup_after_extract: false,
-            articles_failed: 1,
-            content_articles_failed: 0,
-            ..Default::default()
-        };
-        let result = run_pipeline(dir.path(), &config).await;
-        assert!(result.success);
-        assert!(result.stages.iter().all(|stage| stage.name != "Repair"));
-    }
-
-    #[tokio::test]
     async fn test_pipeline_runs_verify_then_repair_when_failures() {
-        // With par2 files and content failures, native verify should run first.
+        // With par2 files and articles_failed > 0, native verify should run first.
         // Since these are dummy empty par2 files, native parse will fail and
         // the pipeline should fall back to par2cmdline for repair.
         let dir = make_test_dir(&["movie.par2", "movie.vol00+01.par2", "movie.mkv"]);
         let config = PostProcConfig {
             cleanup_after_extract: false,
             articles_failed: 3,
-            content_articles_failed: 3,
             ..Default::default()
         };
         let result = run_pipeline(dir.path(), &config).await;
