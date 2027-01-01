@@ -139,13 +139,16 @@ export function documentTitle(
             @if (demoMode) {
               <a class="action demo-exit" href="/">{{ 'nav.exitDemo' | t }}</a>
             }
-            <label class="live-interval">
-              <select [value]="liveState.interval()" (change)="setLiveInterval($event)">
-                @for (interval of liveIntervalOptions; track interval) {
-                  <option [value]="interval">{{ interval }}ms</option>
-                }
-              </select>
-            </label>
+            <select
+              class="live-interval"
+              [attr.aria-label]="'status.liveInterval' | t"
+              [value]="liveState.interval()"
+              (change)="setLiveInterval($event)"
+            >
+              @for (interval of liveIntervalOptions; track interval) {
+                <option [value]="interval">{{ interval }}ms</option>
+              }
+            </select>
             <div
               class="status"
               [class.stale]="offline()"
@@ -436,6 +439,18 @@ export function documentTitle(
         background: var(--line);
         margin: 0 8px;
         flex-shrink: 0;
+      }
+      .live-interval {
+        flex-shrink: 0;
+        height: var(--control-h);
+        margin-inline-end: 6px;
+        padding-inline: 8px;
+        border: 1px solid var(--line-strong);
+        border-radius: var(--radius-md);
+        background: var(--panel2);
+        color: var(--text);
+        font: inherit;
+        cursor: pointer;
       }
       .status {
         display: flex;
