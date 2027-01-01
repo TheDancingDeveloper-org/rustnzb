@@ -282,6 +282,10 @@ impl RepairNote {
 
 /// Pick the in-flight slice map for each set. The map carries no recovery set
 /// id, so it is matched by slice count, and only when exactly one set fits.
+///
+/// A set in which files share their start gets none. The map goes by PAR2
+/// position, and the download may have put such a file in another position than
+/// the name it got here, so its damage could be repaired in the wrong file.
 fn maps_for_sets<'a>(
     file_sets: &[rust_par2::Par2FileSet],
     config: &'a PostProcConfig,
@@ -296,8 +300,15 @@ fn maps_for_sets<'a>(
         .collect();
     let unique = fits.iter().filter(|f| **f).count() == 1;
     fits.into_iter()
-        .map(|fit| if fit && unique { map } else { None })
+        .zip(file_sets)
+        .map(|(fit, set)| map.filter(|_| fit && unique && !files_share_start(set)))
         .collect()
+}
+
+/// Whether two files of `set` have the same hash of their first 16 KiB.
+fn files_share_start(set: &rust_par2::Par2FileSet) -> bool {
+    let mut seen = HashSet::new();
+    set.files.values().any(|file| !seen.insert(file.hash_16k))
 }
 
 /// Verify one recovery set and, if it is damaged, attempt a native repair using
@@ -1290,8 +1301,7 @@ fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path, guess: bo
                 .iter()
                 .map(|file| file.slices.iter().map(|slice| slice.md5).collect())
                 .collect();
-            let mut differing = nzb_core::distinguishing_slices(&slices);
-            differing.truncate(MAX_IDENTIFY_SLICES);
+            let differing = nzb_core::distinguishing_slices(&slices);
             paths.retain(|path| {
                 let Some(index) = match_by_content(path, &files, &differing, file_set.slice_size)
                 else {
@@ -1318,7 +1328,8 @@ fn rename_to_par2_names(file_set: &rust_par2::Par2FileSet, dir: &Path, guess: bo
 }
 
 /// The index of the file in `files` that the one at `path` equals in size and
-/// in every slice listed in `differing`.
+/// in every slice listed in `differing`. `None` when comparing them would read
+/// more than the limits allow.
 fn match_by_content(
     path: &Path,
     files: &[&rust_par2::Par2File],
@@ -1327,6 +1338,10 @@ fn match_by_content(
 ) -> Option<usize> {
     use std::io::{Seek, SeekFrom};
 
+    let bytes = slice_size.checked_mul(differing.len() as u64)?;
+    if differing.len() > MAX_IDENTIFY_SLICES || bytes > MAX_IDENTIFY_BYTES {
+        return None;
+    }
     let mut file = std::fs::File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
     let mut slices = Vec::with_capacity(differing.len());
