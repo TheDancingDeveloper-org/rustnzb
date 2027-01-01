@@ -145,6 +145,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      # If only this job fails, use "Re-run failed jobs": a later night skips an
+      # unchanged main and would leave the entry stale.
       # Updated in place, so watchers are not notified of every build. The
       # `nightly` tag does not match `v*`, so no release workflow runs.
       - name: Update the rolling Nightly pre-release
